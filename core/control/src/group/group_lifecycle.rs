@@ -825,6 +825,46 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Closes unfinished tasks only after cancellation has successfully released their group.
+    pub fn release_cancelled_group<E: EventSink>(
+        &mut self,
+        group_id: &ExecutionGroupId,
+        timestamp: TimestampMs,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<(), ControlError> {
+        let group = self
+            .groups
+            .get(group_id)
+            .ok_or_else(|| ControlError::UnknownGroup(group_id.clone()))?;
+        if group.lifecycle != GroupLifecycle::Failed {
+            return Err(ControlError::InvalidLifecycle(group.lifecycle));
+        }
+        self.release_group(group_id, timestamp, correlation_id, events)?;
+        let group = self
+            .groups
+            .get_mut(group_id)
+            .expect("released group retains its tasks");
+        for task in group.task_executions.values_mut() {
+            match task.lifecycle() {
+                // Pending/Ready work will never start; active, blocked and unsatisfied
+                // work will never resume. A terminal node fact alone cannot close any of them.
+                TaskExecutionLifecycle::Pending
+                | TaskExecutionLifecycle::Ready
+                | TaskExecutionLifecycle::Active
+                | TaskExecutionLifecycle::Blocked
+                | TaskExecutionLifecycle::AwaitingSatisfaction => {
+                    *task = task.with_lifecycle(TaskExecutionLifecycle::Cancelled);
+                }
+                TaskExecutionLifecycle::Completed
+                | TaskExecutionLifecycle::Failed
+                | TaskExecutionLifecycle::SatisfactionRejected
+                | TaskExecutionLifecycle::Cancelled => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Releases every reservation and pending commitment owned by a terminal Group.
     pub fn release_group<E: EventSink>(
         &mut self,

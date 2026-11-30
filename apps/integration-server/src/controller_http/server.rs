@@ -3100,6 +3100,7 @@ where
                             "failure_state": execution.failure_state(),
                             "crash_loop_quarantined": execution.is_crash_loop_quarantined(),
                             "scheduling_policy": execution.dispatch_policy(),
+                            "safety_stops": application::safety_stop::mission_summaries(&controller, &mission_id),
                             "tasks": tasks,
                             "relations": relations,
                             "peer_channels": peer_channels
@@ -3618,6 +3619,7 @@ where
             let now = clock.now();
             let mut pending_controller = None;
             let mut cancellation_status = "Cancelling".to_string();
+            let mut safety_stops = Vec::new();
             let result: Result<String, String> = {
                 let controller = controller
                     .lock()
@@ -3701,6 +3703,8 @@ where
                 })();
                 if operation.is_ok() {
                     close_terminal_mission_coordination(&mut candidate, &mission_id);
+                    safety_stops =
+                        application::safety_stop::mission_summaries(&candidate, &mission_id);
                 }
                 operation
                     .and_then(|()| {
@@ -3742,7 +3746,7 @@ where
                     }
                     (
                         "202 Accepted",
-                        serde_json::json!({"status": cancellation_status}),
+                        serde_json::json!({"status": cancellation_status, "safety_stops": safety_stops}),
                     )
                 }
                 Err(error) => {

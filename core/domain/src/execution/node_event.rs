@@ -29,6 +29,21 @@ pub enum NodeEvent {
         /// Stable human-readable failure reason.
         reason: String,
     },
+    /// The local node reported cancellation of one exact attempt, not proof of a safe stop.
+    TaskCancelled {
+        /// Node that executed the role.
+        node_id: NodeId,
+        /// Mission-scoped task to which the attempt belongs.
+        task_ref: TaskRef,
+        /// Execution group containing the role.
+        group_id: ExecutionGroupId,
+        /// Role whose attempt was cancelled.
+        role_id: RoleId,
+        /// Original execution identity reported by the node.
+        execution_id: String,
+        /// Original diagnostic, which may be empty for an ordinary cancellation.
+        reason: String,
+    },
     /// The local node entered a safety stop.
     SafeStopped {
         /// Node that stopped.

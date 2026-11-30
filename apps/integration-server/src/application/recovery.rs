@@ -154,6 +154,7 @@ pub(crate) fn apply_runtime_events(
             } => apply_recovery_required(controller, &command, timestamp, correlation_id, events)?,
             runtime::ExecutionEvent::RoleCompleted { .. }
             | runtime::ExecutionEvent::RoleFailed { .. }
+            | runtime::ExecutionEvent::RoleCancelled { .. }
             | runtime::ExecutionEvent::RecoveryRequired { context: None, .. }
             | runtime::ExecutionEvent::RelationRegistered { .. }
             | runtime::ExecutionEvent::RelationStateChanged { .. } => {}

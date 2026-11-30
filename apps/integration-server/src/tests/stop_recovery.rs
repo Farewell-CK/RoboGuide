@@ -174,7 +174,12 @@ impl Fixture {
 
     /// Finishes the first real Task and starts only its successor on the original assigned node.
     pub(crate) fn with_completed_predecessor() -> Self {
-        let mut fixture = Self::with_workflow(Some(("execution", "repeat-after-stop")), true);
+        Self::with_predecessor_and_support(Some(("execution", "repeat-after-stop")))
+    }
+
+    /// Starts the second Task after genuine satisfaction of the first, with optional safety support.
+    pub(super) fn with_predecessor_and_support(support: Option<(&str, &str)>) -> Self {
+        let mut fixture = Self::with_workflow(support, true);
         assert_eq!(
             fixture.attempt.command().task_ref().task_id().as_str(),
             "prepare"

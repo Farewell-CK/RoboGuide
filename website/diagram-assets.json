@@ -374,7 +374,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "core/orchestration/src/mission/lifecycle.rs": "bc5a30babd164c6add499d09dea71c23e0862dc22c28724c62b2a51a559c4e73",
+        "core/orchestration/src/mission/lifecycle.rs": "19299d4616c4a853054573b5823b8d2130230f082f03084e2c20bae4fbb8511a",
         "apps/integration-server/src/application/outcomes.rs": "46ef38173c70045d55495c3303528c64e16623cd57d0cfca64d2c8fef58a4e1d",
         "apps/integration-server/src/application/memory_use.rs": "0c8903b704672f2ed611a00f5d9d67fe0756c4234e00de4d1fa22743931f3d31"
       },
@@ -419,7 +419,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "core/orchestration/src/mission/lifecycle.rs": "bc5a30babd164c6add499d09dea71c23e0862dc22c28724c62b2a51a559c4e73",
+        "core/orchestration/src/mission/lifecycle.rs": "19299d4616c4a853054573b5823b8d2130230f082f03084e2c20bae4fbb8511a",
         "apps/integration-server/src/application/outcomes.rs": "46ef38173c70045d55495c3303528c64e16623cd57d0cfca64d2c8fef58a4e1d",
         "apps/integration-server/src/application/memory_use.rs": "0c8903b704672f2ed611a00f5d9d67fe0756c4234e00de4d1fa22743931f3d31"
       },
@@ -559,8 +559,8 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/application/safety_stop.rs": "e2efd67fb7dc5a2e31f5d3f148002d773d110381403f0f3cce3bda16b224d9d7",
-        "apps/integration-server/src/application/recovery.rs": "4a15b9d15879427c49a03a46d031447f8a7448b461ad0ae560dc734ebd4605d9",
+        "apps/integration-server/src/application/safety_stop.rs": "4dbd6aacf2381a2286542a55d420ca4fb2616531c93a5d4e983de1897e76f091",
+        "apps/integration-server/src/application/recovery.rs": "f7076af45186893569e7babdb8fcca8f51b0265caedf594f084a97dba9d229cd",
         "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/recovery.zh.reference-v2.txt",
@@ -605,8 +605,8 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/application/safety_stop.rs": "e2efd67fb7dc5a2e31f5d3f148002d773d110381403f0f3cce3bda16b224d9d7",
-        "apps/integration-server/src/application/recovery.rs": "4a15b9d15879427c49a03a46d031447f8a7448b461ad0ae560dc734ebd4605d9",
+        "apps/integration-server/src/application/safety_stop.rs": "4dbd6aacf2381a2286542a55d420ca4fb2616531c93a5d4e983de1897e76f091",
+        "apps/integration-server/src/application/recovery.rs": "f7076af45186893569e7babdb8fcca8f51b0265caedf594f084a97dba9d229cd",
         "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/recovery.en.reference-v2.txt",
@@ -647,7 +647,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "3b392f6f90c20a3bffa674f8c1ca4de5e56dd599256b54a23199932136681e84",
+        "apps/integration-server/src/controller_http/server.rs": "e01e6b5c940220e994fa2fc0f82c6d07e555bd71cc61bbcc513fd632d7b70c7c",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },
@@ -694,7 +694,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "3b392f6f90c20a3bffa674f8c1ca4de5e56dd599256b54a23199932136681e84",
+        "apps/integration-server/src/controller_http/server.rs": "e01e6b5c940220e994fa2fc0f82c6d07e555bd71cc61bbcc513fd632d7b70c7c",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },
