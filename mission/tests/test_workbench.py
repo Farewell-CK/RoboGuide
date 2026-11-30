@@ -173,10 +173,10 @@ def test_invalid_inventory_does_not_replace_last_success(bad: JSONObject) -> Non
 
 
 def test_quantitative_resources_remain_in_raw_evidence() -> None:
-    """Current resource extensions work without changing the legacy Mission inventory decoder."""
+    """The typed view retains quantitative fields without mutating original response evidence."""
     raw = inventory(node("n"))
     before = copy.deepcopy(raw)
-    assert inventory_view(raw).nodes[0].resources[0].capacity == 4
+    assert inventory_view(raw).to_json() == before
     assert raw == before
 
 

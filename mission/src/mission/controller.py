@@ -24,6 +24,7 @@ from mission.submission_evidence import ControllerAdmissionEvidence, ControllerS
 
 MAX_CONTROLLER_RESPONSE_BYTES = 2 * 1024 * 1024
 INVENTORY_SCHEMA = "roboguide.inventory/v0.1"
+type InventoryDemand = tuple[str, int] | tuple[str, int, str, str | None]
 
 
 class MissionControllerError(RuntimeError):
@@ -66,11 +67,17 @@ class InventoryResource:
     resource_id: str
     kind: str
     capacity: int
+    allocation_mode: str = "exclusive"
+    resource_class: str | None = None
 
     @classmethod
     def from_json(cls, value: object) -> InventoryResource:
         """Parse one resource fact while rejecting invalid capacity or missing identity."""
-        if not isinstance(value, dict) or set(value) != {"resource_id", "kind", "capacity"}:
+        base = {"resource_id", "kind", "capacity"}
+        if not isinstance(value, dict) or value.keys() not in (
+            base,
+            base | {"allocation_mode", "resource_class"},
+        ):
             raise MissionControllerError("inventory resource fields do not match v0.1")
         resource_id = value["resource_id"]
         kind = value["kind"]
@@ -85,15 +92,39 @@ class InventoryResource:
             or capacity < 0
         ):
             raise MissionControllerError("inventory resource values are invalid")
-        return cls(resource_id=resource_id, kind=kind, capacity=capacity)
+        if "allocation_mode" not in value:
+            return cls(resource_id, kind, capacity)
+        resource_class = value["resource_class"]
+        if (
+            kind != "compute"
+            or value["allocation_mode"] != "divisible"
+            or not isinstance(resource_class, str)
+            or not resource_class.strip()
+            or len(resource_class) > 128
+        ):
+            raise MissionControllerError("invalid divisible compute resource declaration")
+        return cls(resource_id, kind, capacity, "divisible", resource_class)
+
+    def supports(self, demand: InventoryDemand) -> bool:
+        """Match one advertised pool with the exact requested allocation mode and unit class."""
+        mode, unit_class = ("exclusive", None) if len(demand) == 2 else (demand[2], demand[3])
+        return (
+            self.kind == demand[0]
+            and self.capacity >= demand[1]
+            and self.allocation_mode == mode
+            and self.resource_class == unit_class
+        )
 
     def to_json(self) -> JSONObject:
         """Serialize one model-facing resource fact without implying reservation."""
-        return {
+        result: JSONObject = {
             "resource_id": self.resource_id,
             "kind": self.kind,
             "capacity": self.capacity,
         }
+        if self.allocation_mode == "divisible":
+            result.update(allocation_mode=self.allocation_mode, resource_class=self.resource_class)
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,7 +258,7 @@ class InventorySnapshot:
         self,
         capability_kind: str,
         contract: str,
-        resource_requirements: tuple[tuple[str, int], ...],
+        resource_requirements: tuple[InventoryDemand, ...],
     ) -> bool:
         """Check whether one node currently advertises all advisory role requirement facts."""
         return any(
@@ -239,11 +270,8 @@ class InventorySnapshot:
                 for capability in node.capabilities
             )
             and all(
-                any(
-                    resource.kind == kind and resource.capacity >= units
-                    for resource in node.resources
-                )
-                for kind, units in resource_requirements
+                any(resource.supports(demand) for resource in node.resources)
+                for demand in resource_requirements
             )
             for node in self.nodes
         )
