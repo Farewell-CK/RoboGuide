@@ -169,6 +169,15 @@ pub(super) fn admit(fixture: &mut stop_recovery::Fixture) {
 
 /// Supplies the already-admitted durable receipt to its exact application reducer.
 pub(super) fn receipt(fixture: &mut stop_recovery::Fixture) {
+    stop_receipt(fixture, wire::CommandReceiptStatus::CommandPersisted, 7);
+}
+
+/// Delivers the original receipt at a chosen reduction time, including on replay.
+fn stop_receipt(
+    fixture: &mut stop_recovery::Fixture,
+    status: wire::CommandReceiptStatus,
+    now: u64,
+) {
     let id = fixture.attempt.execution_id();
     safety_stop::receipt(
         &mut fixture.controller,
@@ -180,13 +189,58 @@ pub(super) fn receipt(fixture: &mut stop_recovery::Fixture) {
             execution_id: id.into(),
             kind: wire::CommandKind::CommandCancel as i32,
             sequence: 2,
-            status: wire::CommandReceiptStatus::CommandPersisted as i32,
+            status: status as i32,
             reason: String::new(),
         },
         domain::TimestampMs::new(7),
-        domain::TimestampMs::new(7),
+        domain::TimestampMs::new(now),
     )
     .unwrap();
+}
+
+/// Reads durable manual transitions with their actual reduction times and attempt ownership.
+pub(super) fn assert_manual_audit(fixture: &stop_recovery::Fixture, expected: &[(u64, &str)]) {
+    let events = fixture.events.decoded_events().unwrap();
+    let audit: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            if let domain::EventPayload::SafetyStopManualEscalation {
+                identity,
+                node_id,
+                reason,
+            } = event.payload()
+            {
+                assert_eq!(identity.execution_id, fixture.attempt.execution_id());
+                assert_eq!(&identity.task_ref, fixture.attempt.command().task_ref());
+                assert_eq!(node_id, fixture.attempt.command().node_id());
+                Some((event.timestamp().as_millis(), reason.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(audit, expected);
+}
+
+/// Rejection retains ownership and emits one audit at the first transition, not on receipt replay.
+#[test]
+fn rejected_stop_receipt_audits_once() {
+    let mut fixture = fixture();
+    admit(&mut fixture);
+    assert_manual_audit(&fixture, &[]);
+    for now in [8, 9] {
+        stop_receipt(
+            &mut fixture,
+            wire::CommandReceiptStatus::CommandRejected,
+            now,
+        );
+        assert_eq!(phase(&fixture), "manual_escalation");
+        assert!(safety_stop::blocks_cancellation_release(
+            &fixture.controller,
+            fixture.attempt.command().mission_id()
+        ));
+        assert_manual_audit(&fixture, &[(8, "Node rejected the durable stop command")]);
+    }
 }
 
 /// Builds an attempt-bound payload whose software assurance cannot be promoted to device evidence.

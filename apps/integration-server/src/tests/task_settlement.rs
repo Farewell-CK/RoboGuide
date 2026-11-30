@@ -365,7 +365,18 @@ fn no_effects_terminal_receive_time_preserves_exclusive_deadline() {
             !may_settle,
             "{terminal_at}"
         );
-        if !may_settle {
+        // A second timer pass must neither add an event nor refresh the first escalation time.
+        safety_stop::tick(&mut fixture.controller, domain::TimestampMs::new(109)).unwrap();
+        if may_settle {
+            super::safety_stop::assert_manual_audit(&fixture, &[]);
+        } else {
+            super::safety_stop::assert_manual_audit(
+                &fixture,
+                &[(
+                    108,
+                    "no-effects settlement deadline expired; ownership retained",
+                )],
+            );
             assert_eq!(purpose["record"]["phase"], "manual_escalation");
             assert!(!fixture.allocations().allocations().is_empty());
         }

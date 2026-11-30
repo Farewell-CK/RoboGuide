@@ -751,6 +751,7 @@ pub(crate) fn receipt(
     } else {
         purpose.record.phase = SafetyStopPhase::ManualEscalation;
         purpose.reason = "Node rejected the durable stop command".into();
+        purpose.audit_manual_escalation(now, &mut controller.bridge.event_sink().clone());
     }
     Ok(())
 }
@@ -950,6 +951,7 @@ pub(crate) fn tick(controller: &mut ControllerState, now: TimestampMs) -> Result
             if purpose.record.expire(now) {
                 purpose.reason =
                     "no-effects settlement deadline expired; ownership retained".into();
+                purpose.audit_manual_escalation(now, &mut controller.bridge.event_sink().clone());
             }
             continue;
         }
