@@ -177,6 +177,8 @@ const EVENT_PAYLOAD_SCHEMA_V31: &str = "domain.EventPayload.json/v31";
 const EVENT_PAYLOAD_SCHEMA_V32: &str = "domain.EventPayload.json/v32";
 /// Codec retaining exact consumer Task/attempt provenance on Memory replica evidence.
 const EVENT_PAYLOAD_SCHEMA_V33: &str = "domain.EventPayload.json/v33";
+/// Distinguishes cancelled attempts from failures and records first manual stop escalation.
+const EVENT_PAYLOAD_SCHEMA_V34: &str = "domain.EventPayload.json/v34";
 /// Codec including independent original-revoke observation evidence.
 const EVENT_PAYLOAD_SCHEMA_V26: &str = "domain.EventPayload.json/v26";
 /// Complete provider-qualified typed-map byte-import evidence.
@@ -1488,6 +1490,7 @@ fn payload_schema_version(schema: &str) -> Result<u8, SqliteEventLogError> {
         EVENT_PAYLOAD_SCHEMA_V31 => Ok(31),
         EVENT_PAYLOAD_SCHEMA_V32 => Ok(32),
         EVENT_PAYLOAD_SCHEMA_V33 => Ok(33),
+        EVENT_PAYLOAD_SCHEMA_V34 => Ok(34),
         _ => Err(SqliteEventLogError::Codec(format!(
             "unsupported event payload schema {schema}"
         ))),
@@ -1501,6 +1504,8 @@ fn validate_payload_schema(
 ) -> Result<(), SqliteEventLogError> {
     let version = payload_schema_version(schema)?;
     let minimum_version = match payload {
+        EventPayload::NodeObservation(domain::NodeEvent::TaskCancelled { .. })
+        | EventPayload::SafetyStopManualEscalation { .. } => 34,
         EventPayload::ArtifactUploadRecoveryTransition { record } => {
             record.validate().map_err(SqliteEventLogError::Codec)?;
             32
@@ -1756,6 +1761,8 @@ impl SqliteEventLog {
 /// Selects the newest codec marker only for payloads introduced by that codec.
 fn payload_schema_for_payload(payload: &EventPayload) -> &'static str {
     match payload {
+        EventPayload::NodeObservation(domain::NodeEvent::TaskCancelled { .. })
+        | EventPayload::SafetyStopManualEscalation { .. } => EVENT_PAYLOAD_SCHEMA_V34,
         EventPayload::ArtifactUploadRecoveryTransition { .. } => EVENT_PAYLOAD_SCHEMA_V32,
         EventPayload::ArtifactCatalogLegacyAdopted { .. } => EVENT_PAYLOAD_SCHEMA_V30,
         EventPayload::ArtifactUploadRetired { .. } => EVENT_PAYLOAD_SCHEMA_V31,

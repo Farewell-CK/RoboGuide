@@ -411,7 +411,7 @@ impl MissionOrchestrator {
                 events,
             )?;
         }
-        control.release_group(&group_id, timestamp, correlation_id, events)?;
+        control.release_cancelled_group(&group_id, timestamp, correlation_id, events)?;
         self.executions
             .get_mut(mission_id)
             .expect("Mission validated above")
@@ -509,7 +509,7 @@ impl MissionOrchestrator {
                 events,
             )?;
         }
-        control.release_group(&group_id, timestamp, correlation_id, events)?;
+        control.release_cancelled_group(&group_id, timestamp, correlation_id, events)?;
         self.executions
             .get_mut(mission_id)
             .expect("Mission validated above")

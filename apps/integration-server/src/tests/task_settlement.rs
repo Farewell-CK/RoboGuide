@@ -41,6 +41,135 @@ fn request_cancel(fixture: &mut stop_recovery::Fixture) {
         .unwrap();
 }
 
+/// Checks the public Task projection by identity, independent of display ordering.
+fn assert_two_task_states(mission: &serde_json::Value, successor: &str) {
+    let tasks = mission["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    for (id, expected) in [("prepare", "Completed"), ("work", successor)] {
+        assert_eq!(
+            tasks.iter().find(|t| t["task_id"] == id).unwrap()["status"],
+            expected
+        );
+    }
+}
+
+/// Exercises cancel, terminal Node report and authenticated settlement on the same two-step Mission.
+#[tokio::test]
+async fn missing_safety_declaration_retains_cancel_until_manual_settlement() {
+    use super::admission::request;
+    let mut fixture = stop_recovery::Fixture::with_predecessor_and_support(None);
+    let command = fixture.attempt.command().clone();
+    let id = fixture.attempt.execution_id().to_owned();
+    let mission = format!("/v1/missions/{}", command.mission_id());
+    let controller = Arc::new(Mutex::new(fixture.controller.clone()));
+    let log = fixture.events.clone();
+
+    let (status, initial) = request(&controller, &log, "GET", &mission, &[]).await;
+    assert!(status.contains("200"), "{status}");
+    assert_two_task_states(&initial, "Active");
+    assert_eq!(initial["safety_stops"], serde_json::json!([]));
+    let (status, cancel) =
+        request(&controller, &log, "POST", &format!("{mission}/cancel"), &[]).await;
+    assert!(status.contains("202"), "{status}: {cancel}");
+    assert_eq!(cancel["status"], "Cancelling");
+    let stops = cancel["safety_stops"].as_array().unwrap();
+    assert_eq!(stops.len(), 1);
+    let stop = &stops[0];
+    assert_eq!(stop["execution_id"], id);
+    assert_eq!(stop["node_id"], command.node_id().as_str());
+    assert_eq!(stop["task_id"], "work");
+    assert_eq!(stop["phase"], "ManualEscalation");
+    assert!(stop["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    assert_eq!(stop["requires_manual_reconcile"], true);
+    assert_eq!(stop["settled"], false);
+    let (status, held) = request(&controller, &log, "GET", &mission, &[]).await;
+    assert!(status.contains("200"));
+    assert_eq!(held["safety_stops"], cancel["safety_stops"]);
+    assert_two_task_states(&held, "Active");
+    let audit_count =
+        || {
+            log.decoded_events().unwrap().iter().filter(|e| matches!(e.payload(),
+            domain::EventPayload::SafetyStopManualEscalation { identity, node_id, reason }
+            if identity.execution_id == id && &identity.task_ref == command.task_ref()
+                && node_id == command.node_id() && stop["reason"] == reason.as_str()
+        )).count()
+        };
+    assert_eq!(audit_count(), 1);
+
+    fixture.controller = controller.lock().unwrap().clone();
+    let now = runtime::SystemMonotonicClock::new().now();
+    fixture.fact_with_reason(2, ExecutionPhase::Cancelled, "", now.as_millis());
+    safety_stop::tick(&mut fixture.controller, now).unwrap();
+    application::apply_runtime_outcomes(
+        &mut fixture.controller,
+        now,
+        &fixture.correlation,
+        &mut log.clone(),
+    )
+    .unwrap();
+    application::apply_pending_cancellations(
+        &mut fixture.controller,
+        now,
+        &fixture.correlation,
+        &mut log.clone(),
+    )
+    .unwrap();
+    assert!(!fixture.allocations().allocations().is_empty());
+    assert_eq!(audit_count(), 1);
+    let events = log.decoded_events().unwrap();
+    assert_eq!(events.iter().filter(|e| matches!(e.payload(),
+        domain::EventPayload::NodeObservation(domain::NodeEvent::TaskCancelled { execution_id, reason, task_ref, .. })
+        if execution_id == &id && reason.is_empty() && task_ref == command.task_ref()
+    )).count(), 1);
+    assert!(!events.iter().any(|e| matches!(
+        e.payload(),
+        domain::EventPayload::NodeObservation(domain::NodeEvent::TaskFailed { .. })
+    )));
+    *controller.lock().unwrap() = fixture.controller.clone();
+    let (_, held) = request(&controller, &log, "GET", &mission, &[]).await;
+    assert_eq!(held["status"], "Cancelling");
+    assert_eq!(held["safety_stops"], cancel["safety_stops"]);
+    assert_two_task_states(&held, "Active");
+
+    let body = serde_json::to_vec(&reconciliation(&fixture)).unwrap();
+    let (status, result) = request(
+        &controller,
+        &log,
+        "POST",
+        &format!("/v1/executions/{id}/safety-stop/reconcile"),
+        &body,
+    )
+    .await;
+    assert!(status.contains("200"), "{status}: {result}");
+    let (_, final_view) = request(&controller, &log, "GET", &mission, &[]).await;
+    assert_eq!(final_view["status"], "Cancelled");
+    assert_two_task_states(&final_view, "Cancelled");
+    let settled = &final_view["safety_stops"][0];
+    assert_eq!(settled["phase"], "ManualEscalation");
+    assert_eq!(settled["settled"], true);
+    assert_eq!(settled["requires_manual_reconcile"], false);
+    assert_eq!(settled["stop_confirmed"], false);
+    fixture.controller = controller.lock().unwrap().clone();
+    assert!(fixture.allocations().allocations().is_empty());
+    assert_eq!(audit_count(), 1);
+}
+
+/// Failed facts still reach the original Node failure family with their original diagnostic.
+#[test]
+fn failed_node_fact_retains_failure_evidence() {
+    let mut fixture = stop_recovery::Fixture::new();
+    fixture.fact_with_reason(2, ExecutionPhase::Failed, "device fault", 9);
+    let events = fixture.events.decoded_events().unwrap();
+    assert_eq!(events.iter().filter(|e| matches!(e.payload(),
+        domain::EventPayload::NodeObservation(domain::NodeEvent::TaskFailed { reason,task_ref,.. })
+        if reason == "device fault" && task_ref == fixture.attempt.command().task_ref()
+    )).count(), 1);
+    assert!(!events.iter().any(|e| matches!(
+        e.payload(),
+        domain::EventPayload::NodeObservation(domain::NodeEvent::TaskCancelled { .. })
+    )));
+}
+
 /// Original no-effects proof releases actual allocations without manufacturing device confirmation.
 #[test]
 fn original_no_effects_settles_cancellation_without_physical_confirmation() {

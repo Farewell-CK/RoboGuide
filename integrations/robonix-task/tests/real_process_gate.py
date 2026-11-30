@@ -352,7 +352,13 @@ def run_case(args, manual, local_operator=False):
             old.wait(timeout=15)
             assert old.returncode != 0, "prior writer accepted new settlement authority"
             old_log = (root / "old-controller-refusal.log").read_text()
-            assert "unknown field" in old_log and "settlement" in old_log, old_log
+            # Pre-v34 writers may refuse during original event replay, before decoding settlement.
+            checkpoint_fence = "unknown field" in old_log and "settlement" in old_log
+            cancel_event_fence = "event log payload codec failure" in old_log and any(
+                f"unknown variant `{variant}`" in old_log
+                for variant in ("TaskCancelled", "SafetyStopManualEscalation")
+            )
+            assert checkpoint_fence or cancel_event_fence, old_log
             db = sqlite3.connect(root / "controller.sqlite3")
             assert "\n".join(db.iterdump()) == before, "prior writer changed original SQL authority"
             db.close()

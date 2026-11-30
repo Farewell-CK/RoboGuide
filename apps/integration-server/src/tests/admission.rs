@@ -20,7 +20,9 @@ pub(super) async fn request(
     let clock = runtime::SystemMonotonicClock::new();
     let server = async {
         let (mut stream, _) = listener.accept().await.expect("connects");
-        if method == "POST" && path.ends_with("/recover") {
+        if method == "POST"
+            && (path.ends_with("/recover") || path.ends_with("/safety-stop/reconcile"))
+        {
             handle_recovery_admin_test_connection(
                 &mut stream,
                 controller,

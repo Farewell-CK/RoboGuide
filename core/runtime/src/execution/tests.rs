@@ -12,6 +12,43 @@ mod progress;
 #[path = "tests/recovery_stop.rs"]
 mod recovery_stop;
 
+/// Cancelled and failed reports retain different commands and diagnostics through the reducer.
+#[test]
+fn role_cancellation_is_distinct_from_failure() {
+    for status in [ExecutionStatus::Cancelled, ExecutionStatus::Failed] {
+        let mut runtime = RuntimeExecutionManager::new();
+        let command = command();
+        runtime
+            .prepare_dispatch("attempt".into(), command.clone(), Vec::new())
+            .unwrap();
+        runtime
+            .observe_execution(
+                "attempt",
+                command.node_id().clone(),
+                1,
+                ExecutionStatus::Running,
+                "",
+            )
+            .unwrap();
+        let events = runtime
+            .observe_execution("attempt", command.node_id().clone(), 2, status, "")
+            .unwrap();
+        let expected = if status == ExecutionStatus::Cancelled {
+            ExecutionEvent::RoleCancelled {
+                execution_id: "attempt".into(),
+                command,
+                reason: String::new(),
+            }
+        } else {
+            ExecutionEvent::RoleFailed {
+                command,
+                reason: String::new(),
+            }
+        };
+        assert_eq!(events, vec![expected]);
+    }
+}
+
 /// First terminal receive time survives replay/restore; legacy and orphan timing never become fresh.
 #[test]
 fn terminal_receive_time_is_immutable_and_legacy_time_is_unavailable() {

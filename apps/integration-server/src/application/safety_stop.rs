@@ -265,6 +265,20 @@ pub(crate) struct SafetyStopPurpose {
 }
 
 impl SafetyStopPurpose {
+    /// Records the transition, not subsequent ticks or settlement of the original stop.
+    fn audit_manual_escalation(&self, now: TimestampMs, events: &mut impl ports::EventSink) {
+        events.append(
+            now,
+            &domain::CorrelationId::new("relation-safety-stop").expect("static correlation ID"),
+            None,
+            domain::EventPayload::SafetyStopManualEscalation {
+                identity: self.record.identity.clone(),
+                node_id: self.node_id.clone(),
+                reason: self.reason.clone(),
+            },
+        );
+    }
+
     /// Detects an existing immutable settlement before an idempotent HTTP replay.
     pub(crate) fn is_settled(&self) -> bool {
         self.settlement.is_some()
@@ -655,27 +669,30 @@ pub(crate) fn admit(
         } else {
             String::new()
         };
-        controller.safety_stops.insert(
-            attempt.execution_id().into(),
-            SafetyStopPurpose {
-                settlement: None,
-                record,
-                node_id: command.node_id().clone(),
-                session_id,
-                export,
-                support,
-                policy,
-                process_attempts,
-                command_id: format!("cancel-{}", attempt.execution_id()),
-                accepted_at: None,
-                stopped_at: None,
-                safe_at: None,
-                receipt_digest: None,
-                safe_proof: None,
-                legacy_evidence: None,
-                reason,
-            },
-        );
+        let purpose = SafetyStopPurpose {
+            settlement: None,
+            record,
+            node_id: command.node_id().clone(),
+            session_id,
+            export,
+            support,
+            policy,
+            process_attempts,
+            command_id: format!("cancel-{}", attempt.execution_id()),
+            accepted_at: None,
+            stopped_at: None,
+            safe_at: None,
+            receipt_digest: None,
+            safe_proof: None,
+            legacy_evidence: None,
+            reason,
+        };
+        if purpose.record.phase == SafetyStopPhase::ManualEscalation {
+            purpose.audit_manual_escalation(now, &mut controller.bridge.event_sink().clone());
+        }
+        controller
+            .safety_stops
+            .insert(attempt.execution_id().into(), purpose);
     }
     controller
         .bridge
@@ -1039,9 +1056,34 @@ pub(crate) fn tick(controller: &mut ControllerState, now: TimestampMs) -> Result
         if purpose.record.expire(now) {
             purpose.reason =
                 "stop deadline requires explicit reconciliation; ownership retained".into();
+            purpose.audit_manual_escalation(now, &mut controller.bridge.event_sink().clone());
         }
     }
     Ok(())
+}
+
+/// Lists this Mission's retained stop attempts; settlement alone does not prove physical safety.
+pub(crate) fn mission_summaries(
+    controller: &ControllerState,
+    mission_id: &domain::MissionId,
+) -> Vec<serde_json::Value> {
+    controller.safety_stops.values()
+        .filter(|purpose| purpose.record.identity.task_ref.mission_id() == mission_id)
+        .map(|purpose| {
+            let record = &purpose.record;
+            serde_json::json!({
+                "execution_id": record.identity.execution_id,
+                "execution_generation": record.identity.execution_generation,
+                "task_id": record.identity.task_ref.task_id(),
+                "node_id": purpose.node_id,
+                "phase": format!("{:?}", record.phase),
+                "reason": purpose.reason,
+                "requires_manual_reconcile": record.phase == SafetyStopPhase::ManualEscalation && !purpose.is_settled(),
+                "settled": purpose.is_settled(),
+                "stop_confirmed": record.phase.confirms_stop(),
+            })
+        })
+        .collect()
 }
 
 /// Prevents every Mission release/continuation until all retained stop purposes are confirmed.

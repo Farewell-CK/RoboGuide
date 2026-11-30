@@ -81,6 +81,18 @@ pub(super) fn append_runtime_evidence<E: EventSink>(
                 reason: reason.clone(),
             })
         }
+        ExecutionEvent::RoleCancelled {
+            command,
+            execution_id,
+            reason,
+        } => EventPayload::NodeObservation(NodeEvent::TaskCancelled {
+            node_id: command.node_id().clone(),
+            task_ref: command.task_ref().clone(),
+            group_id: command.group_id().clone(),
+            role_id: command.role_id().clone(),
+            execution_id: execution_id.clone(),
+            reason: reason.clone(),
+        }),
         ExecutionEvent::RecoveryRequired {
             execution_id,
             node_id,

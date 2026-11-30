@@ -2,6 +2,104 @@
 
 use super::*;
 
+/// New stop facts require v34 even when their reason is empty; historical failures keep their meaning.
+#[test]
+fn cancellation_and_manual_escalation_round_trip_with_legacy_failure() {
+    use domain::{ExecutionGroupId, NodeEvent, RoleId, SafetyStopIdentity};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cancel.sqlite3");
+    let node_id = NodeId::new("node").unwrap();
+    let task_ref = TaskRef::new(
+        MissionId::new("mission").unwrap(),
+        TaskId::new("task").unwrap(),
+    );
+    let group_id = ExecutionGroupId::new("group").unwrap();
+    let role_id = RoleId::new("worker").unwrap();
+    let payloads = [
+        EventPayload::NodeObservation(NodeEvent::TaskFailed {
+            node_id: node_id.clone(),
+            group_id: group_id.clone(),
+            task_ref: task_ref.clone(),
+            role_id: role_id.clone(),
+            reason: String::new(),
+        }),
+        EventPayload::NodeObservation(NodeEvent::TaskCancelled {
+            node_id: node_id.clone(),
+            group_id: group_id.clone(),
+            task_ref: task_ref.clone(),
+            role_id: role_id.clone(),
+            execution_id: "attempt-1".into(),
+            reason: String::new(),
+        }),
+        EventPayload::SafetyStopManualEscalation {
+            identity: SafetyStopIdentity {
+                group_id,
+                task_ref,
+                role_id,
+                execution_id: "attempt-1".into(),
+                execution_generation: 1,
+                controller_epoch: "epoch".into(),
+                safety_policy_digest: format!("sha256:{}", "a".repeat(64)),
+            },
+            node_id,
+            reason: "missing safety declaration".into(),
+        },
+    ];
+    {
+        let mut log = SqliteEventLog::open(&path).unwrap();
+        for payload in &payloads {
+            log.append(
+                TimestampMs::new(10),
+                &CorrelationId::new("cancel").unwrap(),
+                None,
+                payload.clone(),
+            );
+        }
+        assert!(log.take_error().unwrap().is_none());
+        let rows = log.events().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.payload_schema.as_str())
+                .collect::<Vec<_>>(),
+            [
+                EVENT_PAYLOAD_SCHEMA_V17,
+                EVENT_PAYLOAD_SCHEMA_V34,
+                EVENT_PAYLOAD_SCHEMA_V34
+            ]
+        );
+    }
+    // The original TaskFailed shape existed in v2, including an empty diagnostic.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE events SET payload_schema=?1 WHERE sequence=1",
+        [EVENT_PAYLOAD_SCHEMA_V2],
+    )
+    .unwrap();
+    let log = SqliteEventLog::open(&path).unwrap();
+    assert_eq!(
+        log.decoded_events()
+            .unwrap()
+            .iter()
+            .map(|r| r.payload())
+            .collect::<Vec<_>>(),
+        payloads.iter().collect::<Vec<_>>()
+    );
+    for sequence in [2, 3] {
+        db.execute(
+            "UPDATE events SET payload_schema=?1 WHERE sequence=?2",
+            params![EVENT_PAYLOAD_SCHEMA_V33, sequence],
+        )
+        .unwrap();
+        assert!(log.decoded_events().is_err());
+        db.execute(
+            "UPDATE events SET payload_schema=?1 WHERE sequence=?2",
+            params![EVENT_PAYLOAD_SCHEMA_V34, sequence],
+        )
+        .unwrap();
+    }
+}
+
 /// Complete typed byte placement cannot be replayed under an old map-only or generic codec.
 #[test]
 fn typed_map_memory_replica_requires_its_own_codec_and_complete_source() {

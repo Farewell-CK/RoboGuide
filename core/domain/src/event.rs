@@ -144,6 +144,15 @@ pub enum EventPayload {
         /// Typed local contract evidence, never parsed diagnostic text.
         violation: TaskRuntimeContractViolation,
     },
+    /// One exact safety stop first required manual intervention; ownership is still held.
+    SafetyStopManualEscalation {
+        /// Frozen attempt, generation, role and policy that own the stop.
+        identity: crate::SafetyStopIdentity,
+        /// Node responsible for the local execution.
+        node_id: NodeId,
+        /// Diagnostic at the time of escalation; never release authority.
+        reason: String,
+    },
     /// Orchestration persisted a Mission-local new-Execute hold without physical release.
     MissionExecutionIsolated {
         /// Exact Mission whose derived work was rejected.

@@ -515,14 +515,21 @@ fn silent_stop_escalates_in_the_actual_timer_transaction() {
     admit(&mut fixture);
     let before = fixture.allocations();
     let controller = Arc::new(Mutex::new(fixture.controller.clone()));
-    application::drive_application_timer(
-        &controller,
-        &fixture.events,
-        &Arc::new(crate::application::ApplicationWriter::default()),
-        domain::TimestampMs::new(106),
-        None,
-    )
-    .unwrap();
+    let writer = Arc::new(crate::application::ApplicationWriter::default());
+    for now in [106, 107] {
+        application::drive_application_timer(
+            &controller,
+            &fixture.events,
+            &writer,
+            domain::TimestampMs::new(now),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fixture.events.decoded_events().unwrap().iter().filter(|event| matches!(
+            event.payload(), domain::EventPayload::SafetyStopManualEscalation { identity, reason, .. }
+                if identity.execution_id == fixture.attempt.execution_id() && reason.contains("deadline")
+        )).count(), 1);
+    }
     fixture.controller = controller.lock().unwrap().clone();
     assert_eq!(phase(&fixture), "manual_escalation");
     assert_eq!(before, fixture.allocations());
