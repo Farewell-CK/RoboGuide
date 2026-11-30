@@ -14,6 +14,7 @@ from math import isfinite
 from typing import Any, Protocol, cast
 from urllib.parse import quote, urlparse
 
+from mission.contract_values import valid_resource_class
 from mission.deployment_assessment import InitialOperationAssessment
 from mission.execution_planning_evidence import ExecutionPlanningEvidence
 from mission.models import JSONObject, MissionPlan
@@ -98,9 +99,7 @@ class InventoryResource:
         if (
             kind != "compute"
             or value["allocation_mode"] != "divisible"
-            or not isinstance(resource_class, str)
-            or not resource_class.strip()
-            or len(resource_class) > 128
+            or not valid_resource_class(resource_class)
         ):
             raise MissionControllerError("invalid divisible compute resource declaration")
         return cls(resource_id, kind, capacity, "divisible", resource_class)
