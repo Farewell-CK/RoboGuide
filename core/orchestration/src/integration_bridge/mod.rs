@@ -293,7 +293,7 @@ pub struct IntegrationRuntimeBridge<E: Clone> {
     /// Startup policy for explicitly named periodic telemetry schemas.
     telemetry_persistence: std::sync::Arc<TelemetryPersistencePolicy>,
     /// Most recent durable records for keys whose live projection advanced without an event.
-    deferred_state: BTreeMap<domain::StateRecordKey, StateRecord>,
+    deferred_state: BTreeMap<domain::StateRecordKey, std::sync::Arc<StateRecord>>,
     /// Independently attributed Task satisfaction evidence projected by the State plane.
     task_satisfaction: InMemoryTaskSatisfactionState,
     /// Existing domain event sink used by Runtime/Control.
@@ -312,7 +312,8 @@ pub struct IntegrationRuntimeBridge<E: Clone> {
 
 /// Complete durable projection required to reconstruct the controller process.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct ControllerCheckpoint {
+#[serde(bound(deserialize = "Record: serde::Deserialize<'de>"))]
+struct ControllerCheckpoint<Record = StateRecord> {
     /// Exact schema marker validated before any state is restored.
     schema: String,
     /// Control-owned commitments, bindings, and Group lifecycle.
@@ -321,7 +322,7 @@ struct ControllerCheckpoint {
     nodes: Vec<domain::NodeStateSnapshot>,
     /// Independently attributed State channels, preserving their original receive times.
     #[serde(default)]
-    state_records: Vec<StateRecord>,
+    state_records: Vec<Record>,
     /// Independently attributed Task satisfaction evidence, preserving source and receive times.
     #[serde(default)]
     task_satisfaction: Vec<domain::TaskSatisfactionEvidence>,

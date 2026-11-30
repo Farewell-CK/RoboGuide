@@ -265,14 +265,11 @@ impl NodeService {
             ));
         }
         let initial_observation = self.engine.observe().await;
-        let initial_readiness = readiness_snapshot(&initial_observation);
+        let initial_readiness = readiness_snapshot(catalog, initial_observation.capabilities());
         if outbound
             .send(NodeMessage {
                 message: Some(NodePayload::Register(Register {
-                    registration: Some(registration_from_observation(
-                        catalog,
-                        &initial_observation,
-                    )),
+                    registration: Some(registration_from_readiness(catalog, &initial_readiness)),
                 })),
             })
             .is_err()

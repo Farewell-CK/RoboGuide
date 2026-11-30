@@ -135,11 +135,20 @@ pub enum ExecutionEvent {
         /// Committed command associated with the role execution.
         command: ExecutionCommand,
     },
-    /// One role execution reached a failed or cancelled terminal state.
+    /// One role execution reached a failed terminal state.
     RoleFailed {
         /// Committed command associated with the role execution.
         command: ExecutionCommand,
         /// Node-provided diagnostic detail.
+        reason: String,
+    },
+    /// One current role attempt reported cancellation, independently of physical stop evidence.
+    RoleCancelled {
+        /// Exact attempt identity, which is not part of the logical command.
+        execution_id: String,
+        /// Committed command associated with the role execution.
+        command: ExecutionCommand,
+        /// Original node diagnostic, including an empty reason.
         reason: String,
     },
     /// Runtime cannot safely continue this execution without Control reconciliation.

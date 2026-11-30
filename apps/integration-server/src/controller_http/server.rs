@@ -2932,6 +2932,13 @@ where
                         "review_due": execution.isolation().is_some_and(|hold| hold.is_review_due(clock.now())),
                         "new_execute_fenced": execution.isolation().is_some() || execution.is_crash_loop_quarantined(),
                         "ownership_retained": live.bridge.control().group(execution.group_id()).is_some_and(|group|group.lifecycle() != control::GroupLifecycle::Released),
+                        // The original group event keeps its anchor Task. These are current
+                        // active/blocked slots, not a claim about which Task caused the hold.
+                        "active_or_blocked_task_ids": live.bridge.control().group(execution.group_id())
+                            .filter(|group| group.lifecycle() == control::GroupLifecycle::Blocked)
+                            .into_iter().flat_map(|group| group.task_executions())
+                            .filter(|task| matches!(task.lifecycle(), domain::TaskExecutionLifecycle::Active | domain::TaskExecutionLifecycle::Blocked))
+                            .map(|task| task.task_ref().task_id().as_str()).collect::<Vec<_>>(),
                         "automatic_resource_release": false,
                         "automatic_node_replacement": false,
                     }),
@@ -3093,6 +3100,7 @@ where
                             "failure_state": execution.failure_state(),
                             "crash_loop_quarantined": execution.is_crash_loop_quarantined(),
                             "scheduling_policy": execution.dispatch_policy(),
+                            "safety_stops": application::safety_stop::mission_summaries(&controller, &mission_id),
                             "tasks": tasks,
                             "relations": relations,
                             "peer_channels": peer_channels
@@ -3611,6 +3619,7 @@ where
             let now = clock.now();
             let mut pending_controller = None;
             let mut cancellation_status = "Cancelling".to_string();
+            let mut safety_stops = Vec::new();
             let result: Result<String, String> = {
                 let controller = controller
                     .lock()
@@ -3694,6 +3703,8 @@ where
                 })();
                 if operation.is_ok() {
                     close_terminal_mission_coordination(&mut candidate, &mission_id);
+                    safety_stops =
+                        application::safety_stop::mission_summaries(&candidate, &mission_id);
                 }
                 operation
                     .and_then(|()| {
@@ -3735,7 +3746,7 @@ where
                     }
                     (
                         "202 Accepted",
-                        serde_json::json!({"status": cancellation_status}),
+                        serde_json::json!({"status": cancellation_status, "safety_stops": safety_stops}),
                     )
                 }
                 Err(error) => {

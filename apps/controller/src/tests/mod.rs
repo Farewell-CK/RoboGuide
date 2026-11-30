@@ -124,7 +124,11 @@ fn event_task_ref(payload: &EventPayload) -> Option<&TaskRef> {
         | EventPayload::ExecutionGroupFailed { task_ref, .. }
         | EventPayload::ExecutionGroupReleased { task_ref, .. }
         | EventPayload::NodeObservation(NodeEvent::TaskCompleted { task_ref, .. })
-        | EventPayload::NodeObservation(NodeEvent::TaskFailed { task_ref, .. }) => Some(task_ref),
+        | EventPayload::NodeObservation(NodeEvent::TaskFailed { task_ref, .. })
+        | EventPayload::NodeObservation(NodeEvent::TaskCancelled { task_ref, .. }) => {
+            Some(task_ref)
+        }
+        EventPayload::SafetyStopManualEscalation { identity, .. } => Some(&identity.task_ref),
         EventPayload::RuntimeExecutionRecoveryRequired { task_ref, .. } => task_ref.as_ref(),
         EventPayload::ExecutionRelationReconciliationRequired {
             target_task_ref, ..

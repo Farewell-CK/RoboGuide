@@ -225,9 +225,14 @@ impl RuntimeExecutionManager {
                 ExecutionStatus::Completed => {
                     events.push(ExecutionEvent::RoleCompleted { command });
                 }
-                ExecutionStatus::Failed | ExecutionStatus::Cancelled => {
+                ExecutionStatus::Failed => {
                     events.push(ExecutionEvent::RoleFailed { command, reason });
                 }
+                ExecutionStatus::Cancelled => events.push(ExecutionEvent::RoleCancelled {
+                    execution_id: execution_id.to_owned(),
+                    command,
+                    reason,
+                }),
                 ExecutionStatus::Unknown => events.push(ExecutionEvent::RecoveryRequired {
                     execution_id: execution_id.to_string(),
                     node_id: command.node_id().clone(),

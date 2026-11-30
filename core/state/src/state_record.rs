@@ -4,12 +4,13 @@ use domain::{EventPayload, EventRecord, StateRecord, StateRecordKey};
 use ports::{StateRecordError, StateRecordReader, StateRecordWriter};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Latest record per exact object/semantic/source/channel key.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct StateRecordProjection {
-    /// Independently attributed channels in deterministic identity order.
-    records: BTreeMap<StateRecordKey, StateRecord>,
+    /// Candidates own independent indexes but can share each immutable observed value.
+    records: BTreeMap<StateRecordKey, Arc<StateRecord>>,
 }
 
 impl StateRecordProjection {
@@ -36,7 +37,17 @@ impl StateRecordProjection {
 
     /// Returns owned records for checkpoint persistence in deterministic order.
     pub fn snapshots(&self) -> Vec<StateRecord> {
-        self.records.values().cloned().collect()
+        self.iter_records().cloned().collect()
+    }
+
+    /// Borrows current records in the same deterministic order as an owned snapshot.
+    pub fn iter_records(&self) -> impl Iterator<Item = &StateRecord> {
+        self.records.values().map(Arc::as_ref)
+    }
+
+    /// Pins an immutable original for a deferred durability decision without copying its JSON.
+    pub fn shared_record(&self, key: &StateRecordKey) -> Option<Arc<StateRecord>> {
+        self.records.get(key).cloned()
     }
 
     /// Restores checkpoint records through the same ordering invariants as live ingestion.
@@ -52,7 +63,7 @@ impl StateRecordProjection {
 impl StateRecordReader for StateRecordProjection {
     /// Returns an owned latest record for one exact key.
     fn record(&self, key: &StateRecordKey) -> Option<StateRecord> {
-        self.records.get(key).cloned()
+        self.records.get(key).map(|value| value.as_ref().clone())
     }
 
     /// Returns every independent latest record in deterministic key order.
@@ -88,7 +99,7 @@ impl StateRecordWriter for StateRecordProjection {
                         current.sequence()
                     )));
                 }
-                Ordering::Equal if current != &record => {
+                Ordering::Equal if current.as_ref() != &record => {
                     return Err(StateRecordError::ConflictingRecord(format!(
                         "{} reused receive time and sequence",
                         record.key().channel_id()
@@ -98,7 +109,7 @@ impl StateRecordWriter for StateRecordProjection {
                 Ordering::Greater => {}
             }
         }
-        self.records.insert(record.key().clone(), record);
+        self.records.insert(record.key().clone(), Arc::new(record));
         Ok(())
     }
 

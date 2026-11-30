@@ -4,6 +4,38 @@ use super::*;
 use domain::{NodeHealth, TimestampMs};
 use integration::grpc::v0_4::{ExecutionPhase, NodeMessage, node_message::Message as NodePayload};
 
+/// The recovery view identifies the active successor without reinterpreting the group anchor event.
+#[tokio::test]
+async fn blocked_group_view_identifies_active_successor() {
+    let mut fixture = Fixture::with_completed_predecessor();
+    let command = fixture.attempt.command().clone();
+    fixture
+        .controller
+        .bridge
+        .control_mut()
+        .block_group(
+            command.group_id(),
+            "diagnostic hold",
+            TimestampMs::new(7),
+            &fixture.correlation,
+            &mut fixture.events.clone(),
+        )
+        .unwrap();
+    let (status, view) = super::admission::request(
+        &Arc::new(Mutex::new(fixture.controller)),
+        &fixture.events,
+        "GET",
+        &format!("/v1/missions/{}/recovery", command.mission_id()),
+        &[],
+    )
+    .await;
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(
+        view["active_or_blocked_task_ids"],
+        serde_json::json!(["work"])
+    );
+}
+
 /// Keeps a running resource-bearing Mission and isolated persistence for recovery tests.
 pub(crate) struct Fixture {
     /// Keeps the isolated SQLite event database alive.
@@ -142,7 +174,12 @@ impl Fixture {
 
     /// Finishes the first real Task and starts only its successor on the original assigned node.
     pub(crate) fn with_completed_predecessor() -> Self {
-        let mut fixture = Self::with_workflow(Some(("execution", "repeat-after-stop")), true);
+        Self::with_predecessor_and_support(Some(("execution", "repeat-after-stop")))
+    }
+
+    /// Starts the second Task after genuine satisfaction of the first, with optional safety support.
+    pub(super) fn with_predecessor_and_support(support: Option<(&str, &str)>) -> Self {
+        let mut fixture = Self::with_workflow(support, true);
         assert_eq!(
             fixture.attempt.command().task_ref().task_id().as_str(),
             "prepare"

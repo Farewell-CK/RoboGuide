@@ -531,6 +531,15 @@ fn cancelling_mission_restores_and_waits_for_explicit_finalization() {
     let checkpoint = orchestrator
         .checkpoint_json()
         .expect("cancelling Mission serializes");
+    let held = control.group(&group_id).unwrap();
+    assert!(
+        held.task_executions()
+            .any(|task| task.lifecycle() == TaskExecutionLifecycle::Ready)
+    );
+    assert!(
+        held.task_executions()
+            .any(|task| task.lifecycle() == TaskExecutionLifecycle::Pending)
+    );
     let mut restored =
         MissionOrchestrator::restore_json(&checkpoint).expect("cancelling Mission restores");
     restored
@@ -571,5 +580,12 @@ fn cancelling_mission_restores_and_waits_for_explicit_finalization() {
             .expect("Group retained as history")
             .lifecycle(),
         GroupLifecycle::Released
+    );
+    assert!(
+        control
+            .group(&group_id)
+            .unwrap()
+            .task_executions()
+            .all(|task| task.lifecycle() == TaskExecutionLifecycle::Cancelled)
     );
 }
