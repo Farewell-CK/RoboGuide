@@ -191,8 +191,15 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             .lock()
             .map_err(|_| "controller lock is poisoned")?;
         drop(lock);
+        let cloning = StageObservation::start(
+            self.diagnostics,
+            DiagnosticKind::Other,
+            DiagnosticStage::Clone,
+            None,
+        );
         let mut working = live.clone();
         drop(live);
+        drop(cloning);
         let only_periodic = inputs.iter().all(|(event, _)| {
             matches!(event, GrpcNodeEvent::NodeMessage { message, .. }
                 if matches!(message.message, Some(

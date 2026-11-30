@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{TcpListenerStream, UnboundedReceiverStream};
 
+mod writer_bench;
+
 /// One shared Controller receive clock, advanced explicitly by the deterministic fixture.
 #[derive(Default)]
 struct TestClock(AtomicU64);
@@ -111,6 +113,11 @@ impl Fixture {
 
     /// Uses an explicit source declaration while retaining both real transport and Control paths.
     async fn with_registration(registration: fn(usize) -> wire::NodeRegistration) -> Self {
+        Self::with_peers(2, registration).await
+    }
+
+    /// Negotiates the requested number of independent sessions before sampling their facts.
+    async fn with_peers(count: usize, registration: fn(usize) -> wire::NodeRegistration) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let events = state::SqliteEventLog::open(directory.path().join("events.sqlite3")).unwrap();
         let clock = Arc::new(TestClock(AtomicU64::new(1)));
@@ -167,7 +174,7 @@ impl Fixture {
             address,
             server,
         };
-        for index in 0..2 {
+        for index in 0..count {
             let declared = registration(index);
             let (sender, mut incoming) = fixture.pending(declared).await;
             let delivery = fixture.next().await;
