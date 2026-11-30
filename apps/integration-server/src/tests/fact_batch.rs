@@ -873,8 +873,25 @@ async fn rejected_owner_fact_does_not_discard_another_sessions_accepted_fact() {
         )
         .await;
     let second = fixture.heartbeat_with_health(0, 2, 5, "degraded").await;
+    // Retain the old array encoder as an independent check on the journal identity.
+    let old_inputs = [first.event(), second.event()]
+        .map(|event| serde_json::json!({"event":event,"received_at_ms":5}));
+    let digest = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&old_inputs).unwrap())
+    );
     let before = fixture.events.latest_sequence().unwrap();
     fixture.run(vec![first, second]).unwrap();
+    assert_eq!(
+        fixture
+            .events
+            .control_command_journal()
+            .unwrap()
+            .last()
+            .unwrap()
+            .input_digest,
+        digest
+    );
     fixture.ack(0, 2).await;
     let error = tokio::time::timeout(Duration::from_secs(2), fixture.peers[1].incoming.message())
         .await
@@ -902,6 +919,149 @@ async fn rejected_owner_fact_does_not_discard_another_sessions_accepted_fact() {
             .router
             .session_is_current("worker-0", &fixture.peers[0].session)
             .unwrap()
+    );
+}
+
+/// A late second record must not leak the tentative replacement of the first one.
+#[tokio::test]
+async fn rejected_state_candidate_preserves_payload_and_other_peer_commit() {
+    /// Returns two distinct declared exports to exercise rejection after a valid record.
+    fn two_exports(index: usize) -> wire::NodeRegistration {
+        let mut node = registration(index);
+        for name in ["first", "last"] {
+            node.state_exports.push(wire::StateExportDescriptor {
+                export_id: name.into(),
+                local_system_id: "worker-runtime".into(),
+                object_class: wire::StateObjectClass::Node as i32,
+                object_type: "fixture".into(),
+                object_id: node.node_id.clone(),
+                semantic: wire::StateSemantic::Observed as i32,
+                payload_schema: "test.reading/v1".into(),
+                valid_for_ms: 1000,
+            });
+        }
+        node
+    }
+    let mut fixture = Fixture::with_registration(two_exports).await;
+    // At receive time 7, replacing "first" is valid but "last" (last updated at 8) is stale.
+    for (seq, at, names) in [
+        (1, 4, &["first"][..]),
+        (2, 8, &["last"][..]),
+        (3, 7, &["first", "last"][..]),
+    ] {
+        fixture.clock.0.store(at, Ordering::Relaxed);
+        let peer = &fixture.peers[0];
+        peer.sender
+            .send(wire::NodeMessage {
+                message: Some(NodePayload::StateObservationBatch(
+                    wire::StateObservationBatch {
+                        session_id: peer.session.clone(),
+                        sequence: seq,
+                        observations: names
+                            .iter()
+                            .map(|name| wire::StateObservation {
+                                export_id: (*name).into(),
+                                json_value: serde_json::to_vec(&seq).unwrap(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    },
+                )),
+            })
+            .unwrap();
+        let delivery = fixture.next().await;
+        if seq < 3 {
+            fixture.run(vec![delivery]).unwrap();
+            fixture.ack(0, seq).await;
+        } else {
+            let previous = fixture
+                .controller
+                .lock()
+                .unwrap()
+                .bridge
+                .state_records()
+                .records();
+            let other = fixture.heartbeat_with_health(1, 1, 9, "degraded").await;
+            fixture.run(vec![delivery, other]).unwrap();
+            fixture.ack(1, 1).await;
+            assert!(
+                !fixture
+                    .router
+                    .session_is_current("worker-0", &fixture.peers[0].session)
+                    .unwrap()
+            );
+            let live = fixture.controller.lock().unwrap();
+            assert_eq!(live.bridge.state_records().records(), previous);
+            let saved: ServerCheckpoint = serde_json::from_str(
+                &fixture
+                    .events
+                    .load_checkpoint()
+                    .unwrap()
+                    .unwrap()
+                    .checkpoint_json,
+            )
+            .unwrap();
+            let inner: serde_json::Value = serde_json::from_str(&saved.integration_json).unwrap();
+            assert_eq!(
+                inner["state_records"],
+                serde_json::to_value(previous).unwrap()
+            );
+            assert_eq!(
+                fixture
+                    .events
+                    .decoded_events()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| matches!(
+                        row.payload(),
+                        domain::EventPayload::StateRecordObserved { .. }
+                    ))
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+/// The borrowed writer retains the owned wrapper's byte order, nulls and escaped nested strings.
+#[tokio::test]
+async fn borrowed_checkpoint_matches_owned_wrapper_and_rejects_wrong_inner_schema() {
+    let fixture = Fixture::new().await;
+    fixture.submit(None);
+    let mut live = fixture.controller.lock().unwrap();
+    live.verifier_source_digest = Some("source-with-\"escaped\"-quotes".into());
+    live.verifier_seen
+        .insert(("mission-a".into(), "task-a".into(), "receipt-a".into()));
+    assert!(
+        live.bridge
+            .checkpoint_json_for_schema("wrong-generation")
+            .is_err()
+    );
+    let owned = ServerCheckpoint {
+        schema: SERVER_CHECKPOINT_SCHEMA.into(),
+        integration_json: live.bridge.checkpoint_json().unwrap(),
+        orchestration_json: live.orchestrator.checkpoint_json().unwrap(),
+        published_deployments: live.published_deployments.clone(),
+        hazards: Some(live.hazards.clone()),
+        federation: live.federation.clone(),
+        runtime_revisions: live.runtime_revisions.clone(),
+        replication_profile: live
+            .bridge
+            .event_sink()
+            .replication_profile()
+            .map(str::to_owned),
+        mission_admissions: live.mission_admissions.clone(),
+        memory_preparation: live.memory_preparation.clone(),
+        memory_use: live.memory_use.clone(),
+        memory_handoffs: live.memory_handoffs.clone(),
+        memory_imports: live.memory_imports.clone(),
+        safety_stops: live.safety_stops.clone(),
+        verifier_seen: live.verifier_seen.clone(),
+        verifier_source_digest: live.verifier_source_digest.clone(),
+    };
+    assert_eq!(
+        server_checkpoint_json(&live).unwrap(),
+        serde_json::to_string(&owned).unwrap()
     );
 }
 
@@ -1054,6 +1214,12 @@ async fn collector_preserves_registration_update_barrier_order() {
     assert!(fact_is_barrier(barrier.event()));
     fixture.run(deliveries).unwrap();
     fixture.ack(0, 1).await;
+    assert!(
+        tokio::time::timeout(Duration::ZERO, fixture.peers[1].incoming.message())
+            .await
+            .is_err(),
+        "the prior batch must not acknowledge the registration barrier"
+    );
     fixture.run(vec![barrier]).unwrap();
     fixture.ack(1, 1).await;
 }

@@ -47,7 +47,20 @@ async fn capability_readiness_is_observed_independently_from_health() {
     assert!(available_registration.capabilities[0].available);
 
     let mut sequence = 0;
-    let mut previous = readiness_snapshot(&unavailable);
+    let mut previous = readiness_snapshot(engine.catalog(), unavailable.capabilities());
+    // A failed probe task may supply only this diagnostic key. The declared gated
+    // capability is still unavailable on wire, so the effective registration is unchanged.
+    let diagnostic_only = BTreeMap::from([(
+        "readiness-task".into(),
+        crate::CapabilityReadinessFact {
+            available: false,
+            detail: "probe task failed".into(),
+        },
+    )]);
+    assert_eq!(
+        previous,
+        readiness_snapshot(engine.catalog(), &diagnostic_only)
+    );
     let changed = management_messages(
         "session-a",
         "lease-a",

@@ -112,11 +112,14 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
     }
 
     /// Preserves the latest durable sample and its original timestamps in the checkpoint.
-    pub(super) fn checkpoint_state_records(&self) -> Vec<StateRecord> {
+    pub(super) fn checkpoint_state_records(&self) -> Vec<&StateRecord> {
         self.state_records
-            .snapshots()
-            .into_iter()
-            .map(|live| self.deferred_state.get(live.key()).cloned().unwrap_or(live))
+            .iter_records()
+            .map(|live| {
+                self.deferred_state
+                    .get(live.key())
+                    .map_or(live, std::sync::Arc::as_ref)
+            })
             .collect()
     }
 
@@ -186,7 +189,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             .deferred_state
             .get(key)
             .cloned()
-            .or_else(|| previous.record(key));
+            .or_else(|| previous.shared_record(key));
         if let Some(durable) = durable
             && durable.payload_schema() == record.payload_schema()
             && durable.source_epoch() == record.source_epoch()
