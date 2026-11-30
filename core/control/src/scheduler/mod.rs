@@ -450,7 +450,7 @@ pub struct SchedulingSnapshot {
     /// Fresh source-aware cost evidence, keyed by candidate Node.
     cost_evidence: BTreeMap<NodeId, SchedulingCostEvidence>,
     /// Exact deployment-authorized observations, including unavailable evidence.
-    policy_cost_evidence: BTreeMap<NodeId, domain::SchedulingCostAssessment>,
+    policy_cost_evidence: BTreeMap<NodeId, Vec<domain::SchedulingCostAssessment>>,
 }
 
 /// Bounded source-aware scheduling cost evidence used only for deterministic candidate ordering.
@@ -587,27 +587,78 @@ impl SchedulingSnapshot {
             receipt
                 .validate()
                 .map_err(SchedulerError::InvalidCostEvidence)?;
-            if self
+            let sources = self
                 .policy_cost_evidence
-                .insert(receipt.policy.node_id.clone(), receipt)
-                .is_some()
-            {
+                .entry(receipt.policy.node_id.clone())
+                .or_default();
+            if sources.iter().any(|old| {
+                old.policy.capability_kind == receipt.policy.capability_kind
+                    && old.policy.operation == receipt.policy.operation
+            }) {
                 return Err(SchedulerError::InvalidCostEvidence(
                     "duplicate candidate cost policy".into(),
                 ));
             }
+            sources.push(receipt);
         }
         Ok(self)
     }
 
     /// Returns original policy-based observations in deterministic candidate order.
     pub fn policy_cost_evidence(&self) -> impl Iterator<Item = &domain::SchedulingCostAssessment> {
-        self.policy_cost_evidence.values()
+        self.policy_cost_evidence.values().flatten()
+    }
+
+    /// Chooses the best matching source independently of its score or freshness.
+    fn policy_for_scope(
+        &self,
+        node: &NodeId,
+        kind: Option<domain::CapabilityKind>,
+        op: Option<&domain::OperationRef>,
+    ) -> Option<&domain::SchedulingCostAssessment> {
+        self.policy_cost_evidence
+            .get(node)?
+            .iter()
+            .filter_map(|r| r.policy.scope_rank(kind, op).map(|rank| (rank, r)))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, r)| r)
+    }
+
+    /// Retains the union of the interpretations used by these Roles, in stable candidate order.
+    fn decision_costs<'a>(
+        &self,
+        scopes: impl IntoIterator<
+            Item = (
+                Option<domain::CapabilityKind>,
+                Option<&'a domain::OperationRef>,
+            ),
+        >,
+    ) -> Vec<domain::SchedulingCostAssessment> {
+        let mut original = BTreeMap::new();
+        for (kind, op) in scopes {
+            for node in self.policy_cost_evidence.keys() {
+                if let Some(receipt) = self.policy_for_scope(node, kind, op) {
+                    original.insert((node, &receipt.policy.policy.policy_id), receipt);
+                }
+            }
+        }
+        original.into_values().cloned().collect()
     }
 
     /// Ranks measured costs before unknown; explicit unknown policy never borrows compatibility scores.
     pub fn candidate_cost(&self, node: &NodeId, now: TimestampMs) -> u128 {
-        if let Some(receipt) = self.policy_cost_evidence.get(node) {
+        self.scoped_cost(node, None, None, now)
+    }
+
+    /// Ranks a candidate at the scheduling time using only its most specific original Role policy.
+    fn scoped_cost(
+        &self,
+        node: &NodeId,
+        kind: Option<domain::CapabilityKind>,
+        op: Option<&domain::OperationRef>,
+        now: TimestampMs,
+    ) -> u128 {
+        if let Some(receipt) = self.policy_for_scope(node, kind, op) {
             return receipt
                 .record
                 .as_ref()

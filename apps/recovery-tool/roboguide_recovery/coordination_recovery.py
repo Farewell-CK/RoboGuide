@@ -13,6 +13,10 @@ from .snapshot_references import canonical
 WRAPPER = "roboguide.controller-checkpoint/v59"
 REVISION = "roboguide.runtime-plan-revision/v0.6"
 KINDS = {"running-preemption", "coupled-recovery", "handoff", "regrasp"}
+ACTIVE_GATE_SCHEMAS = {
+    "roboguide.decision-policy-registry/v0.3",
+    "roboguide.decision-policy-registry/v0.4",
+}
 
 
 def _digest(value: Any) -> str:
@@ -250,7 +254,7 @@ def validate(connection: sqlite3.Connection) -> None:
         if (
             (wrapper.get("hazards") or {}).get("watches")
             or any(
-                registry["schema_version"] == "roboguide.decision-policy-registry/v0.3"
+                registry["schema_version"] in ACTIVE_GATE_SCHEMAS
                 for registry in histories.values()
             )
             or any(
@@ -271,7 +275,7 @@ def validate(connection: sqlite3.Connection) -> None:
         for gate in registry["gates"].values():
             timeout = gate.get("active_stop_timeout_ms")
             if timeout is not None and (
-                registry["schema_version"] != "roboguide.decision-policy-registry/v0.3"
+                registry["schema_version"] not in ACTIVE_GATE_SCHEMAS
                 or not _integer(timeout, 3_600_000)
                 or timeout == 0
                 or "readiness" not in gate["policy"]["allowed_decisions"]

@@ -286,7 +286,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "core/orchestration/src/mission/scheduling.rs": "a63c8641dad578c2186af2e7d1ec36774a2c9cb15e13b5ab11c7ca4eb9409549",
+        "core/orchestration/src/mission/scheduling.rs": "1a1aeff1fb7d288d0acf60eae51e992b3dadb6b3cd7f0c23f5087994e920693c",
         "core/control/src/coordination.rs": "3ea2256f88d51791847b659ed675dd580ca7ecc34eb7408ed8c4ff39e6f61683",
         "apps/integration-server/src/application/write_gate.rs": "98ab31b6533e22cca8517e656c624f5620b3f5775f50f2bf3e5f0cce786813e4",
         "core/node-service/src/engine/admission.rs": "af8472ae851a6a07d08d1efff5beff144866529ff0b4d76e6e71e9018f39bad7"
@@ -333,7 +333,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "core/orchestration/src/mission/scheduling.rs": "a63c8641dad578c2186af2e7d1ec36774a2c9cb15e13b5ab11c7ca4eb9409549",
+        "core/orchestration/src/mission/scheduling.rs": "1a1aeff1fb7d288d0acf60eae51e992b3dadb6b3cd7f0c23f5087994e920693c",
         "core/control/src/coordination.rs": "3ea2256f88d51791847b659ed675dd580ca7ecc34eb7408ed8c4ff39e6f61683",
         "apps/integration-server/src/application/write_gate.rs": "98ab31b6533e22cca8517e656c624f5620b3f5775f50f2bf3e5f0cce786813e4",
         "core/node-service/src/engine/admission.rs": "af8472ae851a6a07d08d1efff5beff144866529ff0b4d76e6e71e9018f39bad7"
@@ -560,7 +560,7 @@
       "height": 1024,
       "evidence_sha256": {
         "apps/integration-server/src/application/safety_stop.rs": "f4cd49353e0bd232aa8e6fae6b9bf3d3d6bbe79a8900747e9472a00402093a05",
-        "apps/integration-server/src/application/recovery.rs": "f7076af45186893569e7babdb8fcca8f51b0265caedf594f084a97dba9d229cd",
+        "apps/integration-server/src/application/recovery.rs": "da0de845dccb712e4cf8cdfaaf58b29d7cbdf9cd3462930101bcb7e27642b1d8",
         "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/recovery.zh.reference-v2.txt",
@@ -606,7 +606,7 @@
       "height": 1024,
       "evidence_sha256": {
         "apps/integration-server/src/application/safety_stop.rs": "f4cd49353e0bd232aa8e6fae6b9bf3d3d6bbe79a8900747e9472a00402093a05",
-        "apps/integration-server/src/application/recovery.rs": "f7076af45186893569e7babdb8fcca8f51b0265caedf594f084a97dba9d229cd",
+        "apps/integration-server/src/application/recovery.rs": "da0de845dccb712e4cf8cdfaaf58b29d7cbdf9cd3462930101bcb7e27642b1d8",
         "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/recovery.en.reference-v2.txt",

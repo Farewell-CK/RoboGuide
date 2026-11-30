@@ -15,7 +15,7 @@ from roboguide_recovery.snapshot_references import canonical
 from test_capacity_recovery import database, wrapper
 
 
-def evidence() -> dict[str, Any]:
+def evidence(version: int = 3) -> dict[str, Any]:
     """Build a labelled original-attempt/gate graph for SQL mutation checks."""
     result = wrapper()
     result["schema"] = WRAPPER
@@ -27,7 +27,7 @@ def evidence() -> dict[str, Any]:
         "execution_generation": 1,
     }
     registry = {
-        "schema_version": "roboguide.decision-policy-registry/v0.3",
+        "schema_version": f"roboguide.decision-policy-registry/v0.{version}",
         "revision": 1,
         "gates": {
             "unit-hazard": {
@@ -64,14 +64,29 @@ def evidence() -> dict[str, Any]:
     return result
 
 
-def test_original_hazard_references_are_checked_without_mutating_sql(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [3, 4])
+def test_original_hazard_references_are_checked_without_mutating_sql(
+    tmp_path: Path, version: int
+) -> None:
     """Reading the original reference graph changes neither its rows nor its immutable hashes."""
-    with closing(database(tmp_path / "original.sqlite3", evidence())) as sql:
+    with closing(database(tmp_path / "original.sqlite3", evidence(version))) as sql:
         sql.execute("UPDATE controller_checkpoint SET schema=?", (WRAPPER,))
         sql.commit()
         original = list(sql.iterdump())
         validate(sql)
         assert list(sql.iterdump()) == original
+
+
+def test_registry_v4_requires_hazard_capable_wrapper_even_without_watches(tmp_path: Path) -> None:
+    """Preserve v0.3's wrapper boundary for v0.4 before any active watch is created."""
+    value = evidence(4)
+    value["schema"] = "roboguide.controller-checkpoint/v58"
+    value.pop("hazards")
+    with closing(database(tmp_path / "registry.sqlite3", value)) as sql:
+        sql.execute("UPDATE controller_checkpoint SET schema=?", (value["schema"],))
+        sql.commit()
+        with pytest.raises(ValueError, match="old Controller wrapper"):
+            validate(sql)
 
 
 @pytest.mark.parametrize(

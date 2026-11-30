@@ -15,6 +15,35 @@ impl ControlPlane {
         mission: &MissionId,
         now: TimestampMs,
     ) -> Vec<SchedulingCostAssessment> {
+        self.assess_cost_sources(state, mission, now, |_| true)
+    }
+
+    /// Samples only potential ordering policies for the supplied original Role capabilities and operations.
+    pub fn scoped_scheduling_cost_assessments<S: SharedNodeStateReader>(
+        &self,
+        state: &S,
+        mission: &MissionId,
+        now: TimestampMs,
+        scopes: &[(
+            Option<domain::CapabilityKind>,
+            Option<&domain::OperationRef>,
+        )],
+    ) -> Vec<SchedulingCostAssessment> {
+        self.assess_cost_sources(state, mission, now, |policy| {
+            scopes
+                .iter()
+                .any(|&(kind, op)| policy.scope_rank(kind, op).is_some())
+        })
+    }
+
+    /// Evaluates original observations only for enabled, matching, tenant-owned source contracts.
+    fn assess_cost_sources<S: SharedNodeStateReader>(
+        &self,
+        state: &S,
+        mission: &MissionId,
+        now: TimestampMs,
+        applies: impl Fn(&domain::SchedulingCostPolicy) -> bool,
+    ) -> Vec<SchedulingCostAssessment> {
         let Some(registry) = self.decision_policy_registry() else {
             return Vec::new();
         };
@@ -26,7 +55,7 @@ impl ControlPlane {
         registry
             .scheduling_costs
             .values()
-            .filter(|policy| policy.enabled && policy.tenant_id == tenant)
+            .filter(|policy| policy.enabled && policy.tenant_id == tenant && applies(policy))
             .map(|policy| {
                 let current = state.node(&policy.node_id).is_some()
                     && self.node_tenant_allowed(mission, &policy.node_id);
@@ -123,7 +152,13 @@ impl ControlPlane {
                         "scheduling cost original policy history is absent".into(),
                     )
                 })?;
-            if !candidates.insert(&receipt.policy.node_id)
+            if !candidates.insert((
+                &receipt.policy.node_id,
+                receipt.policy.capability_kind,
+                &receipt.policy.operation,
+            )) || evidence
+                .first()
+                .is_some_and(|first| first.registry_digest != receipt.registry_digest)
                 || self.mission_tenant(mission) != Some(receipt.policy.tenant_id.as_str())
                 || registry
                     .scheduling_costs

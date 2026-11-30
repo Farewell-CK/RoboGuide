@@ -1,7 +1,8 @@
 //! Explicit planning-only cost sources, unavailable measurements and immutable decision provenance.
 
 use crate::{
-    DecisionEvidencePolicy, DecisionKind, EvidenceDisposition, NodeId, StateRecord, TimestampMs,
+    CapabilityKind, DecisionEvidencePolicy, DecisionKind, EvidenceDisposition, NodeId,
+    OperationRef, StateRecord, TimestampMs,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -69,6 +70,12 @@ pub struct SchedulingCostPolicy {
     pub enabled: bool,
     /// Exact configured candidate; the Core never invents an inventory.
     pub node_id: NodeId,
+    /// Exact coarse capability requested by a Role, when independently declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_kind: Option<CapabilityKind>,
+    /// Exact operation from the Role's accepted execution intent, independently of its capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationRef>,
     /// Original source, schema, TTL, confidence and conflict admission.
     pub policy: DecisionEvidencePolicy,
     /// Explicit bounded metric normalization and preference.
@@ -76,6 +83,22 @@ pub struct SchedulingCostPolicy {
 }
 
 impl SchedulingCostPolicy {
+    /// Ranks applicable scopes by operation first, then capability; all declared axes must match.
+    pub fn scope_rank(
+        &self,
+        capability: Option<CapabilityKind>,
+        operation: Option<&OperationRef>,
+    ) -> Option<(bool, bool)> {
+        (self
+            .capability_kind
+            .is_none_or(|kind| Some(kind) == capability)
+            && self
+                .operation
+                .as_ref()
+                .is_none_or(|op| Some(op) == operation))
+        .then_some((self.operation.is_some(), self.capability_kind.is_some()))
+    }
+
     /// Rejects implicit sources, ambiguous units, repeated metrics and overflowing aggregate scores.
     pub fn validate(&self) -> Result<(), String> {
         self.policy.validate().map_err(|error| error.to_string())?;
