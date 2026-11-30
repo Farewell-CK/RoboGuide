@@ -63,6 +63,14 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
 
     /// Serializes a versioned checkpoint of Control, Shared State, and Runtime projections.
     pub fn checkpoint_json(&self) -> Result<String, IntegrationRuntimeError> {
+        self.checkpoint_json_for_schema(CONTROLLER_CHECKPOINT_SCHEMA)
+    }
+
+    /// Verifies the wrapper's expected schema on the exact typed value sent to the serializer.
+    pub fn checkpoint_json_for_schema(
+        &self,
+        expected: &str,
+    ) -> Result<String, IntegrationRuntimeError> {
         let checkpoint = ControllerCheckpoint {
             schema: CONTROLLER_CHECKPOINT_SCHEMA.to_string(),
             control: self.control.checkpoint(),
@@ -71,6 +79,11 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             task_satisfaction: self.task_satisfaction.snapshots(),
             runtime: self.runtime.checkpoint(),
         };
+        if checkpoint.schema != expected {
+            return Err(IntegrationRuntimeError::Checkpoint(
+                "Integration checkpoint schema changed unexpectedly".into(),
+            ));
+        }
         serde_json::to_string(&checkpoint)
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))
     }
