@@ -254,8 +254,7 @@ def validate(connection: sqlite3.Connection) -> None:
         if (
             (wrapper.get("hazards") or {}).get("watches")
             or any(
-                registry["schema_version"] in ACTIVE_GATE_SCHEMAS
-                for registry in histories.values()
+                registry["schema_version"] in ACTIVE_GATE_SCHEMAS for registry in histories.values()
             )
             or any(
                 candidate.get("coordination")
