@@ -2406,6 +2406,9 @@ original output and use the existing bounded regeneration budget. Ordinary endpo
 timely per-Task verifiers must not inherit a global terminal-world barrier. See ADR-0109.
 
 ADR-0259 defines the dependency-window projection in Orchestration and its opt-in Controller view.
+The optional integrations/compute-cost-provider samples Node-local scheduling metrics;
+its bounded vendor probes are independent of the zero-subprocess Memory provider.
+Do not use sampled load or free memory as resource capacity, eligibility or quota.
 Submission and read-only validation share the declaration-only lower bound. Caller-supplied history
 stays advisory. The Mission view and Workbench expose the scheduler's existing retry disposition.
 See the Controller timing preview and rendezvous replay tests before changing either boundary.

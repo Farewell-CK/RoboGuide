@@ -1,0 +1,24 @@
+{
+  "schema_version": "roboguide.decision-policy-registry/v0.2",
+  "registry_id": "compute-example",
+  "revision": 1,
+  "gates": {},
+  "scheduling_costs": {
+    "gpu-load": {
+      "tenant_id": "local", "enabled": true, "node_id": "NODE_ID",
+      "policy": {
+        "schema": "roboguide.decision-evidence-policy/v0.1", "policy_id": "gpu-load", "revision": 1,
+        "object": {"class": "node", "object_type": "compute-cost", "object_id": "NODE_ID"},
+        "channel_id": "scheduling-cost", "allowed_semantics": ["observed"],
+        "allowed_sources": [{"owner": "node", "node_id": "NODE_ID", "local_system_id": "compute-metrics"}],
+        "max_age_ms": 10000, "min_confidence_millionths": null,
+        "allowed_decisions": ["schedule"], "reducer": "require_equivalent",
+        "payload_schema": "roboguide.scheduling-metrics/v0.1"
+      },
+      "terms": [
+        {"metric": "load_millionths", "weight": 1, "units_per_cost": 50000, "maximum": 1024000000, "prefer_higher": false},
+        {"metric": "gpu_memory_bytes", "weight": 1, "units_per_cost": 536870912, "maximum": 1099511627776, "prefer_higher": true}
+      ]
+    }
+  }
+}

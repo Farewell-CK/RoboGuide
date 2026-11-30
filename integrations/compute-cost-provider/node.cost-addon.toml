@@ -1,0 +1,44 @@
+# Append to the Node config and substitute its enrolled identity for NODE_ID.
+[[local_systems]]
+id = "compute-metrics"
+runtime_name = "compute-cost-provider"
+runtime_version = "v0.1"
+[local_systems.health]
+state_pointer = "/health_state"
+detail_pointer = "/detail"
+online = ["ONLINE"]
+degraded = ["DEGRADED"]
+offline = ["OFFLINE"]
+[local_systems.health.step]
+id = "compute-metrics-health"
+connection = "compute-metrics-http"
+[local_systems.health.step.operation]
+kind = "http"
+method = "GET"
+path = "/v1/health"
+
+[[connections]]
+id = "compute-metrics-http"
+driver = "http"
+local_system = "compute-metrics"
+endpoint = "http://127.0.0.1:18135"
+timeout_ms = 1500
+
+[[state_exports]]
+id = "scheduling-cost"
+owner = "compute-metrics"
+object_class = "node"
+object_type = "compute-cost"
+object_id = "NODE_ID"
+semantic = "observed"
+payload_schema = "roboguide.scheduling-metrics/v0.1"
+interval_ms = 2000
+valid_for_ms = 10000
+value_pointer = ""
+[state_exports.step]
+id = "sample-compute-metrics"
+connection = "compute-metrics-http"
+[state_exports.step.operation]
+kind = "http"
+method = "GET"
+path = "/v1/scheduling-cost"
