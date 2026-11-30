@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import unicodedata
 from collections import Counter
-from typing import cast
 
 from mission.controller import InventoryNode, InventorySnapshot, MissionControllerError
 from mission.models import JSONObject
@@ -65,37 +64,9 @@ def safe_text(value: str) -> str:
 
 
 def inventory_view(raw: JSONObject) -> InventorySnapshot:
-    """Validate complete inventory including current quantitative resource extensions.
-
-    The shared legacy MI parser receives its original field set. Optional current resource
-    metadata remains in the raw response and is validated here; no shared contract is changed.
-    """
-    normalized = cast(JSONObject, json.loads(json.dumps(raw)))
-    nodes = normalized.get("nodes")
-    if not isinstance(nodes, list):
-        raise WorkbenchError("库存响应缺少节点列表；不能计算节点数量。")
-    for raw_node in nodes:
-        if not isinstance(raw_node, dict):
-            raise WorkbenchError("节点资源响应格式错误。")
-        raw_resources = raw_node.get("resources")
-        if not isinstance(raw_resources, list):
-            raise WorkbenchError("节点资源响应格式错误。")
-        for resource in raw_resources:
-            if not isinstance(resource, dict):
-                raise WorkbenchError("资源格式错误。")
-            if "allocation_mode" in resource or "resource_class" in resource:
-                resource_class = resource.get("resource_class")
-                if (
-                    resource.get("allocation_mode") != "divisible"
-                    or not isinstance(resource_class, str)
-                    or not resource_class.strip()
-                    or resource.get("kind") != "compute"
-                ):
-                    raise WorkbenchError("资源分配声明格式错误。")
-                del resource["allocation_mode"]
-                del resource["resource_class"]
+    """Read the complete MI inventory contract and reject ambiguous display identities."""
     try:
-        snapshot = InventorySnapshot.from_json(normalized)
+        snapshot = InventorySnapshot.from_json(raw)
     except (MissionControllerError, ValueError, TypeError) as error:
         raise WorkbenchError("库存响应不符合当前读取合同；未生成部分统计。") from error
     identities = [identifier(node.node_id) for node in snapshot.nodes]

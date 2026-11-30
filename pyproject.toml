@@ -53,12 +53,14 @@ convention = "google"
 [tool.pytest.ini_options]
 addopts = "-q"
 pythonpath = [
+    "integrations/compute-cost-provider",
     "integrations/spatial-provider",
     "integrations/robonix-task",
     "apps/recovery-tool",
     "tools/deployment",
 ]
 testpaths = [
+    "integrations/compute-cost-provider/tests",
     "tools/onsite_arrival",
     "tools/quality",
     "tools/observability/tests",
@@ -82,6 +84,7 @@ files = [
     "apps/recovery-tool/roboguide_recovery",
     "apps/recovery-tool/tests",
     "integrations/memory-provider/roboguide_memory_provider",
+    "integrations/compute-cost-provider",
     "integrations/memory-provider/tests",
     "integrations/spatial-provider/roboguide_spatial_provider",
     "integrations/spatial-provider/tests",

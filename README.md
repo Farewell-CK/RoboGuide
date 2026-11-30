@@ -30,6 +30,7 @@ Proposal 不等于 Commit；本地 Completed 不等于目标达成。Unknown 保
 | 理解对象与架构 | [V2 语义](docs/architecture/v2/README.md) · [概念](docs/architecture/v2/concepts.md) |
 | 修改 Rust / Python 核心 | [模块地图](docs/guides/development/modules/domain-ports.md) · [开发规范](docs/guides/development/coding-standards.md) |
 | 接入机器人或 Provider | [开发与接入](docs/guides/integration/README.md) |
+| 为调度提供实测负载与可用显存 | [节点算力代价采样](integrations/compute-cost-provider/README.md) |
 | 部署、诊断、备份与恢复 | [运维](docs/operations/README.md) |
 | 查明版本和验证边界 | [版本](docs/reference/contracts-and-build.md) · [实现状态](docs/reference/implementation-status.md) |
 | 查证设计与历史结果 | [ADR](docs/reference/decision-guide.md) · [原始档案](docs/archive/README.md) |

@@ -167,14 +167,21 @@ pub struct DecisionPolicyRegistry {
 }
 
 impl DecisionPolicyRegistry {
+    /// Recognizes only registry generations whose original evidence contracts are implemented.
+    fn generation(&self) -> Result<u8, String> {
+        match self.schema_version.as_str() {
+            "roboguide.decision-policy-registry/v0.1" => Ok(1),
+            "roboguide.decision-policy-registry/v0.2" => Ok(2),
+            "roboguide.decision-policy-registry/v0.3" => Ok(3),
+            "roboguide.decision-policy-registry/v0.4" => Ok(4),
+            _ => Err("unknown decision policy registry schema".into()),
+        }
+    }
+
     /// Validates bounded policy contents without changing State, eligibility or ownership.
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(
-            self.schema_version.as_str(),
-            "roboguide.decision-policy-registry/v0.1"
-                | "roboguide.decision-policy-registry/v0.2"
-                | "roboguide.decision-policy-registry/v0.3"
-        ) || self.schema_version.ends_with("/v0.1") && !self.scheduling_costs.is_empty()
+        let generation = self.generation()?;
+        if generation == 1 && !self.scheduling_costs.is_empty()
             || self.scheduling_costs.len() > 128
             || self.registry_id.trim().is_empty()
             || self.registry_id.len() > 128
@@ -188,7 +195,14 @@ impl DecisionPolicyRegistry {
             cost.validate()?;
             if id != &cost.policy.policy_id
                 || self.gates.contains_key(id)
-                || cost.enabled && !candidates.insert((&cost.tenant_id, &cost.node_id))
+                || generation < 4 && (cost.operation.is_some() || cost.capability_kind.is_some())
+                || cost.enabled
+                    && !candidates.insert((
+                        &cost.tenant_id,
+                        &cost.node_id,
+                        cost.capability_kind,
+                        &cost.operation,
+                    ))
             {
                 return Err(
                     "scheduling cost identity or candidate has conflicting policies".into(),
@@ -197,7 +211,7 @@ impl DecisionPolicyRegistry {
         }
         for (id, gate) in &self.gates {
             if let Some(timeout) = gate.active_stop_timeout_ms
-                && (self.schema_version != "roboguide.decision-policy-registry/v0.3"
+                && (generation < 3
                     || !(1..=3_600_000).contains(&timeout)
                     || !gate
                         .policy
@@ -228,8 +242,7 @@ impl DecisionPolicyRegistry {
     /// Fences rollback, silent removal and same-revision interpretation changes.
     pub fn validates_successor(&self, next: &Self) -> Result<(), String> {
         next.validate()?;
-        if self.schema_version.ends_with("/v0.3") && !next.schema_version.ends_with("/v0.3")
-            || self.schema_version.ends_with("/v0.2") && next.schema_version.ends_with("/v0.1")
+        if self.generation()? > next.generation()?
             || self.registry_id != next.registry_id
             || self.revision > next.revision
             || self.revision == next.revision && self != next
@@ -249,6 +262,8 @@ impl DecisionPolicyRegistry {
                 .ok_or("cost policies must be retained and disabled, not removed")?;
             if old.tenant_id != new.tenant_id
                 || old.node_id != new.node_id
+                || old.capability_kind != new.capability_kind
+                || old.operation != new.operation
                 || old.policy.revision > new.policy.revision
                 || old != new && old.policy.revision == new.policy.revision
             {

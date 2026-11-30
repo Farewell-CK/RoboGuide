@@ -52,6 +52,16 @@ class MissionPlanError(ValueError):
     """Report a Mission Plan contract or graph invariant violation."""
 
 
+def valid_resource_class(value: object) -> bool:
+    """Check the nonblank compute unit class against the Controller's 128-byte UTF-8 limit."""
+    if not isinstance(value, str) or len(value) > 128 or not value.strip():
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 128
+    except UnicodeEncodeError:
+        return False
+
+
 def _object(value: JSONValue, path: str) -> JSONObject:
     """Return a JSON object or reject the value with its contract path."""
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):

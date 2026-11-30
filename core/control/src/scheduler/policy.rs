@@ -210,7 +210,14 @@ impl BoundedJointScheduler {
                     expansions,
                     duration_estimate: explicit_estimate.cloned(),
                     cost_evidence: snapshot.cost_evidence().cloned().collect(),
-                    policy_cost_evidence: snapshot.policy_cost_evidence().cloned().collect(),
+                    policy_cost_evidence: snapshot.decision_costs(requirement.roles().iter().map(
+                        |role| {
+                            (
+                                role.capability(),
+                                candidates.operation_for_role(role.role_id()),
+                            )
+                        },
+                    )),
                 };
                 return Ok(if starts_at <= context.now {
                     TaskSchedulingOutcome::SelectedNow(decision)
@@ -252,7 +259,7 @@ impl BoundedJointScheduler {
         let selection = select_role(
             state,
             role,
-            candidates.candidate_node_ids(),
+            candidates,
             snapshot,
             timestamp,
             snapshot
@@ -282,7 +289,9 @@ impl BoundedJointScheduler {
             selection.node_id().clone(),
             selection.resource_ids().to_vec(),
         )
-        .with_policy_cost_evidence(snapshot.policy_cost_evidence().cloned().collect());
+        .with_policy_cost_evidence(
+            snapshot.decision_costs([(role.capability(), candidates.operation())]),
+        );
         events.append(
             timestamp,
             correlation_id,
@@ -375,7 +384,12 @@ fn search_roles<S: SharedNodeStateReader>(
     let mut nodes = role_candidates.node_ids().to_vec();
     nodes.sort_by_key(|node| {
         (
-            snapshot.candidate_cost(node, starts_at),
+            snapshot.scoped_cost(
+                node,
+                role.capability(),
+                candidates.operation_for_role(role.role_id()),
+                starts_at,
+            ),
             candidates.initial_priority(role.role_id(), node, starts_at),
             node.clone(),
         )
@@ -568,13 +582,18 @@ fn checked_timestamp_add(
 fn select_role<S: SharedNodeStateReader>(
     state: &S,
     role: &RoleRequirement,
-    candidate_node_ids: &[NodeId],
+    candidates: &RecoveryCandidateSet,
     snapshot: &SchedulingSnapshot,
     starts_at: TimestampMs,
     ends_at: Option<TimestampMs>,
 ) -> Result<Option<RoleSchedulingSelection>, SchedulerError> {
-    let mut stable_candidates = candidate_node_ids.to_vec();
-    stable_candidates.sort_by_key(|node| (snapshot.candidate_cost(node, starts_at), node.clone()));
+    let mut stable_candidates = candidates.candidate_node_ids().to_vec();
+    stable_candidates.sort_by_key(|node| {
+        (
+            snapshot.scoped_cost(node, role.capability(), candidates.operation(), starts_at),
+            node.clone(),
+        )
+    });
     stable_candidates.dedup();
     for node_id in stable_candidates {
         let node = state

@@ -25,6 +25,7 @@ from mission.contract_values import (
     _exact_keys,
     _object,
     _text,
+    valid_resource_class,
 )
 from mission.memory_requirement import MemoryRequirement
 
@@ -268,12 +269,7 @@ class ResourceRequirement:
                 "resource demand requires a known category and positive 32-bit units"
             )
         if self.allocation_mode == "divisible":
-            if (
-                self.kind != "compute"
-                or self.resource_class is None
-                or not self.resource_class.strip()
-                or len(self.resource_class) > 128
-            ):
+            if self.kind != "compute" or not valid_resource_class(self.resource_class):
                 raise MissionPlanError(
                     "divisible Compute requires an explicit bounded resource_class"
                 )

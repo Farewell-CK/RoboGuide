@@ -379,7 +379,13 @@ pub(crate) fn validate_isolation_checkpoint_schema(saved: &ServerCheckpoint) -> 
                 .any(|state| state.uses_coordination_authority())
             || history.is_some_and(|history| {
                 history.values().any(|registry| {
-                    registry["schema_version"] == "roboguide.decision-policy-registry/v0.3"
+                    matches!(
+                        registry["schema_version"].as_str(),
+                        Some(
+                            "roboguide.decision-policy-registry/v0.3"
+                                | "roboguide.decision-policy-registry/v0.4"
+                        )
+                    )
                 })
             })
         {

@@ -455,11 +455,24 @@ pub(crate) fn resume_role_recovery(
         .bridge
         .control()
         .recovery_scheduling_snapshot(timestamp, need.group_id(), need.task_ref())?
-        .with_policy_cost_evidence(controller.bridge.control().scheduling_cost_assessments(
-            &state,
-            need.task_ref().mission_id(),
-            timestamp,
-        ))?;
+        .with_policy_cost_evidence(
+            controller
+                .bridge
+                .control()
+                .scoped_scheduling_cost_assessments(
+                    &state,
+                    need.task_ref().mission_id(),
+                    timestamp,
+                    &[(
+                        requirement
+                            .roles()
+                            .iter()
+                            .find(|role| role.role_id() == need.role_id())
+                            .and_then(domain::RoleRequirement::capability),
+                        Some(&operation),
+                    )],
+                ),
+        )?;
     let selection = scheduler.schedule_recovery(
         &state,
         &requirement,

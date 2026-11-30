@@ -326,11 +326,23 @@ impl MissionOrchestrator {
         } else {
             let snapshot = control
                 .scheduling_snapshot_for_task(timestamp, &group_id, task_ref)?
-                .with_policy_cost_evidence(control.scheduling_cost_assessments(
-                    state,
-                    task_ref.mission_id(),
-                    timestamp,
-                ))
+                .with_policy_cost_evidence(
+                    control.scoped_scheduling_cost_assessments(
+                        state,
+                        task_ref.mission_id(),
+                        timestamp,
+                        &requirement
+                            .roles()
+                            .iter()
+                            .map(|role| {
+                                (
+                                    role.capability(),
+                                    candidates.operation_for_role(role.role_id()),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                )
                 .map_err(|error| OrchestrationError::Mission(error.to_string()))?;
             let scheduler = BoundedJointScheduler::new();
             let outcome = match scheduler.schedule_task_with_snapshot_and_estimate(
