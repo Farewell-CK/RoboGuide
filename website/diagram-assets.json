@@ -559,7 +559,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/application/safety_stop.rs": "4dbd6aacf2381a2286542a55d420ca4fb2616531c93a5d4e983de1897e76f091",
+        "apps/integration-server/src/application/safety_stop.rs": "f4cd49353e0bd232aa8e6fae6b9bf3d3d6bbe79a8900747e9472a00402093a05",
         "apps/integration-server/src/application/recovery.rs": "f7076af45186893569e7babdb8fcca8f51b0265caedf594f084a97dba9d229cd",
         "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
       },
@@ -605,7 +605,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/application/safety_stop.rs": "4dbd6aacf2381a2286542a55d420ca4fb2616531c93a5d4e983de1897e76f091",
+        "apps/integration-server/src/application/safety_stop.rs": "f4cd49353e0bd232aa8e6fae6b9bf3d3d6bbe79a8900747e9472a00402093a05",
         "apps/integration-server/src/application/recovery.rs": "f7076af45186893569e7babdb8fcca8f51b0265caedf594f084a97dba9d229cd",
         "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
       },
