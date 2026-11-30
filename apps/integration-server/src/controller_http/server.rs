@@ -2932,6 +2932,13 @@ where
                         "review_due": execution.isolation().is_some_and(|hold| hold.is_review_due(clock.now())),
                         "new_execute_fenced": execution.isolation().is_some() || execution.is_crash_loop_quarantined(),
                         "ownership_retained": live.bridge.control().group(execution.group_id()).is_some_and(|group|group.lifecycle() != control::GroupLifecycle::Released),
+                        // The original group event keeps its anchor Task. These are current
+                        // active/blocked slots, not a claim about which Task caused the hold.
+                        "active_or_blocked_task_ids": live.bridge.control().group(execution.group_id())
+                            .filter(|group| group.lifecycle() == control::GroupLifecycle::Blocked)
+                            .into_iter().flat_map(|group| group.task_executions())
+                            .filter(|task| matches!(task.lifecycle(), domain::TaskExecutionLifecycle::Active | domain::TaskExecutionLifecycle::Blocked))
+                            .map(|task| task.task_ref().task_id().as_str()).collect::<Vec<_>>(),
                         "automatic_resource_release": false,
                         "automatic_node_replacement": false,
                     }),

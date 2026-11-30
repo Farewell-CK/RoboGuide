@@ -4,9 +4,27 @@ use crate::*;
 use integration::{GrpcNodeEventCompletion, GrpcNodeEventDelivery};
 use ports::{DiagnosticHandle, NodeFactMetadata};
 use sha2::{Digest as _, Sha256};
+use std::io::{BufWriter, Write as _};
 
 /// Shared or unclassified failures remain fatal to the application driver.
 type DriverError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Preserves the canonical JSON array used for command IDs without holding every fact and
+/// a second batch-sized byte buffer simultaneously. Object key ordering is part of the digest.
+fn fact_batch_digest(
+    inputs: &[(GrpcNodeEvent, Option<NodeFactMetadata>)],
+) -> Result<String, DriverError> {
+    let mut digest = Sha256::new();
+    {
+        let mut writer = BufWriter::new(&mut digest);
+        serde::Serializer::collect_seq(&mut serde_json::Serializer::new(&mut writer),
+            inputs.iter().map(|(event, metadata)| serde_json::json!({
+                "event":event, "received_at_ms":metadata.as_ref().map(|meta|meta.received_at.as_millis())
+            })))?;
+        writer.flush()?;
+    }
+    Ok(format!("sha256:{:x}", digest.finalize()))
+}
 
 /// Distinguishes conclusive input rejection from failures after authoritative reduction.
 enum FactFailure {
@@ -152,17 +170,12 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             .lock()
             .map_err(|_| "event-log write gate is poisoned")?;
         drop(wait);
+        let input_digest = fact_batch_digest(&inputs)?;
         if let Err(error) = self.events.begin_batch() {
             self.events
                 .disable_writes(&format!("Node transaction unavailable: {error}"), true)?;
             return Err(error.into());
         }
-        let input_digest = format!(
-            "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&inputs.iter().map(|(event, metadata)| {
-                serde_json::json!({"event":event,"received_at_ms":metadata.as_ref().map(|meta| meta.received_at.as_millis())})
-            }).collect::<Vec<_>>())?)
-        );
         let result = self.apply_open_batch(inputs, input_digest);
         if result.is_err() {
             let _ = self.events.rollback_batch();
@@ -191,8 +204,15 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             .lock()
             .map_err(|_| "controller lock is poisoned")?;
         drop(lock);
+        let cloning = StageObservation::start(
+            self.diagnostics,
+            DiagnosticKind::Other,
+            DiagnosticStage::Clone,
+            None,
+        );
         let mut working = live.clone();
         drop(live);
+        drop(cloning);
         let only_periodic = inputs.iter().all(|(event, _)| {
             matches!(event, GrpcNodeEvent::NodeMessage { message, .. }
                 if matches!(message.message, Some(
@@ -234,14 +254,6 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             let registration = matches!(event, GrpcNodeEvent::Registered { .. });
             let reduction =
                 StageObservation::start(self.diagnostics, kind, DiagnosticStage::Reduce, identity);
-            let safety_context = match &event {
-                GrpcNodeEvent::NodeMessage {
-                    node_id,
-                    session_id,
-                    ..
-                } => Some((node_id.clone(), session_id.clone())),
-                _ => None,
-            };
             let stop_receipt = match &event {
                 GrpcNodeEvent::NodeMessage { message, .. } => match &message.message {
                     Some(integration::grpc::v0_4::node_message::Message::CommandReceipt(
@@ -362,7 +374,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                     .bridge
                     .consume_received(event, received, now, &correlation)
                     .map_err(classify_fact_error)?;
-                if let Some((node_id, session_id)) = &safety_context {
+                if let Some((node_id, session_id)) = &session {
                     let node_id = domain::NodeId::new(node_id).map_err(|error| {
                         FactFailure::Fatal(Box::new(
                             orchestration::IntegrationRuntimeError::Domain(error),

@@ -95,19 +95,33 @@ pub(super) fn registration_from_catalog(catalog: &crate::CompiledLocalCatalog) -
 }
 
 /// Builds a complete registration from one current health/readiness observation.
+#[cfg(test)]
 pub(super) fn registration_from_observation(
     catalog: &crate::CompiledLocalCatalog,
     observation: &crate::NodeObservation,
 ) -> NodeRegistration {
-    registration_from_readiness(catalog, &readiness_snapshot(observation))
+    registration_from_readiness(
+        catalog,
+        &readiness_snapshot(catalog, observation.capabilities()),
+    )
 }
 
-/// Extracts the comparable exact-contract availability snapshot from one observation.
-pub(super) fn readiness_snapshot(observation: &crate::NodeObservation) -> BTreeMap<String, bool> {
-    observation
-        .capabilities()
+/// Compares only availability bits actually sent in registration; probe diagnostics belong to heartbeat.
+pub(super) fn readiness_snapshot(
+    catalog: &crate::CompiledLocalCatalog,
+    observed: &BTreeMap<String, crate::CapabilityReadinessFact>,
+) -> BTreeMap<String, bool> {
+    catalog
+        .capability_profiles()
         .iter()
-        .map(|(contract, fact)| (contract.clone(), fact.available))
+        .map(|(contract, profile)| {
+            (
+                contract.clone(),
+                observed
+                    .get(contract)
+                    .map_or_else(|| profile.readiness().is_none(), |fact| fact.available),
+            )
+        })
         .collect()
 }
 
@@ -120,7 +134,7 @@ pub(super) fn management_messages(
     observation: &crate::NodeObservation,
     previous_readiness: &mut BTreeMap<String, bool>,
 ) -> Vec<NodeMessage> {
-    let readiness = readiness_snapshot(observation);
+    let readiness = readiness_snapshot(catalog, observation.capabilities());
     let mut messages = Vec::with_capacity(2);
     if readiness != *previous_readiness {
         *sequence = sequence.saturating_add(1);
@@ -128,7 +142,7 @@ pub(super) fn management_messages(
             message: Some(NodePayload::RegistrationUpdate(RegistrationUpdate {
                 session_id: session_id.to_string(),
                 sequence: *sequence,
-                registration: Some(registration_from_observation(catalog, observation)),
+                registration: Some(registration_from_readiness(catalog, &readiness)),
             })),
         });
         *previous_readiness = readiness;
