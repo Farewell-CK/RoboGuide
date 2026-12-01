@@ -17,75 +17,58 @@ use std::collections::BTreeSet;
 /// Ordinary role recovery never creates this value. Control issues it only after validating the
 /// exact blocked role, existing Actor binding, current deployment registry and bounded evidence.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ActorTakeoverAuthorization {
-    /// Existing blocked Group whose role may consume this one-shot authority.
-    pub(super) group_id: ExecutionGroupId,
-    /// Exact Task containing the unbound Actor role.
-    pub(super) task_ref: TaskRef,
-    /// Exact role whose assignment may move.
-    pub(super) role_id: RoleId,
-    /// Logical Actor retaining Mission semantics across the physical takeover.
-    pub(super) actor_id: domain::ActorId,
-    /// Previously authoritative routing Node.
-    pub(super) previous_node_id: NodeId,
-    /// Previously authoritative physical entity.
-    pub(super) previous_entity_id: domain::PhysicalEntityId,
-    /// Operator-selected standby routing Node.
-    pub(super) replacement_node_id: NodeId,
-    /// Operator-selected standby physical entity.
-    pub(super) replacement_entity_id: domain::PhysicalEntityId,
-    /// Deployment registry identity used for both entities.
-    pub(super) registry_id: domain::PhysicalEntityRegistryId,
-    /// Exact current registry revision used to authorize the takeover.
-    pub(super) registry_revision: u64,
-    /// Digest of external stop/takeover evidence; bytes remain outside Control.
-    pub(super) evidence_digest: String,
-}
+#[serde(transparent)]
+pub struct ActorTakeoverAuthorization(pub(super) domain::ActorTakeoverTarget);
 
 impl ActorTakeoverAuthorization {
+    /// Returns the original target to compare with the operator's pre-stop request.
+    pub const fn target(&self) -> &domain::ActorTakeoverTarget {
+        &self.0
+    }
+
     /// Returns the blocked Group covered by this authorization.
     pub const fn group_id(&self) -> &ExecutionGroupId {
-        &self.group_id
+        &self.0.group_id
     }
     /// Returns the exact Task covered by this authorization.
     pub const fn task_ref(&self) -> &TaskRef {
-        &self.task_ref
+        &self.0.task_ref
     }
     /// Returns the exact role covered by this authorization.
     pub const fn role_id(&self) -> &RoleId {
-        &self.role_id
+        &self.0.role_id
     }
     /// Returns the logical Actor whose physical executor may change.
     pub const fn actor_id(&self) -> &domain::ActorId {
-        &self.actor_id
+        &self.0.actor_id
     }
     /// Returns the old authoritative Node.
     pub const fn previous_node_id(&self) -> &NodeId {
-        &self.previous_node_id
+        &self.0.previous_node_id
     }
     /// Returns the old physical entity.
     pub const fn previous_entity_id(&self) -> &domain::PhysicalEntityId {
-        &self.previous_entity_id
+        &self.0.previous_entity_id
     }
     /// Returns the selected standby Node.
     pub const fn replacement_node_id(&self) -> &NodeId {
-        &self.replacement_node_id
+        &self.0.replacement_node_id
     }
     /// Returns the selected standby physical entity.
     pub const fn replacement_entity_id(&self) -> &domain::PhysicalEntityId {
-        &self.replacement_entity_id
+        &self.0.replacement_entity_id
     }
     /// Returns the deployment registry identity.
     pub const fn registry_id(&self) -> &domain::PhysicalEntityRegistryId {
-        &self.registry_id
+        &self.0.registry_id
     }
     /// Returns the exact deployment registry revision.
     pub const fn registry_revision(&self) -> u64 {
-        self.registry_revision
+        self.0.registry_revision
     }
     /// Returns the external evidence digest.
     pub fn evidence_digest(&self) -> &str {
-        &self.evidence_digest
+        &self.0.evidence_digest
     }
 }
 

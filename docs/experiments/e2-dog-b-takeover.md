@@ -1,7 +1,7 @@
 # E2 Dog-B 接替：实施边界与当前进度
 
 Date: 2026-10-09
-Status: Core 显式接替 authority 正在实现；应用命令、双 Dog 场景及端到端实验尚未验收。
+Status: Control 与应用层接替 API 已接通。双 Dog 仿真与实机验收待独立运行。
 
 ## 已验证的 Dog-A
 
@@ -47,5 +47,10 @@ RecoveryAssignmentCommitted；296 RecoveryRebound。均属于 segment-1/t06/r06�
 6. 先做零模型进程验收，再在同一双 Dog 场景做 F0、Dog-A 恢复、Dog-B 接替对照。
    后续调用默认 `gpt-6.1-sol`；新原始数据保存在独立目录。
 
-尚未发布应用层 takeover API，也未形成 Dog-B 实验结果。本文中的 Core 进度不是已通过的
-端到端实验结论。
+Controller 提供 recovery-admin 路由 `POST /v1/executions/{execution_id}/takeover`，
+请求使用 `roboguide.actor-takeover-command/v0.1`。运行中可一次登记受控停机和指定备机。
+原角色已确认停机并释放时，也可在原预算内接替。原机 Cancelled、当前注册表与两个实体的
+路由、备机能力与恢复声明通过后，Control 才更新 ActorBinding。执行恢复视图的
+`actor_takeover` 展示等待、失效、过期或已消费的状态。
+三节点软件测试覆盖了下游任务随 Actor 切换，双 Dog 仿真和真实设备的物理停止仍需独立验收。
+完整请求和响应示例见 [ADR-0070](../decisions/0070-explicit-actor-takeover.md)。

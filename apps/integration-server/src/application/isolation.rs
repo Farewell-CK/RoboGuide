@@ -345,6 +345,18 @@ pub(crate) fn flush_unisolated_commands(
 
 /// Rejects old wrappers carrying hold/generation fields that an older binary would silently ignore.
 pub(crate) fn validate_isolation_checkpoint_schema(saved: &ServerCheckpoint) -> Result<(), String> {
+    if saved.schema != SERVER_CHECKPOINT_SCHEMA {
+        let integration: serde_json::Value =
+            serde_json::from_str(&saved.integration_json).map_err(|error| error.to_string())?;
+        if integration["runtime"]["recovery_stops"]
+            .as_object()
+            .is_some_and(|rows| rows.values().any(|row| row.get("actor_takeover").is_some()))
+        {
+            return Err(
+                "historical Controller wrapper cannot carry scoped Actor takeover stops".into(),
+            );
+        }
+    }
     if saved.schema != SERVER_CHECKPOINT_SCHEMA
         && saved
             .safety_stops

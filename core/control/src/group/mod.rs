@@ -512,6 +512,36 @@ fn validate_authoritative_actor_assignments(
                     role.role_id()
                 )));
             }
+            (None, None)
+                if control
+                    .actor_binding(plan.task_ref().mission_id(), actor_id)
+                    .is_some_and(|binding| binding.physical_entity_id().is_some()) =>
+            {
+                // A legacy plan can acquire its first physical binding through explicit takeover.
+                // Its downstream Tasks must reuse that exact routed identity.
+                let existing = control
+                    .actor_binding(plan.task_ref().mission_id(), actor_id)
+                    .expect("checked existing Actor");
+                let registry = control.physical_entity_registry().ok_or_else(|| {
+                    ControlError::InvalidProposal("takeover binding lacks current routing".into())
+                })?;
+                if existing.node_id() != assignment.node_id()
+                    || existing.registry_id() != Some(registry.registry_id())
+                    || !existing
+                        .registry_revision()
+                        .is_some_and(|revision| revision <= registry.revision())
+                    || registry
+                        .entity_for_node(assignment.node_id())
+                        .map(|entity| entity.entity_id())
+                        != existing.physical_entity_id()
+                {
+                    return Err(ControlError::InvalidProposal(
+                        "downstream Task conflicts with the established physical Actor binding"
+                            .into(),
+                    ));
+                }
+                existing.clone()
+            }
             (None, None) => domain::ActorBinding::new(
                 plan.task_ref().mission_id().clone(),
                 actor_id.clone(),

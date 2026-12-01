@@ -11,12 +11,15 @@ use domain::{ExecutionCommand, ExecutionGroupId, NodeId, ResourceId, RoleId, Tas
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 
+mod actor_takeover;
 mod checkpoint;
 mod dispatch;
 mod group_recovery;
 mod observation;
 mod progress;
 mod recovery_stop;
+use actor_takeover::StoredRecoveryStop;
+pub use actor_takeover::{ActorTakeoverIntent, ActorTakeoverPhase};
 pub use group_recovery::{GroupRecoveryDisposition, GroupRecoveryMember, GroupRecoveryStopIntent};
 pub use progress::{
     EXECUTION_PROGRESS_SCHEMA, OperationActivity, OperationProgressBatch, OperationProgressSample,
@@ -268,7 +271,7 @@ pub struct RuntimeExecutionCheckpoint {
     group_recoveries: Vec<GroupRecoveryStopIntent>,
     /// Explicit recovery cancellation purposes and original deadlines.
     #[serde(default)]
-    recovery_stops: BTreeMap<String, RecoveryStopIntent>,
+    recovery_stops: BTreeMap<String, StoredRecoveryStop>,
     /// Logical-slot counts serialized without composite JSON map keys.
     #[serde(default)]
     recovery_budgets: Vec<RecoveryBudget>,
@@ -365,7 +368,7 @@ pub struct RuntimeExecutionManager {
     /// Immutable bounded recovery rounds, separate from isolated Role stop/release purposes.
     group_recoveries: Vec<GroupRecoveryStopIntent>,
     /// Stop-and-replace is opt-in; ordinary cancellation has no recovery purpose.
-    recovery_stops: BTreeMap<String, RecoveryStopIntent>,
+    recovery_stops: BTreeMap<String, StoredRecoveryStop>,
     /// Logical-slot budgets cannot be reset by allocating a new physical attempt.
     recovery_budgets: BTreeMap<ExecutionSlot, RecoveryBudget>,
     /// Latest progress independent of execution lifecycle and health.
