@@ -179,6 +179,53 @@ def test_completed_sibling_has_no_inferred_stop_gap() -> None:
     assert "safety_stop" not in raw
 
 
+@pytest.mark.parametrize("status", ["Cancelled", "Failed", "Completed"])
+def test_terminal_attempt_with_unsettled_stop_reads_the_original_record(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """An unsettled summary selects its terminal attempt even beside a running sibling."""
+    client = DiagnosisController()
+    mission = client.mission(MISSION_ID)
+    mission["safety_stops"] = [
+        {
+            "task_id": "publish",
+            "node_id": "dog1",
+            "execution_id": EXECUTION_ID,
+            "stop_confirmed": False,
+            "settled": False,
+            "requires_manual_reconcile": True,
+            "phase": "ManualEscalation",
+            "reason": "summary only",
+        }
+    ]
+    monkeypatch.setattr(client, "mission", lambda _: mission)
+    attempts: JSONObject = {
+        "attempts": [
+            _attempt("build", execution="attempt:build", status="Running"),
+            _attempt(status=status),
+        ]
+    }
+    monkeypatch.setattr(client, "mission_attempts", lambda _: attempts)
+    result, raw = read_mission_diagnosis(client, MISSION_ID)
+    assert client.reads == ["mission", "stop"]
+    assert result.complete and f"原执行 {status}" in result.text
+    assert "安全声明或当时的会话不可用" in result.text and "summary only" not in result.text
+    assert "safety_stop" in raw and "缺少可核对" not in result.text
+
+
+def test_legacy_terminal_attempt_without_stop_summary_has_no_inferred_blocker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A legacy response with only a terminal attempt cannot identify a missing stop record."""
+    client = DiagnosisController()
+    monkeypatch.setattr(
+        client, "mission_attempts", lambda _: {"attempts": [_attempt(status="Cancelled")]}
+    )
+    result, raw = read_mission_diagnosis(client, MISSION_ID)
+    assert "缺少可核对的原执行记录" in result.text and "safety_stop" not in raw
+    assert "stop" not in client.reads
+
+
 def test_native_diagnosis_renders_host_facts_instead_of_the_final_model_claim(
     tmp_path: Path,
 ) -> None:

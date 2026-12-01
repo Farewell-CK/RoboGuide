@@ -107,6 +107,43 @@ def _timestamp(value: object) -> bool:
     return type(value) is int and value >= 0
 
 
+def _cancel_candidates(
+    mission: JSONObject, attempts: list[dict[str, str]], task_id: str
+) -> list[dict[str, str]]:
+    """Join unresolved stop summaries to original attempts before falling back to live statuses."""
+    scoped = [row for row in attempts if not task_id or row["task_id"] == task_id]
+    if "safety_stops" not in mission:
+        return [row for row in scoped if row["status"] in _IN_FLIGHT]
+    summaries = mission["safety_stops"]
+    if not isinstance(summaries, list) or len(summaries) > _MAX_ATTEMPTS:
+        raise WorkbenchError("安全停机摘要不可读或超过上限。")
+    by_id = {row["execution_id"]: row for row in scoped}
+    pending = []
+    covered: set[str] = set()
+    for stop in summaries:
+        if not isinstance(stop, dict):
+            raise WorkbenchError("安全停机摘要缺少身份。")
+        if task_id and stop.get("task_id") != task_id:
+            continue
+        execution = stop.get("execution_id")
+        if not isinstance(execution, str) or execution in covered:
+            raise WorkbenchError("安全停机摘要的执行身份缺失或重复。")
+        covered.add(execution)
+        if type(stop.get("settled")) is not bool or type(stop.get("stop_confirmed")) is not bool:
+            raise WorkbenchError("安全停机摘要的核对状态缺失。")
+        if stop["settled"] or stop["stop_confirmed"]:
+            continue
+        attempt = by_id.get(execution)
+        if attempt is None:
+            continue
+        if stop.get("task_id") != attempt["task_id"] or stop.get("node_id") != attempt["node_id"]:
+            raise WorkbenchError("安全停机摘要与原执行的步骤或节点不匹配。")
+        pending.append(attempt)
+    return pending or [
+        r for r in scoped if r["execution_id"] not in covered and r["status"] in _IN_FLIGHT
+    ]
+
+
 def _stop_lines(
     raw: JSONObject, mission: str, attempt: dict[str, str]
 ) -> tuple[list[str], bool, list[str]]:
@@ -198,16 +235,19 @@ def read_mission_diagnosis(
     original["execution_attempts"] = attempts
     components.append({"source": "执行尝试", "complete": True})
 
-    candidates = [
-        attempt
-        for attempt in current
-        if (not task_id or attempt["task_id"] == task_id)
-        and (
-            attempt["status"] in _IN_FLIGHT
-            if status == "Cancelling"
-            else attempt["status"] == "Unknown"
-        )
-    ]
+    if status == "Cancelling":
+        try:
+            candidates = _cancel_candidates(mission, current, task_id)
+        except WorkbenchError as error:
+            lines.append(safe_text(str(error)))
+            components.append({"source": "停止记录关联", "complete": False})
+            return finish()
+    else:
+        candidates = [
+            row
+            for row in current
+            if (not task_id or row["task_id"] == task_id) and row["status"] == "Unknown"
+        ]
     if not candidates:
         if task_id:
             lines.append(f"当前步骤 {safe_text(task_id)} · {tasks[task_id]}")

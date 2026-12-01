@@ -169,6 +169,26 @@ class CancellationActions:
         )
         self.actions.store.save()
         status = cast(str, response["status"])
+        manual = []
+        summaries = response.get("safety_stops")
+        if isinstance(summaries, list):
+            for stop in summaries:
+                if not isinstance(stop, dict) or stop.get("requires_manual_reconcile") is not True:
+                    continue
+                task, execution, reason = (
+                    stop.get("task_id"),
+                    stop.get("execution_id"),
+                    stop.get("reason"),
+                )
+                if isinstance(task, str) and isinstance(execution, str):
+                    detail = (
+                        safe_text(reason)
+                        if isinstance(reason, str) and reason.strip()
+                        else "摘要未提供原因"
+                    )
+                    manual.append(
+                        f"任务 {safe_text(task)}，执行 {safe_text(execution)}，原因：{detail}"
+                    )
         return {
             "kind": "mission",
             "target": target,
@@ -184,6 +204,13 @@ class CancellationActions:
                     "正在取消，请 /watch 或 /mission 读取后续状态；尚未确认取消终态。"
                     if status == "Cancelling"
                     else "Controller 已记录 Cancelled；该软件记录不证明设备物理停止。"
+                )
+                + (
+                    "\n需人工核对并完成安全停机对账："
+                    + "；".join(manual)
+                    + "。不宣称设备物理停止。"
+                    if manual
+                    else ""
                 )
             ),
         }
