@@ -71,7 +71,10 @@ def controller_server(
             assert self.rfile.read(int(self.headers["Content-Length"])) == b"{}"
             if state["post_status"] == 202:
                 state["status"] = state["reply_status"]
-                self.send(202, {"status": state["reply_status"]})
+                reply: JSONObject = {"status": state["reply_status"]}
+                if "safety_stops" in state:
+                    reply["safety_stops"] = state["safety_stops"]
+                self.send(202, reply)
             else:
                 self.send(cast(int, state["post_status"]), {"error": "refused"})
 
@@ -206,6 +209,39 @@ def test_request_preview_does_not_authorize_a_changed_draft(tmp_path: Path) -> N
             assert store.data["commands"] == [] and controller.submissions == []
         finally:
             store.close()
+
+
+def test_controller_cancel_displays_manual_reconciliation_from_the_original_post(
+    tmp_path: Path,
+) -> None:
+    """Show only explicitly escalated attempts and retain the exact original HTTP receipt."""
+    with controller_server() as (controller, state, calls):
+        state["safety_stops"] = [
+            {
+                "execution_id": "attempt-1",
+                "task_id": "inspect",
+                "requires_manual_reconcile": True,
+                "reason": "safety declaration unavailable",
+            },
+            {"execution_id": "attempt-2", "task_id": "done", "requires_manual_reconcile": False},
+        ]
+        cancellation = fixture_actions(tmp_path, controller)
+        try:
+            result = cancellation.confirm(cancellation.preview("mission", "m1"))
+            text = cast(str, result["text"])
+            assert all(
+                value in text
+                for value in (
+                    "人工核对",
+                    "inspect",
+                    "attempt-1",
+                    "safety declaration unavailable",
+                    "不宣称设备物理停止",
+                )
+            )
+            assert "attempt-2" not in text and calls.count(("POST", "/v1/missions/m1/cancel")) == 1
+        finally:
+            cancellation.actions.store.close()
 
 
 def test_controller_cancel_acknowledges_acceptance_without_claiming_a_terminal_state(
