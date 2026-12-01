@@ -32,6 +32,7 @@ Proposal 不等于 Commit；本地 Completed 不等于目标达成。Unknown 保
 | 接入机器人或 Provider | [开发与接入](docs/guides/integration/README.md) |
 | 为调度提供实测负载与可用显存 | [节点算力代价采样](integrations/compute-cost-provider/README.md) |
 | 部署、诊断、备份与恢复 | [运维](docs/operations/README.md) |
+| 在原执行确认停机后接替 Actor | [管理员 API、请求示例和恢复约束](docs/decisions/0070-explicit-actor-takeover.md) |
 | 查明版本和验证边界 | [版本](docs/reference/contracts-and-build.md) · [实现状态](docs/reference/implementation-status.md) |
 | 查证设计与历史结果 | [ADR](docs/reference/decision-guide.md) · [原始档案](docs/archive/README.md) |
 

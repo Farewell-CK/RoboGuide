@@ -342,7 +342,18 @@ pub(crate) fn resume_pending_recoveries(
                     )
             })
         {
-            continue;
+            let expired_scoped = controller
+                .bridge
+                .current_task_attempt_id(need.group_id(), need.task_ref(), need.role_id())
+                .and_then(|id| controller.bridge.actor_takeover(id))
+                .is_some_and(|intent| {
+                    timestamp.as_millis() >= intent.deadline_ms
+                        || controller.bridge.recovery_release_expired(&need, timestamp)
+                        || controller.bridge.recovery_release_invalidated(&need)
+                });
+            if !expired_scoped {
+                continue;
+            }
         }
         resume_role_recovery(controller, &need, timestamp, correlation_id, events)?;
     }
@@ -357,15 +368,27 @@ pub(crate) fn resume_role_recovery(
     correlation_id: &domain::CorrelationId,
     events: &mut state::SqliteEventLog,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let original = controller
+        .bridge
+        .current_task_attempt_id(need.group_id(), need.task_ref(), need.role_id())
+        .map(str::to_owned);
+    let scope = original
+        .as_deref()
+        .and_then(|id| controller.bridge.actor_takeover(id))
+        .cloned();
+    let mut committed = controller
+        .bridge
+        .control()
+        .pending_recovery_commitment_for_task(need.group_id(), need.task_ref(), need.role_id())
+        .cloned();
     if controller.bridge.recovery_release_expired(need, timestamp)
         || controller.bridge.recovery_release_invalidated(need)
+        || scope.as_ref().is_some_and(|intent| {
+            intent.phase != runtime::ActorTakeoverPhase::Pending
+                || timestamp.as_millis() >= intent.deadline_ms
+        })
     {
-        if let Some(committed) = controller
-            .bridge
-            .control()
-            .pending_recovery_commitment_for_task(need.group_id(), need.task_ref(), need.role_id())
-            .cloned()
-        {
+        if let Some(committed) = committed {
             controller
                 .bridge
                 .control_mut()
@@ -379,6 +402,22 @@ pub(crate) fn resume_role_recovery(
     {
         return Ok(());
     }
+    if scope.is_some()
+        && controller
+            .orchestrator
+            .execution(need.task_ref().mission_id())
+            .is_none_or(|mission| {
+                mission.lifecycle() != orchestration::MissionExecutionLifecycle::Running
+                    || mission.isolation().is_some()
+                    || mission.is_crash_loop_quarantined()
+                    || super::plan_revision::blocks_mission(
+                        controller,
+                        need.task_ref().mission_id(),
+                    )
+            })
+    {
+        return Ok(());
+    }
     if controller
         .bridge
         .current_task_attempt_id(need.group_id(), need.task_ref(), need.role_id())
@@ -386,11 +425,64 @@ pub(crate) fn resume_role_recovery(
     {
         return Ok(());
     }
-    let committed = controller
-        .bridge
-        .control()
-        .pending_recovery_commitment_for_task(need.group_id(), need.task_ref(), need.role_id())
-        .cloned();
+    let (requirement, operation) = controller
+        .orchestrator
+        .execution(need.task_ref().mission_id())
+        .and_then(|execution| {
+            execution
+                .plan()
+                .task_graph()
+                .tasks()
+                .iter()
+                .find(|task| task.requirement().task_ref() == need.task_ref())
+        })
+        .and_then(|task| {
+            task.execution_intent(need.role_id())
+                .map(|intent| (task.requirement().clone(), intent.operation().clone()))
+        })
+        .ok_or_else(|| "pending recovery has no accepted Task requirement".to_string())?;
+    let authorization = if let Some(intent) = &scope {
+        let target = &intent.target;
+        match controller.bridge.control().authorize_actor_takeover(
+            need,
+            &requirement,
+            target.previous_entity_id.clone(),
+            target.replacement_entity_id.clone(),
+            target.evidence_digest.clone(),
+        ) {
+            Ok(authorization) if authorization.target() == target => Some(authorization),
+            _ => {
+                if let Some(committed) = committed {
+                    controller
+                        .bridge
+                        .control_mut()
+                        .abort_role_recovery_commitment(
+                            &committed,
+                            timestamp,
+                            correlation_id,
+                            events,
+                        )?;
+                }
+                controller.bridge.finish_actor_takeover(
+                    original.as_deref().expect("scope has original attempt"),
+                    runtime::ActorTakeoverPhase::Invalidated,
+                )?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    if committed
+        .as_ref()
+        .is_some_and(|grant| grant.actor_takeover() != authorization.as_ref())
+        && let Some(stale) = committed.take()
+    {
+        controller
+            .bridge
+            .control_mut()
+            .abort_role_recovery_commitment(&stale, timestamp, correlation_id, events)?;
+    }
     let state = controller.bridge.decision_state();
     if let Some(committed) = committed {
         let supported = state
@@ -417,39 +509,46 @@ pub(crate) fn resume_role_recovery(
             events,
         );
         match rebind {
-            Ok(_) | Err(control::ControlError::AssignmentUnavailable(_)) => {}
+            Ok(_) => {
+                if scope.is_some() {
+                    controller.bridge.finish_actor_takeover(
+                        original.as_deref().expect("scope has original attempt"),
+                        runtime::ActorTakeoverPhase::Consumed,
+                    )?;
+                }
+            }
+            Err(control::ControlError::AssignmentUnavailable(_)) => {}
             Err(error) => return Err(error.into()),
         }
         return Ok(());
     }
-    let (requirement, operation) = controller
-        .orchestrator
-        .execution(need.task_ref().mission_id())
-        .and_then(|execution| {
-            execution
-                .plan()
-                .task_graph()
-                .tasks()
-                .iter()
-                .find(|task| task.requirement().task_ref() == need.task_ref())
-        })
-        .and_then(|task| {
-            task.execution_intent(need.role_id())
-                .map(|intent| (task.requirement().clone(), intent.operation().clone()))
-        })
-        .ok_or_else(|| "pending recovery has no accepted Task requirement".to_string())?;
-    let candidates = controller
-        .bridge
-        .control()
-        .match_stopped_recovery_candidates_for_operation(
-            &state,
-            need,
-            &requirement,
-            &operation,
-            timestamp,
-            correlation_id,
-            events,
-        )?;
+    let candidates = match &authorization {
+        Some(auth) => controller
+            .bridge
+            .control()
+            .match_stopped_actor_takeover_candidates_for_operation(
+                &state,
+                need,
+                &requirement,
+                &operation,
+                auth,
+                timestamp,
+                correlation_id,
+                events,
+            )?,
+        None => controller
+            .bridge
+            .control()
+            .match_stopped_recovery_candidates_for_operation(
+                &state,
+                need,
+                &requirement,
+                &operation,
+                timestamp,
+                correlation_id,
+                events,
+            )?,
+    };
     let scheduler = control::BoundedJointScheduler::new();
     let scheduling_snapshot = controller
         .bridge
@@ -502,20 +601,37 @@ pub(crate) fn resume_role_recovery(
         correlation_id,
         events,
     )?;
-    let committed = controller.bridge.control_mut().commit_role_recovery(
+    let committed = match controller.bridge.control_mut().commit_role_recovery(
         &state,
         &requirement,
         &proposal,
         timestamp,
         correlation_id,
         events,
-    )?;
-    controller.bridge.control_mut().rebind_role_with_state(
+    ) {
+        Ok(grant) => grant,
+        Err(
+            control::ControlError::ResourceConflict { .. }
+            | control::ControlError::AssignmentUnavailable(_),
+        ) if scope.is_some() => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    match controller.bridge.control_mut().rebind_role_with_state(
         &state,
         &committed,
         timestamp,
         correlation_id,
         events,
-    )?;
+    ) {
+        Ok(_) => {}
+        Err(control::ControlError::AssignmentUnavailable(_)) if scope.is_some() => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    if scope.is_some() {
+        controller.bridge.finish_actor_takeover(
+            original.as_deref().expect("scope has original attempt"),
+            runtime::ActorTakeoverPhase::Consumed,
+        )?;
+    }
     Ok(())
 }

@@ -5,6 +5,7 @@ use domain::TimestampMs;
 
 /// Durable authorization to stop one current physical attempt before replacing its logical Role.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryStopIntent {
     /// Physical attempt whose exact owner and command remain in Runtime.
     pub execution_id: String,
@@ -164,7 +165,7 @@ impl RuntimeExecutionManager {
         budget.used += 1;
         self.recovery_stops.insert(
             execution_id.into(),
-            RecoveryStopIntent {
+            StoredRecoveryStop::Role(RecoveryStopIntent {
                 execution_id: execution_id.into(),
                 requested_at_ms: now.as_millis(),
                 deadline_ms,
@@ -173,7 +174,7 @@ impl RuntimeExecutionManager {
                 confirmed_at_ms: None,
                 release_authorized: false,
                 aborted: false,
-            },
+            }),
         );
         self.cancellation_intents.insert(execution_id.into());
         Ok(())
@@ -192,7 +193,9 @@ impl RuntimeExecutionManager {
 
     /// Returns original stop authorization and confirmation, including expired history.
     pub fn recovery_stop(&self, execution_id: &str) -> Option<&RecoveryStopIntent> {
-        self.recovery_stops.get(execution_id)
+        self.recovery_stops
+            .get(execution_id)
+            .map(StoredRecoveryStop::stop)
     }
 
     /// Reports recovery independently of Task, Mission and local execution outcomes.
@@ -237,6 +240,10 @@ impl RuntimeExecutionManager {
             .and_then(|id| self.recovery_stops.get(id))
             .is_some_and(|intent| {
                 !intent.aborted
+                    && intent.takeover().is_none_or(|scope| {
+                        scope.phase != ActorTakeoverPhase::Invalidated
+                            && now.as_millis() < scope.deadline_ms
+                    })
                     && self.execution_status(&intent.execution_id)
                         == Some(ExecutionStatus::Cancelled)
                     && self
@@ -298,6 +305,9 @@ impl RuntimeExecutionManager {
                 context.command.task_ref().clone(),
                 context.command.role_id().clone(),
             );
+            if let Some(scope) = intent.takeover() {
+                scope.validate(intent, &context.command)?;
+            }
             if id != &intent.execution_id
                 || intent.timeout_ms == 0
                 || intent.timeout_ms > 3_600_000
