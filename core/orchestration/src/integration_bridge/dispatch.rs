@@ -879,6 +879,37 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             .map_err(|error| IntegrationRuntimeError::Protocol(error.to_string()))
     }
 
+    /// Reads the separately requested standby for one physical execution.
+    pub fn actor_takeover(&self, id: &str) -> Option<&runtime::ActorTakeoverIntent> {
+        self.runtime.actor_takeover(id)
+    }
+
+    /// Freezes an operator's standby choice against the existing original stop and its budget.
+    pub fn attach_actor_takeover(
+        &mut self,
+        id: &str,
+        target: domain::ActorTakeoverTarget,
+        now: TimestampMs,
+        timeout_ms: u64,
+    ) -> Result<(), runtime::ExecutionRuntimeError> {
+        self.runtime
+            .attach_actor_takeover(id, target, now, timeout_ms)
+    }
+
+    /// Records consumption or invalidation in the same application transaction as Control.
+    pub fn finish_actor_takeover(
+        &mut self,
+        id: &str,
+        phase: runtime::ActorTakeoverPhase,
+    ) -> Result<(), runtime::ExecutionRuntimeError> {
+        self.runtime.finish_actor_takeover(id, phase)
+    }
+
+    /// Returns the original execution context for one physical attempt without scanning history.
+    pub fn execution_command(&self, id: &str) -> Option<&ExecutionCommand> {
+        self.runtime.execution_command(id)
+    }
+
     /// Returns the original stop authorization, never synthetic physical-stop evidence.
     pub fn execution_recovery_stop(
         &self,

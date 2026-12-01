@@ -425,6 +425,7 @@ fn authorize_operator_request(
         ("POST", path) if parse_relation_reconcile_path(path).is_some() => 2,
         ("POST", path) if path.starts_with("/v1/groups/") && path.ends_with("/recover") => 2,
         ("POST", path) if path.starts_with("/v1/executions/") && path.ends_with("/recover") => 2,
+        ("POST", path) if path.starts_with("/v1/executions/") && path.ends_with("/takeover") => 2,
         ("POST", path) if path.starts_with("/v1/executions/") && path.ends_with("/cancel") => 1,
         _ => return Err(("404 Not Found", "operator route is not supported")),
     };
@@ -762,6 +763,34 @@ pub(crate) async fn handle_recovery_admin_test_connection<
     deployment_feasibility: Option<&DeploymentFeasibility>,
     verifier_feed: Option<&TaskVerifierFeed>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    handle_role_test_connection(
+        stream,
+        controller,
+        event_log,
+        event_write_gate,
+        clock,
+        deployment_feasibility,
+        verifier_feed,
+        RECOVERY_ADMIN_ROLE,
+    )
+    .await
+}
+
+/// Supplies a test principal while retaining production request parsing, authorization and writing.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_role_test_connection<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+>(
+    stream: &mut S,
+    controller: &Arc<Mutex<ControllerState>>,
+    event_log: &state::SqliteEventLog,
+    event_write_gate: &Arc<crate::application::ApplicationWriter>,
+    clock: &(impl Clock + Sync),
+    deployment_feasibility: Option<&DeploymentFeasibility>,
+    verifier_feed: Option<&TaskVerifierFeed>,
+    role: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     handle_http_connection_with_principal(
         stream,
         controller,
@@ -773,8 +802,8 @@ pub(crate) async fn handle_recovery_admin_test_connection<
         &OperatorPrincipal {
             certificate: None,
             tenants: None,
-            subject: Some("test:recovery-admin".into()),
-            role: Some(RECOVERY_ADMIN_ROLE.into()),
+            subject: Some(format!("test:{role}")),
+            role: Some(role.into()),
             mtls: false,
         },
         None,
@@ -4049,6 +4078,7 @@ where
                         "execution_status": format!("{status:?}"),
                         "disposition": controller.bridge.execution_recovery_disposition(execution_id, clock.now()),
                         "stop_intent": controller.bridge.execution_recovery_stop(execution_id),
+                        "actor_takeover": application::actor_takeover::view(&controller, execution_id, clock.now()),
                         "deployment_support": controller.bridge.attempt_history().into_iter()
                             .find(|attempt| attempt.execution_id() == execution_id)
                             .map(|attempt| controller.bridge.recovery_deployment_support(attempt.command())),
@@ -4080,8 +4110,25 @@ where
         }
         ("POST", path)
             if path.starts_with("/v1/executions/")
-                && (path.ends_with("/cancel") || path.ends_with("/recover")) =>
+                && (path.ends_with("/cancel")
+                    || path.ends_with("/recover")
+                    || path.ends_with("/takeover")) =>
         {
+            let takeover = if path.ends_with("/takeover") {
+                match super::recovery::ActorTakeoverCommand::parse(request_body) {
+                    Ok(command) => Some(command),
+                    Err(error) => {
+                        return write_http_response(
+                            stream,
+                            "400 Bad Request",
+                            serde_json::json!({"error":error}),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                None
+            };
             let recovery = if path.ends_with("/recover") {
                 match super::recovery::RecoveryCommand::parse(request_body) {
                     Ok(command) => Some(command),
@@ -4097,12 +4144,12 @@ where
             } else {
                 None
             };
-            let execution_id = path
-                .trim_start_matches("/v1/executions/")
-                .trim_end_matches("/cancel")
-                .trim_end_matches("/recover")
-                .trim_end_matches('/')
-                .to_string();
+            let (execution_id, _) = path
+                .strip_prefix("/v1/executions/")
+                .expect("matched execution route")
+                .rsplit_once('/')
+                .expect("matched action suffix");
+            let execution_id = execution_id.trim_end_matches('/').to_owned();
             let gate_wait = StageObservation::start(
                 &diagnostics,
                 DiagnosticKind::Http,
@@ -4124,7 +4171,16 @@ where
                 );
                 let mut candidate = live.clone();
                 drop(clone_sample);
-                if let Some(command) = &recovery {
+                if let Some(command) = &takeover {
+                    application::actor_takeover::request(
+                        &mut candidate,
+                        &execution_id,
+                        command,
+                        clock.now(),
+                        &mut event_log.clone(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                } else if let Some(command) = &recovery {
                     let mission_id = candidate
                         .bridge
                         .attempt_history()
@@ -4200,7 +4256,13 @@ where
                     }
                     (
                         "202 Accepted",
-                        if recovery.is_some() {
+                        if takeover.is_some() {
+                            serde_json::json!({
+                                "status": "actor_takeover_accepted", "execution_id": execution_id,
+                                "command_receipt_is_stop_proof": false, "stop_intent":live.bridge.execution_recovery_stop(&execution_id),
+                                "actor_takeover":application::actor_takeover::view(&live, &execution_id, clock.now()),
+                            })
+                        } else if recovery.is_some() {
                             serde_json::json!({
                                 "status": "recovery_stop_requested",
                                 "execution_id": execution_id,

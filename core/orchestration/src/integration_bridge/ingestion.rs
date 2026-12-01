@@ -117,6 +117,13 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
     ) -> Result<Self, IntegrationRuntimeError> {
         let checkpoint: ControllerCheckpoint = serde_json::from_str(checkpoint_json)
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+        if checkpoint.schema != CONTROLLER_CHECKPOINT_SCHEMA
+            && checkpoint.runtime.has_actor_takeovers()
+        {
+            return Err(IntegrationRuntimeError::Checkpoint(
+                "historical checkpoint cannot carry an Actor takeover".into(),
+            ));
+        }
         if !matches!(
             checkpoint.schema.as_str(),
             CONTROLLER_CHECKPOINT_SCHEMA

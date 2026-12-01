@@ -30,6 +30,48 @@ impl ControlPlane {
         replacement_entity_id: domain::PhysicalEntityId,
         evidence_digest: String,
     ) -> Result<ActorTakeoverAuthorization, ControlError> {
+        let group = self
+            .groups
+            .get(need.group_id())
+            .ok_or_else(|| ControlError::UnknownGroup(need.group_id().clone()))?;
+        if group.lifecycle != GroupLifecycle::Blocked
+            || group
+                .recovery_unbound_role(need.task_ref(), need.role_id())
+                .is_none_or(|owner| &owner.previous_node_id != need.current_node_id())
+        {
+            return Err(ControlError::InvalidProposal(
+                "Actor takeover requires the exact blocked unbound role".into(),
+            ));
+        }
+        if requirement.task_ref() != need.task_ref() {
+            return Err(ControlError::InvalidProposal(
+                "takeover Task does not match recovery need".into(),
+            ));
+        }
+        self.preview_actor_takeover(
+            need.group_id(),
+            requirement,
+            need.role_id(),
+            need.current_node_id(),
+            previous_entity_id,
+            replacement_entity_id,
+            evidence_digest,
+        )
+        .map(ActorTakeoverAuthorization)
+    }
+
+    /// Resolves immutable routing before requesting a stop. Only a blocked unbound role can use it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_actor_takeover(
+        &self,
+        group_id: &ExecutionGroupId,
+        requirement: &TaskRequirement,
+        role_id: &RoleId,
+        previous_node_id: &NodeId,
+        previous_entity_id: domain::PhysicalEntityId,
+        replacement_entity_id: domain::PhysicalEntityId,
+        evidence_digest: String,
+    ) -> Result<domain::ActorTakeoverTarget, ControlError> {
         if previous_entity_id == replacement_entity_id || !valid_evidence_digest(&evidence_digest) {
             return Err(ControlError::InvalidProposal(
                 "Actor takeover requires distinct entities and a canonical evidence digest".into(),
@@ -37,18 +79,9 @@ impl ControlPlane {
         }
         let group = self
             .groups
-            .get(need.group_id())
-            .ok_or_else(|| ControlError::UnknownGroup(need.group_id().clone()))?;
-        let role = recovery_role(group, requirement, need.task_ref(), need.role_id())?;
-        if group.lifecycle != GroupLifecycle::Blocked
-            || group
-                .recovery_unbound_role(need.task_ref(), need.role_id())
-                .is_none()
-        {
-            return Err(ControlError::InvalidProposal(
-                "Actor takeover requires the exact blocked unbound role".into(),
-            ));
-        }
+            .get(group_id)
+            .ok_or_else(|| ControlError::UnknownGroup(group_id.clone()))?;
+        let role = recovery_role(group, requirement, requirement.task_ref(), role_id)?;
         let actor_id = role.actor_id().ok_or_else(|| {
             ControlError::InvalidProposal("Actor takeover requires an Actor-bound role".into())
         })?;
@@ -59,7 +92,25 @@ impl ControlPlane {
                     "Actor takeover requires an existing ActorBinding".into(),
                 )
             })?;
-        if binding.node_id() != need.current_node_id() {
+        if group.task_executions().any(|task| {
+            matches!(
+                task.lifecycle(),
+                domain::TaskExecutionLifecycle::Ready
+                    | domain::TaskExecutionLifecycle::Active
+                    | domain::TaskExecutionLifecycle::Blocked
+            ) && task.assignments().iter().any(|assignment| {
+                (task.task_ref() != requirement.task_ref() || assignment.role_id() != role_id)
+                    && group
+                        .role_requirement(task.task_ref(), assignment.role_id())
+                        .and_then(|r| r.actor_id())
+                        == Some(actor_id)
+            })
+        }) {
+            return Err(ControlError::InvalidProposal(
+                "another live Role still holds the same Mission Actor".into(),
+            ));
+        }
+        if binding.node_id() != previous_node_id {
             return Err(ControlError::InvalidProposal(
                 "Actor takeover source differs from the current ActorBinding".into(),
             ));
@@ -85,7 +136,7 @@ impl ControlPlane {
         let replacement = registry.entity(&replacement_entity_id).ok_or_else(|| {
             ControlError::InvalidProposal("takeover replacement entity is not registered".into())
         })?;
-        if previous.node_id() != need.current_node_id()
+        if previous.node_id() != previous_node_id
             || binding
                 .physical_entity_id()
                 .is_some_and(|entity| entity != &previous_entity_id)
@@ -124,12 +175,12 @@ impl ControlPlane {
                 "takeover replacement is already authoritative for another Mission Actor".into(),
             ));
         }
-        Ok(ActorTakeoverAuthorization {
-            group_id: need.group_id().clone(),
-            task_ref: need.task_ref().clone(),
-            role_id: need.role_id().clone(),
+        Ok(domain::ActorTakeoverTarget {
+            group_id: group_id.clone(),
+            task_ref: requirement.task_ref().clone(),
+            role_id: role_id.clone(),
             actor_id: actor_id.clone(),
-            previous_node_id: need.current_node_id().clone(),
+            previous_node_id: previous_node_id.clone(),
             previous_entity_id,
             replacement_node_id: replacement.node_id().clone(),
             replacement_entity_id,
@@ -139,6 +190,34 @@ impl ControlPlane {
         })
     }
 
+    /// Checks a standby's current tenant, Role, declarations and operation before requesting stop.
+    pub fn actor_takeover_standby_ready<S: SharedNodeStateReader>(
+        &self,
+        state: &S,
+        target: &domain::ActorTakeoverTarget,
+        role: &domain::RoleRequirement,
+        operation: &OperationRef,
+        now: TimestampMs,
+    ) -> bool {
+        let node = &target.replacement_node_id;
+        self.node_tenant_allowed(target.task_ref.mission_id(), node)
+            && self.node_is_eligible_for_role_operation(state, node, role, operation, now)
+            && state.node(node).is_some_and(|snapshot| {
+                let registration = snapshot.registration();
+                registration
+                    .execution_recovery_support(operation)
+                    .is_some_and(|support| support.support.supports_role_retry())
+                    && role.resource_requirements().iter().all(|demand| {
+                        registration.resources().iter().any(|r| {
+                            r.kind() == demand.kind()
+                                && r.capacity() >= demand.units()
+                                && r.allocation_mode() == demand.allocation_mode()
+                                && r.resource_class() == demand.resource_class()
+                        })
+                    })
+            })
+    }
+
     /// Revalidates one takeover against current Control and deployment authority.
     fn validate_actor_takeover(
         &self,
@@ -146,52 +225,16 @@ impl ControlPlane {
         requirement: &TaskRequirement,
         authorization: &ActorTakeoverAuthorization,
     ) -> Result<(), ControlError> {
-        if authorization.group_id() != need.group_id()
-            || authorization.task_ref() != need.task_ref()
-            || authorization.role_id() != need.role_id()
-            || authorization.previous_node_id() != need.current_node_id()
-        {
+        let current = self.authorize_actor_takeover(
+            need,
+            requirement,
+            authorization.previous_entity_id().clone(),
+            authorization.replacement_entity_id().clone(),
+            authorization.evidence_digest().to_owned(),
+        )?;
+        if current != *authorization {
             return Err(ControlError::InvalidProposal(
-                "Actor takeover authorization belongs to another recovery need".into(),
-            ));
-        }
-        let group = self
-            .groups
-            .get(need.group_id())
-            .ok_or_else(|| ControlError::UnknownGroup(need.group_id().clone()))?;
-        let role = recovery_role(group, requirement, need.task_ref(), need.role_id())?;
-        if role.actor_id() != Some(authorization.actor_id()) {
-            return Err(ControlError::InvalidProposal(
-                "Actor takeover authorization names another Actor".into(),
-            ));
-        }
-        let binding = self
-            .actor_binding(requirement.mission_id(), authorization.actor_id())
-            .ok_or_else(|| ControlError::InvalidProposal("ActorBinding disappeared".into()))?;
-        if binding.node_id() != authorization.previous_node_id()
-            || binding
-                .physical_entity_id()
-                .is_some_and(|entity| entity != authorization.previous_entity_id())
-        {
-            return Err(ControlError::InvalidProposal(
-                "Actor authority changed after takeover authorization".into(),
-            ));
-        }
-        let registry = self
-            .physical_entity_registry
-            .as_ref()
-            .ok_or_else(|| ControlError::InvalidProposal("physical registry disappeared".into()))?;
-        if registry.registry_id() != authorization.registry_id()
-            || registry.revision() != authorization.registry_revision()
-            || registry
-                .entity(authorization.previous_entity_id())
-                .is_none_or(|entity| entity.node_id() != authorization.previous_node_id())
-            || registry
-                .entity(authorization.replacement_entity_id())
-                .is_none_or(|entity| entity.node_id() != authorization.replacement_node_id())
-        {
-            return Err(ControlError::InvalidProposal(
-                "physical registry changed after takeover authorization".into(),
+                "Actor takeover authority or physical registry changed".into(),
             ));
         }
         Ok(())

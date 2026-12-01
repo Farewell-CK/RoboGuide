@@ -282,6 +282,22 @@ pub(crate) fn drive_rebound_attempts(
                 continue;
             };
             for assignment in task_execution.assignments() {
+                if controller
+                    .bridge
+                    .current_task_attempt_id(
+                        group.group_id(),
+                        task_execution.task_ref(),
+                        assignment.role_id(),
+                    )
+                    .and_then(|id| controller.bridge.actor_takeover(id))
+                    .is_some_and(|scope| {
+                        scope.phase != runtime::ActorTakeoverPhase::Consumed
+                            || &scope.target.replacement_node_id != assignment.node_id()
+                            || timestamp.as_millis() >= scope.deadline_ms
+                    })
+                {
+                    continue;
+                }
                 if !controller.bridge.recovery_attempt_permitted(
                     group.group_id(),
                     task_execution.task_ref(),
