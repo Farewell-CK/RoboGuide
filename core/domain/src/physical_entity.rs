@@ -40,6 +40,34 @@ impl PhysicalEntityRegistration {
     }
 }
 
+/// Exact operator-selected Actor routing and registry evidence, carrying no release permission.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorTakeoverTarget {
+    /// Group containing the original attempt.
+    pub group_id: crate::ExecutionGroupId,
+    /// Exact Task containing the Actor role.
+    pub task_ref: crate::TaskRef,
+    /// Exact role whose assignment may move.
+    pub role_id: crate::RoleId,
+    /// Logical Actor retaining Mission semantics across the physical takeover.
+    pub actor_id: crate::ActorId,
+    /// Previously authoritative routing Node.
+    pub previous_node_id: NodeId,
+    /// Previously authoritative physical entity.
+    pub previous_entity_id: crate::PhysicalEntityId,
+    /// Operator-selected standby routing Node.
+    pub replacement_node_id: NodeId,
+    /// Operator-selected standby physical entity.
+    pub replacement_entity_id: crate::PhysicalEntityId,
+    /// Deployment registry identity used for both entities.
+    pub registry_id: crate::PhysicalEntityRegistryId,
+    /// Exact current registry revision used to authorize the takeover.
+    pub registry_revision: u64,
+    /// Digest of external stop/takeover evidence; bytes remain outside Control.
+    pub evidence_digest: String,
+}
+
 /// One immutable deployment topology snapshot installed into Control composition.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicalEntityRegistrySnapshot {

@@ -616,9 +616,9 @@
     {
       "original": "docs/decisions/0070-explicit-actor-takeover.md",
       "original_sha256": "60506e69913532fab07028511eda35043ff1952a27538c825d7078934b62c599",
-      "preserved_path": "docs/decisions/0070-explicit-actor-takeover.md",
+      "preserved_path": "docs/archive/pre-refresh-3c7136d6/docs/decisions/0070-explicit-actor-takeover.md",
       "current_path": "docs/decisions/0070-explicit-actor-takeover.md",
-      "role": "historical"
+      "role": "versioned-reference"
     },
     {
       "original": "docs/decisions/0071-operation-aware-reset-admission.md",
@@ -3507,7 +3507,7 @@
     {
       "original": "docs/experiments/e2-dog-b-takeover.md",
       "original_sha256": "5f0072f5dbfabfeb273973544ca03e393c57595ae93155e3bd7ae1f05b4ab3b4",
-      "preserved_path": "docs/experiments/e2-dog-b-takeover.md",
+      "preserved_path": "docs/archive/pre-refresh-3c7136d6/docs/experiments/e2-dog-b-takeover.md",
       "current_path": "docs/experiments/e2-dog-b-takeover.md",
       "role": "versioned-reference"
     },

@@ -14,12 +14,13 @@ pub use coordination::{
     CoordinationReadiness, PeerChannelLifecycle, PeerChannelReadinessEvidence, RuntimePeerChannel,
 };
 pub use execution::{
-    DispatchDecision, DispatchIntent, EXECUTION_PROGRESS_SCHEMA, ExecutionAttemptSnapshot,
-    ExecutionContext, ExecutionEvent, ExecutionRuntimeError, ExecutionSlot, ExecutionStatus,
-    GroupRecoveryDisposition, GroupRecoveryMember, GroupRecoveryStopIntent,
-    ObservedTaskExecutionResult, OperationActivity, OperationProgressBatch,
-    OperationProgressSample, ProgressDisposition, ProgressObservation, RecoveryStopDisposition,
-    RecoveryStopIntent, RuntimeExecutionCheckpoint, RuntimeExecutionManager,
+    ActorTakeoverIntent, ActorTakeoverPhase, DispatchDecision, DispatchIntent,
+    EXECUTION_PROGRESS_SCHEMA, ExecutionAttemptSnapshot, ExecutionContext, ExecutionEvent,
+    ExecutionRuntimeError, ExecutionSlot, ExecutionStatus, GroupRecoveryDisposition,
+    GroupRecoveryMember, GroupRecoveryStopIntent, ObservedTaskExecutionResult, OperationActivity,
+    OperationProgressBatch, OperationProgressSample, ProgressDisposition, ProgressObservation,
+    RecoveryStopDisposition, RecoveryStopIntent, RuntimeExecutionCheckpoint,
+    RuntimeExecutionManager,
 };
 pub use relation::{RuntimeExecutionRelation, RuntimeRelationSnapshot, SharedSpatialEvidence};
 

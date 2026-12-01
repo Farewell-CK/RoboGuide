@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{TcpListenerStream, UnboundedReceiverStream};
 
+mod actor_takeover;
 mod writer_bench;
 
 /// One shared Controller receive clock, advanced explicitly by the deterministic fixture.
@@ -174,10 +175,16 @@ impl Fixture {
             address,
             server,
         };
+        fixture.enroll(count, registration).await;
+        fixture
+    }
+
+    /// Registers real sessions after creating or restoring the test Controller.
+    async fn enroll(&mut self, count: usize, registration: fn(usize) -> wire::NodeRegistration) {
         for index in 0..count {
             let declared = registration(index);
-            let (sender, mut incoming) = fixture.pending(declared).await;
-            let delivery = fixture.next().await;
+            let (sender, mut incoming) = self.pending(declared).await;
+            let delivery = self.next().await;
             assert!(fact_is_barrier(delivery.event()));
             assert!(
                 tokio::time::timeout(Duration::ZERO, incoming.message())
@@ -185,24 +192,22 @@ impl Fixture {
                     .is_err()
             );
             let (deliveries, barrier) =
-                collect_fact_batch(delivery, &mut fixture.receiver, 8, Duration::from_millis(5))
-                    .await;
+                collect_fact_batch(delivery, &mut self.receiver, 8, Duration::from_millis(5)).await;
             assert_eq!(deliveries.len(), 1);
             assert!(barrier.is_none());
-            fixture.run(deliveries).unwrap();
+            self.run(deliveries).unwrap();
             let Some(ServerPayload::Registered(registered)) =
                 incoming.message().await.unwrap().unwrap().message
             else {
                 panic!("durable Registered expected")
             };
-            fixture.peers.push(Peer {
+            self.peers.push(Peer {
                 sender,
                 incoming,
                 session: registered.session_id,
                 lease: registered.lease_id,
             });
         }
-        fixture
     }
 
     /// Opens a real pending registration, leaving acceptance to the fixture writer.

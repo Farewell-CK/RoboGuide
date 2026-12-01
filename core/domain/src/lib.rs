@@ -195,7 +195,8 @@ pub use node_health::{
 pub use node_registration::{LocalSystemDescriptor, OperationSupport, SensorDescriptor};
 pub use node_state::{NodeRegistration, NodeStateSnapshot};
 pub use physical_entity::{
-    PhysicalEntityRegistration, PhysicalEntityRegistrySnapshot, PhysicalEntityRoutingProfile,
+    ActorTakeoverTarget, PhysicalEntityRegistration, PhysicalEntityRegistrySnapshot,
+    PhysicalEntityRoutingProfile,
 };
 pub use physical_safety::{
     EXECUTION_SAFETY_METADATA_KEY, ExecutionSafetyProfile, NATURAL_DEVICE_FAILURE_SOURCE,

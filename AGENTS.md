@@ -1664,7 +1664,9 @@ inherited by nonwriter children. No process evidence establishes device safety. 
   ordinary recovery side effect. It binds exact blocked Group/Task/Role, source and standby physical
   entities, registry revision and evidence digest; Match/Schedule/Proposal/Commit remain mandatory,
   and Rebind atomically updates ActorBinding only after current-attempt stop proof is retained by the
-  application. Grounded Actors and fixed placement do not migrate.
+  application. Grounded Actors and fixed placement do not migrate. Application admission lives in
+  `application/actor_takeover.rs`. Runtime retains the requested target in the original stop row.
+  Check both HTTP orderings with `tests/fact_batch/actor_takeover.rs` before changing this path.
 - Committed-but-not-bound recovery assignments are Control-owned pending
   commitments keyed by Group/Role; Rebind consumes, Abort releases replacement
   resources, and terminal Group release removes all related ownership.

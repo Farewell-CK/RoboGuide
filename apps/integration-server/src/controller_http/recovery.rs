@@ -37,6 +37,53 @@ impl RecoveryCommand {
     }
 }
 
+/// Explicit recovery-administrator choice for one original attempt and one standby.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActorTakeoverCommand {
+    /// Closed Actor takeover HTTP contract.
+    pub schema_version: String,
+    /// Node currently responsible for the original execution.
+    pub expected_node_id: String,
+    /// Current source entity in the installed physical registry.
+    pub previous_entity_id: String,
+    /// Exact standby in the same physical registry revision.
+    pub replacement_entity_id: String,
+    /// Canonical digest of the operator evidence.
+    pub evidence_digest: String,
+    /// Explicit permission to repeat the intact operation on the standby.
+    pub repeat_authorized: bool,
+    /// Exclusive admission window, capped by any original stop deadline.
+    pub timeout_ms: u64,
+    /// Original immutable replacement ceiling for this logical Role.
+    pub max_replacements: u32,
+}
+
+impl ActorTakeoverCommand {
+    /// Rejects malformed identities and unbounded or implicit recovery before opening a transaction.
+    pub(crate) fn parse(body: &str) -> Result<Self, String> {
+        let command: Self = serde_json::from_str(body).map_err(|error| error.to_string())?;
+        if command.schema_version != "roboguide.actor-takeover-command/v0.1"
+            || !command.repeat_authorized
+            || !(1..=3_600_000).contains(&command.timeout_ms)
+            || !(1..=16).contains(&command.max_replacements)
+            || [
+                &command.expected_node_id,
+                &command.previous_entity_id,
+                &command.replacement_entity_id,
+            ]
+            .iter()
+            .any(|id| id.trim().is_empty() || id.len() > 256)
+            || command.previous_entity_id == command.replacement_entity_id
+            || !domain::ContentDigest::new(&command.evidence_digest)
+                .is_ok_and(|d| d.as_str() == command.evidence_digest)
+        {
+            return Err("takeover requires distinct named entities, a canonical SHA-256 digest, explicit repetition and a bounded budget".into());
+        }
+        Ok(command)
+    }
+}
+
 /// Whole current-set authorization has a separate route and schema from isolated Role recovery.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
