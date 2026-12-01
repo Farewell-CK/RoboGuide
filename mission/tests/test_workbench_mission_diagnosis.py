@@ -210,6 +210,11 @@ def test_terminal_attempt_with_unsettled_stop_reads_the_original_record(
     assert client.reads == ["mission", "stop"]
     assert result.complete and f"原执行 {status}" in result.text
     assert "安全声明或当时的会话不可用" in result.text and "summary only" not in result.text
+    assert (
+        result.summary
+        and "需要人工处理" in result.summary
+        and "安全声明或当时的会话不可用" in result.summary
+    )
     assert "safety_stop" in raw and "缺少可核对" not in result.text
 
 

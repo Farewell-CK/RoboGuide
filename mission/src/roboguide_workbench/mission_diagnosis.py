@@ -281,10 +281,14 @@ def read_mission_diagnosis(
     )
     confirmed = False
     missing: list[str] = []
+    terminal_stop: list[str] = []
     try:
         stop = controller.execution_safety_stop(choice["execution_id"])
         stop_lines, confirmed, missing = _stop_lines(stop, mission_id, choice)
         lines.extend(stop_lines)
+        if status == "Cancelling" and choice["status"] in _TERMINAL and not confirmed:
+            # The first two validated lines describe the phase and original reason (or its absence).
+            terminal_stop = stop_lines[:2]
     except (ValueError, OSError) as error:
         lines.append("原停止记录不可用，取消接收和停止状态目前无法核对。" + safe_text(str(error)))
         components.append({"source": "原停止记录", "complete": False})
@@ -294,6 +298,7 @@ def read_mission_diagnosis(
     headline = "任务仍在取消中" if status == "Cancelling" else f"任务状态 {status}"
     proof = "原记录已确认停止" if confirmed else "尚未确认设备停止"
     summary = [f"{headline}，{proof}。", f"{safe_text(task)} 原执行为 {choice['status']}。"]
+    summary.extend(terminal_stop)
     if missing and not confirmed:
         summary.append("下一步核对" + "、".join(missing) + "。")
     elif not confirmed:
