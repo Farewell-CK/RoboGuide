@@ -122,9 +122,9 @@ pub enum SafetyStopPhase {
     TerminalProcessObserved,
     /// RoboGuide received a timely, attempt-bound terminal stop confirmation.
     StopConfirmed,
-    /// Control prepared a continuation after retaining the stop evidence.
+    /// Protocol phase for a prepared continuation. The current application does not emit this phase.
     ContinuationPrepared,
-    /// The affected execution group is durably stopped and will not continue automatically.
+    /// Protocol phase for a durably stopped Group. The current application does not emit this phase.
     GroupStopped,
     /// The stop deadline or safety policy requires human handling.
     ManualEscalation,
