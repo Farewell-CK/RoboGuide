@@ -2,11 +2,36 @@
 
 use super::*;
 
-/// Rechecks the original actual peer leaf after every current-role refresh, without accepting another leaf's grant.
+/// Roles entrusted with proposing or administering revision commands.
+const REVISION_ROLES: &[&str] = &["operator", "recovery-admin"];
+/// Roles that can submit measurements to a separately enrolled Mission goal source.
+const GOAL_ROLES: &[&str] = &["verifier", "operator", "recovery-admin"];
+
+/// Requires a current revision operator grant on the caller's actual peer leaf.
 pub(super) fn authorized_caller(
     controller: &ControllerState,
     caller: &Caller<'_>,
     now: domain::TimestampMs,
+) -> bool {
+    authorized_leaf(controller, caller, now, REVISION_ROLES)
+}
+
+/// Rechecks the actual goal producer's peer leaf and explicit verifier tenant under the writer.
+pub(super) fn authorized_goal_caller(
+    controller: &ControllerState,
+    caller: &Caller<'_>,
+    now: domain::TimestampMs,
+) -> bool {
+    (caller.role != "verifier" || caller.tenant != "*")
+        && authorized_leaf(controller, caller, now, GOAL_ROLES)
+}
+
+/// Checks certificate expiry and the refreshed leaf's original subject, role and tenant delegation.
+fn authorized_leaf(
+    controller: &ControllerState,
+    caller: &Caller<'_>,
+    now: domain::TimestampMs,
+    roles: &[&str],
 ) -> bool {
     now.as_millis() < caller.certificate_expires_at_ms
         && controller
@@ -18,7 +43,7 @@ pub(super) fn authorized_caller(
                 grant.active(now.as_millis())
                     && grant.principal_id == caller.principal
                     && grant.role == caller.role
-                    && matches!(grant.role.as_str(), "operator" | "recovery-admin")
+                    && roles.contains(&grant.role.as_str())
                     && (grant.tenant_ids.contains("*") || grant.tenant_ids.contains(caller.tenant))
             })
 }
@@ -71,6 +96,32 @@ pub(super) fn authorized_subject(
     admin: bool,
     now: domain::TimestampMs,
 ) -> bool {
+    let roles = if admin {
+        &["recovery-admin"][..]
+    } else {
+        REVISION_ROLES
+    };
+    active_subject(controller, subject, tenant, roles, now)
+}
+
+/// A deferred goal decision still needs an active producer delegation in the frozen Mission tenant.
+pub(super) fn authorized_goal_subject(
+    controller: &ControllerState,
+    subject: &str,
+    tenant: &str,
+    now: domain::TimestampMs,
+) -> bool {
+    active_subject(controller, subject, tenant, GOAL_ROLES, now)
+}
+
+/// Finds a current tenant grant for the same stable principal with a permitted role.
+fn active_subject(
+    controller: &ControllerState,
+    subject: &str,
+    tenant: &str,
+    roles: &[&str],
+    now: domain::TimestampMs,
+) -> bool {
     controller
         .bridge
         .control()
@@ -80,11 +131,7 @@ pub(super) fn authorized_subject(
                 grant.principal_id == subject
                     && grant.active(now.as_millis())
                     && (grant.tenant_ids.contains("*") || grant.tenant_ids.contains(tenant))
-                    && if admin {
-                        grant.role == "recovery-admin"
-                    } else {
-                        matches!(grant.role.as_str(), "operator" | "recovery-admin")
-                    }
+                    && roles.contains(&grant.role.as_str())
             })
         })
 }
