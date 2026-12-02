@@ -469,7 +469,7 @@ impl ControlPlane {
             }
             for resource in registration.resources() {
                 if snapshot.registration().owns_resource(resource.id(), None) {
-                    return Err(ControlError::InvalidProposal(format!(
+                    return Err(ControlError::RegistrationRejected(format!(
                         "resource identity {} is already advertised by node {}, not node {}",
                         resource.id(),
                         snapshot.node_id(),
@@ -486,7 +486,8 @@ impl ControlPlane {
         &self,
         registration: &NodeRegistration,
     ) -> Result<(), ControlError> {
-        self.validate_topology_registration(registration)?;
+        self.validate_topology_registration(registration)
+            .map_err(ControlError::RegistrationRejected)?;
         for record in self
             .capacity_ledger
             .allocations
@@ -498,7 +499,7 @@ impl ControlPlane {
                 .iter()
                 .any(|resource| resource.id() == &record.original.resource_id)
             {
-                return Err(ControlError::InvalidProposal(
+                return Err(ControlError::RegistrationRejected(
                     "registration removed an original quantitatively allocated resource".into(),
                 ));
             }
@@ -516,7 +517,7 @@ impl ControlPlane {
                                     != resource.resource_class())
                     }))
             {
-                return Err(ControlError::InvalidProposal(
+                return Err(ControlError::RegistrationRejected(
                     "registration cannot replace or understate original quantitative ownership"
                         .into(),
                 ));
@@ -528,7 +529,7 @@ impl ControlPlane {
                     || resource.kind() != domain::ResourceKind::Compute
                     || resource.resource_class().is_none())
             {
-                return Err(ControlError::InvalidProposal(
+                return Err(ControlError::RegistrationRejected(
                     "quantitative resources require explicit Node Contract v0.13 and unit class"
                         .into(),
                 ));
@@ -540,7 +541,7 @@ impl ControlPlane {
                             || claim.units > u64::from(resource.capacity()))
                 })
             {
-                return Err(ControlError::InvalidProposal(format!(
+                return Err(ControlError::RegistrationRejected(format!(
                     "resource {} cannot cover its original committed demand",
                     resource.id()
                 )));
@@ -573,7 +574,7 @@ impl ControlPlane {
                         && u64::from(next.capacity()) >= required_units
                 })
             {
-                return Err(ControlError::InvalidProposal(format!(
+                return Err(ControlError::RegistrationRejected(format!(
                     "registration update changes committed resource {}",
                     resource.id()
                 )));

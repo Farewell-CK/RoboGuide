@@ -380,7 +380,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
                     Some(NodePayload::RegistrationUpdate(update)) => {
                         let registration =
                             registration_from_wire(update.registration.ok_or_else(|| {
-                                IntegrationRuntimeError::Protocol(
+                                IntegrationRuntimeError::FactRejected(
                                     "registration update is empty".to_string(),
                                 )
                             })?)?;
