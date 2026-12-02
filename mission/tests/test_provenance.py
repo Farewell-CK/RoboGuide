@@ -80,8 +80,11 @@ def test_actual_transport_model_is_retained_separately_from_requested_model() ->
 
 
 @pytest.mark.parametrize("case", ("complete", "header-timeout", "body-timeout", "http-error"))
-def test_provider_http_phases_survive_request_sql_round_trip(tmp_path: Path, case: str) -> None:
+def test_provider_http_phases_survive_request_sql_round_trip(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Prove one wire POST per draft and preserve the received HTTP metadata on failure."""
+    monkeypatch.setattr("mission.responses._RETRY_DELAYS", ())
     posted: list[object] = []
     release = threading.Event()
     reply = _response({"accepted": True})

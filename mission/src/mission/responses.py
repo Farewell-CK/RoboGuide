@@ -5,10 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
-from http.client import HTTPException
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -40,14 +37,10 @@ from mission.plan_validation import PlanValidationError, reference_issues
 from mission.planning_profile import DeploymentPlanningProfile
 from mission.planning_world_evidence import planning_world_review_payload
 from mission.provenance import (
-    ProviderHttpTiming,
-    TransportFailurePhase,
     capture_provider_http,
     ensure_provider_budget,
     provider_call,
     record_plan_assembly,
-    record_provider_http,
-    upstream_request_id,
 )
 from mission.provider_errors import (
     MissionIdentityError,
@@ -55,6 +48,8 @@ from mission.provider_errors import (
 from mission.provider_errors import (
     MissionProviderError as MissionProviderError,
 )
+from mission.provider_http import UrllibJsonTransport as UrllibJsonTransport
+from mission.provider_http import transient_provider_error
 from mission.provider_mission_plan import (
     ECHO_OBJECTIVE_PROFILE,
     HOST_OBJECTIVE_PROFILE,
@@ -74,6 +69,9 @@ from mission.semantic_admission import validate_authoritative_executor_constrain
 from mission.semantic_evidence import semantic_goal_review_payload
 from mission.submission_evidence import canonical_plan_digest
 
+# Backoffs precede two optional extra inference POSTs within the same caller budget.
+_RETRY_DELAYS = (0.5, 1.5)
+
 
 class JsonTransport(Protocol):
     """Send JSON requests behind an injectable network boundary."""
@@ -87,86 +85,6 @@ class JsonTransport(Protocol):
     ) -> JSONObject:
         """Post one JSON object and return one decoded JSON object."""
         ...
-
-
-class UrllibJsonTransport:
-    """Send bounded JSON POST requests using the Python standard library."""
-
-    def post_json(
-        self,
-        url: str,
-        headers: Mapping[str, str],
-        payload: JSONObject,
-        timeout_seconds: float,
-    ) -> JSONObject:
-        """Execute one request and convert HTTP or decoding failures into provider errors."""
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=dict(headers),
-            method="POST",
-        )
-        start = time.monotonic_ns()
-        headers_at: int | None = None
-        body_at: int | None = None
-        status_code: int | None = None
-        request_id: str | None = None
-        phase: TransportFailurePhase | None = "awaiting_headers"
-        http_error: urllib.error.HTTPError | None = None
-        try:
-            try:
-                response = urllib.request.urlopen(request, timeout=timeout_seconds)  # noqa: S310
-            except urllib.error.HTTPError as error:
-                http_error = error
-                response = error
-            headers_at = time.monotonic_ns()
-            phase = "reading_body"
-            with response:
-                status = response.status
-                if type(status) is int and 100 <= status <= 599:
-                    status_code = status
-                if response.headers is not None:
-                    request_id = upstream_request_id(response.headers.get_all("x-request-id", []))
-                limit = 4096 if http_error is not None else 2 * 1024 * 1024
-                raw = response.read(limit if http_error is not None else limit + 1)
-                body_at = time.monotonic_ns()
-            if http_error is not None:
-                phase = "http_status"
-                detail = raw.decode("utf-8", errors="replace")[:1000]
-                raise MissionProviderError(
-                    f"provider returned HTTP {http_error.code}: {detail}",
-                    status_code=http_error.code,
-                ) from http_error
-            if len(raw) > limit:
-                raise MissionProviderError("provider response exceeds its byte limit")
-            phase = "decoding_response"
-            decoded: object = json.loads(raw.decode("utf-8"))
-            if not isinstance(decoded, dict) or not all(isinstance(key, str) for key in decoded):
-                raise MissionProviderError("provider response must be a JSON object")
-            phase = None
-            return cast(JSONObject, decoded)
-        except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as error:
-            raise MissionProviderError(
-                f"provider request failed: {error}",
-                transport_failure=True,
-            ) from error
-        finally:
-            record_provider_http(
-                ProviderHttpTiming(
-                    elapsed_ms=(time.monotonic_ns() - start) // 1_000_000,
-                    headers_received_ms=(
-                        (headers_at - start) // 1_000_000 if headers_at is not None else None
-                    ),
-                    body_read_ms=(
-                        (body_at - headers_at) // 1_000_000
-                        if body_at is not None and headers_at is not None
-                        else None
-                    ),
-                    http_status_code=status_code,
-                    upstream_request_id=request_id,
-                    failure_phase=phase,
-                )
-            )
 
 
 def _validate_planning_world(
@@ -696,6 +614,67 @@ class _ResponsesClient:
                 )
             self._asset_digests[path] = hashlib.sha256(path.read_bytes()).hexdigest()
 
+    def _post_with_retries(
+        self, headers: Mapping[str, str], payload: JSONObject, timeout: float
+    ) -> JSONObject:
+        """Share an exclusive monotonic deadline across attempts and record each actual POST."""
+        deadline = time.monotonic() + timeout
+        last_error: MissionProviderError | None = None
+        for attempt in range(len(_RETRY_DELAYS) + 1):
+            ensure_provider_budget()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if last_error is not None:
+                    raise MissionProviderError(
+                        f"{last_error} (deadline expired after {attempt} attempts)",
+                        status_code=last_error.status_code,
+                        transport_failure=last_error.transport_failure,
+                    ) from last_error
+                raise MissionProviderError(
+                    "provider deadline expired before dispatch", transport_failure=True
+                )
+            started = int(time.time() * 1000)
+            with capture_provider_http() as capture:
+                try:
+                    response = self._transport.post_json(
+                        self._endpoint, headers, payload, remaining
+                    )
+                except Exception as error:
+                    provider_call(
+                        payload,
+                        None,
+                        error,
+                        started,
+                        int(time.time() * 1000),
+                        http_timing=capture.timing,
+                    )
+                    if not isinstance(error, MissionProviderError) or not transient_provider_error(
+                        error
+                    ):
+                        raise
+                    last_error = error
+                    if (
+                        attempt == len(_RETRY_DELAYS)
+                        or _RETRY_DELAYS[attempt] >= deadline - time.monotonic()
+                    ):
+                        raise MissionProviderError(
+                            f"{error} (stopped after {attempt + 1} HTTP attempts)",
+                            status_code=error.status_code,
+                            transport_failure=error.transport_failure,
+                        ) from error
+                else:
+                    provider_call(
+                        payload,
+                        response,
+                        None,
+                        started,
+                        int(time.time() * 1000),
+                        http_timing=capture.timing,
+                    )
+                    return response
+            time.sleep(_RETRY_DELAYS[attempt])
+        raise AssertionError("bounded retry loop exhausted without a disposition")
+
     def _read_frozen_asset(self, path: Path) -> str:
         """Reject changed Prompt/schema bytes before a provider effect under the old identity."""
         raw = path.read_bytes()
@@ -849,35 +828,9 @@ class _ResponsesClient:
                     "content": [{"type": "input_text", "text": input_text}],
                 },
             ]
-        ensure_provider_budget()
-        started_at_ms = int(time.time() * 1000)
-        with capture_provider_http() as capture:
-            try:
-                response = self._transport.post_json(
-                    self._endpoint,
-                    headers,
-                    payload,
-                    self._settings.llm.timeout_seconds
-                    if timeout_seconds is None
-                    else min(self._settings.llm.timeout_seconds, timeout_seconds),
-                )
-            except Exception as error:
-                provider_call(
-                    payload,
-                    None,
-                    error,
-                    started_at_ms,
-                    int(time.time() * 1000),
-                    http_timing=capture.timing,
-                )
-                raise
-        provider_call(
-            payload,
-            response,
-            None,
-            started_at_ms,
-            int(time.time() * 1000),
-            http_timing=capture.timing,
+        timeout = self._settings.llm.timeout_seconds
+        response = self._post_with_retries(
+            headers, payload, timeout if timeout_seconds is None else min(timeout, timeout_seconds)
         )
         if response.get("error") is not None:
             raise MissionProviderError(f"provider returned an error: {response['error']}")

@@ -305,7 +305,7 @@ def test_authentication_fault_is_typed_by_http_status_not_diagnostics(
             io.BytesIO(b"invalid shared view"),
         )
 
-    monkeypatch.setattr("urllib.request.urlopen", denied)
+    monkeypatch.setattr("mission.provider_http._open", denied)
     with pytest.raises(MissionProviderError) as caught:
         UrllibJsonTransport().post_json("http://provider.invalid/responses", {}, {}, 1)
     assert classify_failure(caught.value) is FailureReason.PROVIDER_AUTHENTICATION
