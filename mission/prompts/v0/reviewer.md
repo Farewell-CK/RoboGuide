@@ -252,7 +252,10 @@ Approve it only when all of the following hold:
   follows confirmed required participation and execution continuity; availability alone remains a
   Control candidate-set fact. Verify that allocation discretion preserves every confirmed identity,
   universal-scope, and minimum or exact cardinality requirement without adding placeholder Actors;
-- Actor names do not prove physical identity or placement. A grounded `physical_entity` must be
+- The canonical MissionPlan represents an ungrounded Actor by omitting `physical_entity`.
+  An Actor such as `{"id":"observer"}` is equivalent to the provider's explicit null for this
+  field. Never require an explicit null or reject or request a repair for this omission.
+  Actor names do not prove physical identity or placement. A grounded `physical_entity` must be
   an exact fresh admitted reference in this Grounding Context, never an invented Node or Host.
   Context `executor_constraints` express required physical distinctness, not a global policy
   to spread Nodes. Pairwise distinct eventual bindings do not name or select those entities, so a

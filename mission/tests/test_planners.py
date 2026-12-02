@@ -23,7 +23,7 @@ from mission.grounding_context import (
 )
 from mission.grounding_reader import EmptyMissionGroundingReader
 from mission.intent import GroundedIntent
-from mission.models import JSONObject, JSONValue, MissionPlan
+from mission.models import JSONObject, JSONValue, MissionActor, MissionPlan
 from mission.planners import FixturePlanner
 from mission.planning_profile import DeploymentPlanningProfile
 from mission.provider_errors import MissionIdentityError, MissionProviderError
@@ -41,6 +41,7 @@ from mission.responses import (
 )
 from mission.review import MissionPlanReview, ReviewIssueAction
 from mission.semantic_evidence import AuthoritativeSemanticEvidence, SemanticExpression
+from mission.submission_evidence import canonical_plan_digest
 
 FIXTURE = Path("scenarios/phase1-mission-v0.3/mission-plan.json")
 CATALOG = Path("contracts/capability/v0.1/catalog.json")
@@ -250,6 +251,33 @@ def test_model_identity_violation_preserves_raw_draft_without_admission(
         "type": "string",
         "enum": [expected_id],
     }
+
+
+def test_reviewer_receives_canonical_ungrounded_actor_and_omission_rule() -> None:
+    """A provider's required null sentinel becomes the original canonical draft and digest."""
+    document = _v0_8_plan()
+    provider = _provider_plan(document)
+    actor = cast(list[JSONObject], cast(JSONObject, provider["mission"])["actors"])[0]
+    actor["physical_entity"] = None
+    normalized = normalize_mission_plan_provider_output(provider, _current_schema())
+    plan = MissionPlan.from_json(normalized)
+    assert plan.mission.actors[0] == MissionActor(cast(str, actor["id"]), physical_entity=None)
+    assert plan.to_json() == document
+    assert canonical_plan_digest(plan.to_json()) == canonical_plan_digest(document)
+    with pytest.raises(ValueError, match="physical_entity"):
+        MissionActor.from_json(actor, "mission.actors[0]", "roboguide.mission-plan/v0.8")
+
+    transport = FakeTransport([_response(_review_output())])
+    reviewer = ResponsesMissionReviewer(_local_settings(), {"OPENAI_API_KEY": "test"}, transport)
+    reviewer.review(
+        GroundedIntent(plan.mission.objective, (), ()), plan, _current_catalog(), _grounding()
+    )
+    request = transport.requests[0][2]
+    assert json.loads(cast(str, request["input"]))["mission_plan"] == document
+    instructions = " ".join(cast(str, request["instructions"]).split())
+    assert "omitting `physical_entity`" in instructions
+    assert "equivalent to the provider's explicit null" in instructions
+    assert "Never require an explicit null" in instructions
 
 
 def test_v0_8_provider_output_cannot_invent_physical_grounding() -> None:

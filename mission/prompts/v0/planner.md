@@ -244,7 +244,9 @@ Your authority is limited to describing what must be achieved:
 - Actors are mission-local continuity, not Node, Host, or physical entity names. Do not assign a
   physical entity from a robot name, assumed availability, or model knowledge. Set
   `mission.actors[].physical_entity` only when the same immutable Grounding Context contains an
-  exact fresh admitted entity reference for the user's specified executor; otherwise omit it;
+  exact fresh admitted entity reference for the user's specified executor. For an ungrounded
+  Actor, use null when the strict provider schema requires the key. In the canonical MissionPlan
+  the host omits `physical_entity` for that same unbound Actor;
 - when the semantic goal requires different physical executors, declare a hard
   `distinct-physical-entities` constraint on the relevant ContextRoles in that Context's
   `executor_constraints`. Use `[]` otherwise. Do not impose distinctness merely because two
