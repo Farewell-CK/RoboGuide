@@ -618,9 +618,10 @@ class _ResponsesClient:
         self, headers: Mapping[str, str], payload: JSONObject, timeout: float
     ) -> JSONObject:
         """Share an exclusive monotonic deadline across attempts and record each actual POST."""
+        delays = _RETRY_DELAYS[: self._settings.llm.max_http_retries]
         deadline = time.monotonic() + timeout
         last_error: MissionProviderError | None = None
-        for attempt in range(len(_RETRY_DELAYS) + 1):
+        for attempt in range(len(delays) + 1):
             ensure_provider_budget()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -653,10 +654,7 @@ class _ResponsesClient:
                     ):
                         raise
                     last_error = error
-                    if (
-                        attempt == len(_RETRY_DELAYS)
-                        or _RETRY_DELAYS[attempt] >= deadline - time.monotonic()
-                    ):
+                    if attempt == len(delays) or delays[attempt] >= deadline - time.monotonic():
                         raise MissionProviderError(
                             f"{error} (stopped after {attempt + 1} HTTP attempts)",
                             status_code=error.status_code,
@@ -672,7 +670,7 @@ class _ResponsesClient:
                         http_timing=capture.timing,
                     )
                     return response
-            time.sleep(_RETRY_DELAYS[attempt])
+            time.sleep(delays[attempt])
         raise AssertionError("bounded retry loop exhausted without a disposition")
 
     def _read_frozen_asset(self, path: Path) -> str:

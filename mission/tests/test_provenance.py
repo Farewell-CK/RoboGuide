@@ -80,11 +80,8 @@ def test_actual_transport_model_is_retained_separately_from_requested_model() ->
 
 
 @pytest.mark.parametrize("case", ("complete", "header-timeout", "body-timeout", "http-error"))
-def test_provider_http_phases_survive_request_sql_round_trip(
-    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_provider_http_phases_survive_request_sql_round_trip(tmp_path: Path, case: str) -> None:
     """Prove one wire POST per draft and preserve the received HTTP metadata on failure."""
-    monkeypatch.setattr("mission.responses._RETRY_DELAYS", ())
     posted: list[object] = []
     release = threading.Event()
     reply = _response({"accepted": True})
@@ -117,6 +114,7 @@ def test_provider_http_phases_survive_request_sql_round_trip(
         settings = _local_settings()
         settings = replace(
             settings,
+            llm=replace(settings.llm, max_http_retries=0),
             provider=replace(settings.provider, base_url=f"http://127.0.0.1:{server.server_port}"),
         )
         client = _ResponsesClient(settings, {"OPENAI_API_KEY": "fixture-credential"})
