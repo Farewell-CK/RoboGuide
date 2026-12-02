@@ -66,7 +66,15 @@ impl CoalescedHeartbeatOutbox {
         outbound: &mpsc::UnboundedSender<NodeMessage>,
         management_sequence: &tokio::sync::Mutex<u64>,
     ) -> Result<(), NodeServiceError> {
-        if let Some(registration) = update {
+        let heartbeat = Heartbeat {
+            session_id: registered.session_id.clone(),
+            lease_id: registered.lease_id.clone(),
+            status: Some(status.clone()),
+            sequence: 0,
+        };
+        // A pump that has sent this update must see health from the same sample or newer.
+        // Keep the sequence locked until the old heartbeat has been replaced.
+        let registration_turn = if let Some(registration) = update {
             let mut seq = management_sequence.lock().await;
             *seq = seq.saturating_add(1);
             outbound
@@ -78,13 +86,12 @@ impl CoalescedHeartbeatOutbox {
                     })),
                 })
                 .map_err(|_| NodeServiceError::Closed)?;
-        }
-        *self.pending.lock().expect("heartbeat outbox lock") = Some(Heartbeat {
-            session_id: registered.session_id.clone(),
-            lease_id: registered.lease_id.clone(),
-            status: Some(status.clone()),
-            sequence: 0,
-        });
+            Some(seq)
+        } else {
+            None
+        };
+        *self.pending.lock().expect("heartbeat outbox lock") = Some(heartbeat);
+        drop(registration_turn);
         self.notify.notify_one();
         Ok(())
     }

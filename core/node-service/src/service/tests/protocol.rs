@@ -616,6 +616,85 @@ async fn backpressured_heartbeats_yield_to_reliable_facts_in_sequence() {
     server.abort();
 }
 
+/// When a readiness update becomes sendable its preceding health sample must no longer be sendable.
+#[tokio::test]
+async fn changed_registration_cannot_be_followed_by_the_previous_health_sample() {
+    use std::task::{Context, Wake, Waker};
+
+    /// Observe what another executor could send as soon as the publisher releases the sequence.
+    struct WaitingPump {
+        /// Shared periodic slot from this session.
+        heartbeats: Arc<CoalescedHeartbeatOutbox>,
+        /// Health visible to the awakened pump, if the slot was available to it.
+        observed: std::sync::OnceLock<Option<String>>,
+    }
+    impl Wake for WaitingPump {
+        fn wake(self: Arc<Self>) {
+            let health = self.heartbeats.pending.try_lock().ok().and_then(|slot| {
+                slot.as_ref()?
+                    .status
+                    .as_ref()
+                    .map(|status| status.health.clone())
+            });
+            let _ = self.observed.set(health);
+        }
+    }
+
+    let beats = Arc::new(CoalescedHeartbeatOutbox::default());
+    let (priority, mut reliable) = mpsc::unbounded_channel();
+    let sequence = tokio::sync::Mutex::new(0);
+    let registered = Registered {
+        session_id: "session".into(),
+        lease_id: "lease".into(),
+    };
+    let status = |health: &str| integration::grpc::v0_4::NodeStatus {
+        health: health.into(),
+        detail: String::new(),
+    };
+    beats
+        .publish(&registered, &status("online"), None, &priority, &sequence)
+        .await
+        .unwrap();
+
+    // Queue the publisher first and the wire pump second on the same FIFO sequence lock.
+    let held = sequence.lock().await;
+    let offline = status("offline");
+    let mut update = std::pin::pin!(beats.publish(
+        &registered,
+        &offline,
+        Some(NodeRegistration::default()),
+        &priority,
+        &sequence,
+    ));
+    let mut publisher = Context::from_waker(Waker::noop());
+    assert!(update.as_mut().poll(&mut publisher).is_pending());
+    let probe = Arc::new(WaitingPump {
+        heartbeats: beats.clone(),
+        observed: Default::default(),
+    });
+    let waker = Waker::from(probe.clone());
+    let mut waiting = std::pin::pin!(sequence.lock());
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(held);
+    assert!(matches!(
+        update.as_mut().poll(&mut publisher),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        reliable.try_recv().unwrap().message,
+        Some(NodePayload::RegistrationUpdate(_))
+    ));
+    assert_ne!(
+        probe.observed.get().expect("waiting pump woke").as_deref(),
+        Some("online")
+    );
+}
+
 /// A reliable producer can enqueue while the pump is waiting for the shared sequence lock.
 #[tokio::test]
 async fn heartbeat_rechecks_reliable_queue_under_sequence_lock() {
