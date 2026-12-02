@@ -297,6 +297,27 @@ async fn actual_mtls_promotion_refuses_corrupt_learner_before_joint_membership()
     .await
     .unwrap();
     root.verify_content(&key).unwrap();
+    // Snapshot bytes are visible before the leader observes the learner's matching prefix.
+    // Inject the fault after catch-up so the refusal exercises the content admission check.
+    let member = receiver.config.replica_id;
+    let original = source.raft.metrics().borrow().last_applied.unwrap();
+    source
+        .raft
+        .wait(Some(Duration::from_secs(20)))
+        .metrics(
+            |metrics| {
+                metrics
+                    .replication
+                    .as_ref()
+                    .and_then(|replicas| replicas.get(&member))
+                    .copied()
+                    .flatten()
+                    .is_some_and(|matched| matched.index >= original.index)
+            },
+            "original learner acknowledges the prefix before content is changed",
+        )
+        .await
+        .unwrap();
     let path = root
         .root()
         .join("content-v1")
@@ -314,10 +335,14 @@ async fn actual_mtls_promotion_refuses_corrupt_learner_before_joint_membership()
         .voter_ids()
         .collect::<BTreeSet<_>>();
     let desired = BTreeSet::from([source.config.replica_id, receiver.config.replica_id]);
-    let refused = source
+    let refusal = source
         .change_membership(desired.clone(), true)
         .await
-        .is_err();
+        .unwrap_err();
+    assert!(
+        refusal.contains("complete-content voter admission refused"),
+        "{refusal}"
+    );
     let after = source
         .raft
         .metrics()
@@ -328,9 +353,9 @@ async fn actual_mtls_promotion_refuses_corrupt_learner_before_joint_membership()
     std::fs::write(&path, bytes).unwrap();
     std::fs::set_permissions(&path, permissions).unwrap();
     eprintln!(
-        "actual promotion counter: refused={refused}, original_voters={before:?}, observed_voters={after:?}"
+        "actual promotion counter: refusal={refusal}, original_voters={before:?}, observed_voters={after:?}"
     );
-    if refused && before == after {
+    if before == after {
         source
             .change_membership(desired.clone(), true)
             .await
@@ -351,10 +376,6 @@ async fn actual_mtls_promotion_refuses_corrupt_learner_before_joint_membership()
     for node in &cluster.nodes {
         node.shutdown().await.unwrap();
     }
-    assert!(
-        refused,
-        "actual corrupt learner was promoted without a complete byte proof"
-    );
     assert_eq!(
         before, after,
         "failed admission changed actual original voters"
