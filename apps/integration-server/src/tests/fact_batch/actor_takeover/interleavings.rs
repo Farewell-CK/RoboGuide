@@ -90,7 +90,7 @@ async fn audit_takeover_deadline_equality_after_reconnect() {
     let (code, body) = http(&f, "recovery-admin", "POST", &id, "takeover", &req).await;
     assert_eq!(code, 202);
     let deadline = body["stop_intent"]["deadline_ms"].as_u64().unwrap();
-    let mut f = restart(f).await;
+    let mut f = restart(f, actor_node).await;
     report(&mut f, 0, &id, 3, wire::ExecutionPhase::Cancelled, deadline).await;
     let (_, view) = http(&f, "viewer", "GET", &id, "recovery", &Value::Null).await;
     assert_eq!(view["actor_takeover"]["state"], "expired");
@@ -161,7 +161,21 @@ fn reserve_future(f: &Fixture) -> domain::TaskRef {
 /// Open the same SQLite checkpoint with an unresolved stop and a different Mission's future claim.
 #[tokio::test]
 async fn audit_cold_stop_unknown_and_future_share_one_checkpoint() {
-    let (mut f, original) = running(true, actor_node).await;
+    /// Declares a stop-evidence source on the original worker so its stop stays in flight.
+    fn with_stop_source(index: usize) -> wire::NodeRegistration {
+        let mut node = actor_node(index);
+        if index == 0 {
+            let safety = no_effects_registration(index);
+            node.node_contract_version = safety.node_contract_version;
+            node.local_systems[0]
+                .metadata
+                .extend(safety.local_systems[0].metadata.clone());
+            node.state_exports = safety.state_exports;
+            node.state_exports[0].object_id = node.node_id.clone();
+        }
+        node
+    }
+    let (mut f, original) = running(true, with_stop_source).await;
     let future = reserve_future(&f);
     report(&mut f, 0, &original, 2, wire::ExecutionPhase::Unknown, 5).await;
     assert_eq!(
@@ -185,14 +199,16 @@ async fn audit_cold_stop_unknown_and_future_share_one_checkpoint() {
         assert_eq!(reservation.decision().starts_at(), TimestampMs::new(104));
         let allocations = control.allocation_snapshot(TimestampMs::new(8)).unwrap();
         assert_eq!(allocations.allocations().len(), 2);
+        let stops = serde_json::to_value(&live.safety_stops).unwrap();
+        assert_eq!(stops[&original]["record"]["phase"], "stop_requested");
         (
             serde_json::to_value(reservation).unwrap(),
             allocations,
-            serde_json::to_value(&live.safety_stops).unwrap(),
+            stops,
         )
     };
     let before = snapshot(&f);
-    let f = restart(f).await;
+    let f = restart(f, with_stop_source).await;
     assert_eq!(before, snapshot(&f));
     held(&f);
 }

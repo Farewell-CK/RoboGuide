@@ -279,7 +279,7 @@ fn held(f: &Fixture) {
 }
 
 /// Restores the actual saved wrapper into a fresh server, SQLite handle, process clock and router.
-async fn restart(mut old: Fixture) -> Fixture {
+async fn restart(mut old: Fixture, registration: fn(usize) -> wire::NodeRegistration) -> Fixture {
     let mut fresh = Fixture::with_peers(0, actor_node).await;
     std::mem::swap(&mut old.directory, &mut fresh.directory);
     drop(old);
@@ -317,7 +317,7 @@ async fn restart(mut old: Fixture) -> Fixture {
             .validate_physical_entity_registry_on_restore()
             .unwrap();
     }
-    fresh.enroll(3, actor_node).await;
+    fresh.enroll(3, registration).await;
     let mut beats = Vec::new();
     for index in 0..3 {
         beats.push(fresh.heartbeat(index, 1, 8).await);
@@ -339,7 +339,7 @@ async fn controlled_takeover_survives_restart_and_routes_downstream() {
         assert_eq!(accepted["stop_intent"]["release_authorized"], false);
         held(&f);
         if cold {
-            f = restart(f).await;
+            f = restart(f, actor_node).await;
         }
         let retry = http(&f, "recovery-admin", "POST", &id, "takeover", &request()).await;
         assert_eq!(retry.0, 202, "{}", retry.1);
