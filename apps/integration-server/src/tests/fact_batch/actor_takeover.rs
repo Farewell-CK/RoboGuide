@@ -589,3 +589,29 @@ async fn corrupt_scoped_stop_is_rejected_while_legacy_wrapper_bytes_are_preserve
         );
     }
 }
+
+/// Attempt-scoped cancellation must preserve the new owner's entire running cohort.
+#[tokio::test]
+async fn audit_cancel_preserves_replacement_after_original_attempt_closed() {
+    let (mut f, original) = running(true, actor_node).await;
+    let accepted = http(
+        &f,
+        "recovery-admin",
+        "POST",
+        &original,
+        "takeover",
+        &request(),
+    )
+    .await;
+    assert_eq!(accepted.0, 202);
+    report(&mut f, 0, &original, 2, wire::ExecutionPhase::Cancelled, 6).await;
+    let replacement = next_execute(&mut f, 1).await;
+    report(&mut f, 1, &replacement, 1, wire::ExecutionPhase::Started, 7).await;
+    let checkpoint = f.events.load_checkpoint().unwrap();
+    let response = http(&f, "operator", "POST", &original, "cancel", &json!({})).await;
+    assert_eq!(response.0, 409);
+    assert_eq!(f.events.load_checkpoint().unwrap(), checkpoint);
+    let live = f.controller.lock().unwrap();
+    assert!(live.safety_stops.is_empty());
+    assert!(!live.bridge.attempt_cancellation_pending(&replacement));
+}
