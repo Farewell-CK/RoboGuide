@@ -44,7 +44,19 @@ def audit(root, row):
     if file_digest(path) != row["evidence_sha256"]:
         raise ValueError(f"Changed evidence: {path}")
     if row.get("outcome") == "entry_failed":
-        assert (path.parent / "enrollment.json.gz").exists()
+        enrollment = path.parent / "enrollment.json.gz"
+        with gzip.open(enrollment, "rt") as stream:
+            attempts = json.load(stream)
+        row["entry"] = dict(
+            probes=len(attempts),
+            max_fresh=max((len(a["fresh"]) for a in attempts if "fresh" in a), default=None),
+            max_reachable=max(
+                (len(a["reachable"]) for a in attempts if "reachable" in a), default=None
+            ),
+            state_errors=sum("state_error" in a for a in attempts),
+            inventory_errors=sum("inventory_error" in a for a in attempts),
+            enrollment_sha256=file_digest(enrollment),
+        )
         return
     assert read(path.parent / "result.json") == row
     assert (path.parent / "controller.sqlite3").is_file()
@@ -143,6 +155,60 @@ def summarize(rows):
 def number(x):
     """Render unavailable estimates and preserve three decimal places."""
     return "—" if x is None else f"{x:.3f}"
+
+
+def staged_entry_report(root, summary, lines):
+    """Publish the separately provisioned diagnostics with their own sample counts."""
+    path = root / "raw/staged-entry/summary.json"
+    if not path.exists():
+        return
+    staged = read(path)
+    assert staged["sha"] == summary["sha"] and staged["binaries"] == summary["manifest"]["binaries"]
+    lines += [
+        "",
+        "## 错峰入网诊断（独立批次）",
+        "",
+        "每秒启动一个 Node，N=200 将 Node 连接上限从默认 128 调到 200。"
+        "选择正式三轮均无测量窗的工况，各策略各探一轮。预热、测量、派发及健康口径与正式批相同。"
+        "本表仅描述这次入网条件下的结果。",
+        "",
+        "|工况|N|负载|策略|测量/健康|观测/s|MB/min|读 P95 ms（Inventory/State）|峰值 RSS MiB|"
+        "源变化匹配/应留|Completed/计划|Unknown 含预热|",
+        "|---|---:|---|---|---|---:|---:|---|---:|---|---|---|",
+    ]
+    for r in staged["runs"]:
+        audit(root, r)
+        measured = "elapsed_s" in r
+        cells = [
+            r["phase"],
+            str(r["n"]),
+            r["load"],
+            r["policy"],
+            ("已测/通过" if r["health"]["passed"] else "已测/未通过") if measured else "入口失败",
+            number(r.get("observations_s")),
+            number(r.get("mb_min")),
+        ]
+        if measured:
+            cells.extend(
+                [
+                    f"{r['api']['inventory']['p95']} / {r['api']['state']['p95']}",
+                    number(r["rss_mib"]),
+                    f"{r['changed_exact_matches']}/{r['changed_source_samples']}"
+                    if r["changed_source_samples"]
+                    else "—",
+                    f"{r['mission_completed']}/{r['offered']}" if r["offered"] else "—",
+                    str(len(r["unknown_attempt_ids"])),
+                ]
+            )
+        else:
+            cells.extend(["—"] * 5)
+        lines.append("|" + "|".join(cells) + "|")
+    lines += [
+        "",
+        "逐轮准入与到达 P50/P95/P99、健康分项、入口失败详情和证据路径均见 "
+        "summary.json 的 staged_entry_diagnostic.runs。",
+    ]
+    summary["staged_entry_diagnostic"] = staged
 
 
 def main():
@@ -362,10 +428,19 @@ def main():
     for g in groups_out:
         if g["load"] == "churn":
             v = g["current"]
+            recall = (
+                f"{v['changed_exact_matches']}/{v['changed_source_samples']}"
+                if v["changed_source_samples"]
+                else "缺测（正式窗变化样本分母为空）"
+            )
+            lines.append(f"- {g['policy']} 的 50% churn 语义召回为 {recall}。")
+    for k, rs in sorted(groups.items()):
+        failures = [r for r in rs if "entry" in r]
+        if failures:
+            counts = ", ".join(f"r{r['rep']}={r['entry']['max_fresh']}" for r in failures)
             lines.append(
-                f"- {g['policy']} 的 50% churn 语义召回为 "
-                f"{v['changed_exact_matches']}/{v['changed_source_samples']}，"
-                f"逐轮变化节点数见 summary.json。"
+                f"- {k[0]} N={k[1]} {k[2]} {k[3]} 有 {len(failures)}/{len(rs)} 轮"
+                f"未达全员 fresh。失败轮次采样中的最高 fresh 节点数为 {counts}。"
             )
     lines.append(
         f"- 两策略输入速率以对称相对差 ≤5% 且双方健康为配对条件。已测配对中 "
@@ -376,6 +451,7 @@ def main():
         "raw/ 按轮保存 SQLite 原库、源响应、持久化观测、API 采样、执行回执和进程日志。"
         "仅统计软件回环节点。入口失败的轮次保留失败原因和原始库，对应测量指标为空。",
     ]
+    staged_entry_report(root, summary, lines)
     write_json(root / "summary.json", summary)
     tmp = root / "REPORT.md.pending"
     tmp.write_text("\n".join(lines) + "\n")

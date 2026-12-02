@@ -385,14 +385,14 @@ class Workload(cal.Fixture):
         )
 
 
-def run_one(n, phase, load, rep, policy, key, dest):
+def run_one(n, phase, load, rep, policy, key, dest, *, workload_type=Workload):
     """Run one isolated cohort and retain its database and evidence after shutdown."""
     work = Path(tempfile.mkdtemp(dir=SCRATCH, prefix=key + "-"))
     attempt = dest / work.name
     attempt.mkdir(parents=True)
     run = None
     try:
-        run = Workload(
+        run = workload_type(
             SimpleNamespace(nodes=n, policy=policy, source=SOURCE, build=BUILD), work, attempt
         )
         run.churn = load == "churn"

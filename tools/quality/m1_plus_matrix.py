@@ -37,7 +37,16 @@ def preflight(sha, baseline):
         raise ValueError("TMPDIR or CARGO_TARGET_DIR differs from the experiment protocol")
     subprocess.run(["git", "merge-base", "--is-ancestor", "9cec5d85", sha], cwd=SOURCE, check=True)
     subprocess.run(
-        ["git", "diff", "--exit-code", sha, "--", ".", ":(exclude)tools/quality/m1_plus_*.py"],
+        [
+            "git",
+            "diff",
+            "--exit-code",
+            sha,
+            "--",
+            ".",
+            ":(exclude)tools/quality/m1_plus_*.py",
+            ":(exclude)tools/quality/m1_staged_entry.py",
+        ],
         cwd=SOURCE,
         check=True,
     )
