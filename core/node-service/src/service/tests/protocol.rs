@@ -46,7 +46,6 @@ async fn capability_readiness_is_observed_independently_from_health() {
     let available_registration = registration_from_observation(engine.catalog(), &available);
     assert!(available_registration.capabilities[0].available);
 
-    let mut sequence = 0;
     let mut previous = readiness_snapshot(engine.catalog(), unavailable.capabilities());
     // A failed probe task may supply only this diagnostic key. The declared gated
     // capability is still unavailable on wire, so the effective registration is unchanged.
@@ -61,40 +60,11 @@ async fn capability_readiness_is_observed_independently_from_health() {
         previous,
         readiness_snapshot(engine.catalog(), &diagnostic_only)
     );
-    let changed = management_messages(
-        "session-a",
-        "lease-a",
-        &mut sequence,
-        engine.catalog(),
-        &available,
-        &mut previous,
+    assert_eq!(
+        changed_registration(engine.catalog(), &available, &mut previous),
+        Some(available_registration)
     );
-    assert_eq!(changed.len(), 2);
-    assert!(matches!(
-        changed[0].message,
-        Some(NodePayload::RegistrationUpdate(RegistrationUpdate {
-            sequence: 1,
-            ..
-        }))
-    ));
-    assert!(matches!(
-        changed[1].message,
-        Some(NodePayload::Heartbeat(Heartbeat { sequence: 2, .. }))
-    ));
-    let unchanged = management_messages(
-        "session-a",
-        "lease-a",
-        &mut sequence,
-        engine.catalog(),
-        &available,
-        &mut previous,
-    );
-    assert!(matches!(
-        unchanged.as_slice(),
-        [NodeMessage {
-            message: Some(NodePayload::Heartbeat(Heartbeat { sequence: 3, .. }))
-        }]
-    ));
+    assert!(changed_registration(engine.catalog(), &available, &mut previous).is_none());
 }
 
 /// Node Service attaches session ordering without interpreting Local EAIOS channel semantics.
@@ -407,86 +377,298 @@ fn inbound_liveness_timeout_respects_welcome_lease_and_floor() {
     );
 }
 
-/// Under wire backpressure, send priority frames before queued State snapshots.
-#[tokio::test]
-async fn outbound_pump_prioritizes_control_frames_ahead_of_coalesced_state() {
-    let (priority_tx, priority_rx) = mpsc::unbounded_channel();
-    let (wire_tx, mut wire_rx) = mpsc::channel(1);
-    let state_outbox = Arc::new(CoalescedStateOutbox::default());
-    let sequence = Arc::new(tokio::sync::Mutex::new(0_u64));
-    let session_id = Arc::new(std::sync::Mutex::new(Some("session-1".to_string())));
-    let pump = spawn_outbound_pump(
-        priority_rx,
-        wire_tx,
-        Arc::clone(&state_outbox),
-        Arc::clone(&sequence),
-        session_id,
-    );
+/// Reads the next frame or fails rather than hanging on a missed pump notification.
+async fn next_wire(rx: &mut mpsc::Receiver<NodeMessage>) -> NodePayload {
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("wire pump woke")
+        .expect("open wire")
+        .message
+        .expect("payload")
+}
 
-    priority_tx
+/// Opens a real Controller gRPC session and accepts delivered facts so the test can check wire ACKs.
+async fn open_pump_test_session(
+    registration: NodeRegistration,
+) -> (
+    Registered,
+    mpsc::Sender<NodeMessage>,
+    tonic::Streaming<ServerMessage>,
+    tokio::task::JoinHandle<()>,
+) {
+    use integration::grpc::v0_4::robo_guide_node_protocol_server::RoboGuideNodeProtocolServer;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (events, mut deliveries) = mpsc::unbounded_channel();
+    let (service, _) = integration::GrpcIntegrationService::new(events);
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(RoboGuideNodeProtocolServer::new(service))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    tokio::spawn(async move {
+        while let Some(delivery) = deliveries.recv().await {
+            delivery.into_parts().1.accept();
+        }
+    });
+    let mut client = RoboGuideNodeProtocolClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+    let (sender, receiver) = mpsc::channel(8);
+    sender
         .send(NodeMessage {
-            message: Some(NodePayload::Heartbeat(Heartbeat {
-                session_id: "session-1".to_string(),
-                lease_id: "lease-1".to_string(),
-                sequence: 1,
-                ..Default::default()
+            message: Some(NodePayload::Hello(Hello {
+                node_id: registration.node_id.clone(),
+                protocol_versions: vec![PROTOCOL_VERSION.into()],
+                node_contract_versions: vec![registration.node_contract_version.clone()],
             })),
         })
-        .expect("initial heartbeat queues");
-    tokio::task::yield_now().await;
+        .await
+        .unwrap();
+    let mut responses = client
+        .node_session(ReceiverStream::new(receiver))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        next_server_payload(&mut responses).await.unwrap(),
+        ServerPayload::Welcome(_)
+    ));
+    sender
+        .send(NodeMessage {
+            message: Some(NodePayload::Register(Register {
+                registration: Some(registration),
+            })),
+        })
+        .await
+        .unwrap();
+    let ServerPayload::Registered(registered) = next_server_payload(&mut responses).await.unwrap()
+    else {
+        panic!("expected registration");
+    };
+    (registered, sender, responses, server)
+}
 
-    for sample in 1..=10 {
-        state_outbox.publish(vec![crate::StateExportFact {
-            export_id: "robot-state".to_string(),
-            value: serde_json::json!({"sample": sample}),
+/// A full wire must retain every reliable fact but only the latest health and State samples.
+#[tokio::test]
+async fn backpressured_heartbeats_yield_to_reliable_facts_in_sequence() {
+    use integration::grpc::v0_4::{CommandKind, CommandReceiptStatus, ExecutionSnapshot};
+
+    let directory = tempfile::tempdir().unwrap();
+    let ready = Arc::new(AtomicBool::new(false));
+    let engine = crate::LocalIntegrationEngine::new(
+        gated_catalog_with_artifacts(
+            "http://127.0.0.1:50051".into(),
+            directory.path().into(),
+            None,
+            true,
+        ),
+        vec![Arc::new(GatedDriver::new(ready.clone())) as Arc<dyn LocalDriver>],
+    )
+    .unwrap();
+    let first = engine.observe().await;
+    let mut previous = readiness_snapshot(engine.catalog(), first.capabilities());
+    let mut registration = registration_from_observation(engine.catalog(), &first);
+    let export = StateExportDescriptor {
+        export_id: "robot-state".into(),
+        local_system_id: registration.local_systems[0].id.clone(),
+        object_class: StateObjectClass::Node as i32,
+        object_type: "fixture".into(),
+        object_id: registration.node_id.clone(),
+        semantic: StateSemantic::Observed as i32,
+        payload_schema: "test.reading/v1".into(),
+        valid_for_ms: 1000,
+    };
+    registration.state_exports.push(export.clone());
+    let (registered, sender, mut responses, server) =
+        tokio::time::timeout(Duration::from_secs(5), open_pump_test_session(registration))
+            .await
+            .unwrap();
+    let (priority, rx) = mpsc::unbounded_channel();
+    let (wire, mut frames) = mpsc::channel(1);
+    // Fill the wire synchronously, before any producer or the pump can acquire a permit.
+    wire.try_send(NodeMessage::default()).unwrap();
+    let state = Arc::new(CoalescedStateOutbox::default());
+    let sequence = Arc::new(tokio::sync::Mutex::new(0));
+    let heartbeats = Arc::new(CoalescedHeartbeatOutbox::default());
+    let pump = spawn_outbound_pump(
+        rx,
+        wire,
+        heartbeats.clone(),
+        state.clone(),
+        sequence.clone(),
+        Arc::new(std::sync::Mutex::new(Some(registered.session_id.clone()))),
+    );
+
+    for sample in 1..=64 {
+        ready.store((16..48).contains(&sample), Ordering::SeqCst);
+        let observation = engine.observe().await;
+        let mut update = changed_registration(engine.catalog(), &observation, &mut previous);
+        if let Some(registration) = &mut update {
+            registration.state_exports.push(export.clone());
+        }
+        let mut status = observation.status().clone();
+        status.detail = sample.to_string();
+        heartbeats
+            .publish(&registered, &status, update, &priority, &sequence)
+            .await
+            .unwrap();
+        state.publish(vec![crate::StateExportFact {
+            export_id: "robot-state".into(),
+            value: serde_json::json!({"sample":sample}),
             source_observed_at_ms: Some(sample),
             confidence_millionths: None,
         }]);
     }
-    {
-        let mut guard = sequence.lock().await;
-        *guard = 2;
-        priority_tx
+    for message in [
+        NodePayload::ExecutionEvent(ExecutionEvent {
+            session_id: registered.session_id.clone(),
+            execution_id: "attempt".into(),
+            sequence: 8,
+            phase: integration::grpc::v0_4::ExecutionPhase::Completed as i32,
+            ..Default::default()
+        }),
+        NodePayload::ExecutionSnapshot(ExecutionSnapshot {
+            session_id: registered.session_id.clone(),
+            execution_id: "attempt".into(),
+            last_sequence: 8,
+            phase: integration::grpc::v0_4::ExecutionPhase::Completed as i32,
+            ..Default::default()
+        }),
+    ] {
+        priority
             .send(NodeMessage {
-                message: Some(NodePayload::Heartbeat(Heartbeat {
-                    session_id: "session-1".to_string(),
-                    lease_id: "lease-1".to_string(),
+                message: Some(message),
+            })
+            .unwrap();
+    }
+    send_command_receipt(
+        &priority,
+        &registered.session_id,
+        "cancel-attempt".into(),
+        "attempt".into(),
+        CommandKind::CommandCancel,
+        CommandReceiptStatus::CommandPersisted,
+        String::new(),
+        &sequence,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(frames.recv().await.unwrap(), NodeMessage::default());
+    drop(priority);
+    let emitted = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut emitted = Vec::new();
+        while let Some(frame) = frames.recv().await {
+            emitted.push(frame.message.unwrap());
+        }
+        emitted
+    })
+    .await
+    .expect("pump drains all pending facts");
+    pump.await.unwrap();
+    let [
+        NodePayload::RegistrationUpdate(available),
+        NodePayload::RegistrationUpdate(unavailable),
+        NodePayload::ExecutionEvent(_),
+        NodePayload::ExecutionSnapshot(_),
+        NodePayload::CommandReceipt(receipt),
+        NodePayload::Heartbeat(beat),
+        NodePayload::StateObservationBatch(batch),
+    ] = emitted.as_slice()
+    else {
+        panic!("expected two transitions, execution evidence, one heartbeat and one State batch");
+    };
+    assert!(available.registration.as_ref().unwrap().capabilities[0].available);
+    assert!(!unavailable.registration.as_ref().unwrap().capabilities[0].available);
+    assert_eq!(
+        [
+            available.sequence,
+            unavailable.sequence,
+            receipt.sequence,
+            beat.sequence,
+            batch.sequence
+        ],
+        [1, 2, 3, 4, 5]
+    );
+    assert_eq!(beat.status.as_ref().unwrap().detail, "64");
+    assert_eq!(batch.observations.len(), 1);
+    assert_eq!(batch.observations[0].json_value, br#"{"sample":64}"#);
+
+    for payload in emitted {
+        sender
+            .send(NodeMessage {
+                message: Some(payload),
+            })
+            .await
+            .unwrap();
+    }
+    for expected in [1, 2, 8, 8, 3, 4, 5] {
+        let reply =
+            tokio::time::timeout(Duration::from_secs(2), next_server_payload(&mut responses))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(reply, ServerPayload::Ack(ack) if ack.sequence == expected));
+    }
+    server.abort();
+}
+
+/// A reliable producer can enqueue while the pump is waiting for the shared sequence lock.
+#[tokio::test]
+async fn heartbeat_rechecks_reliable_queue_under_sequence_lock() {
+    let (priority, rx) = mpsc::unbounded_channel();
+    let (wire, mut frames) = mpsc::channel(1);
+    let beats = Arc::new(CoalescedHeartbeatOutbox::default());
+    let sequence = Arc::new(tokio::sync::Mutex::new(0));
+    let pump = spawn_outbound_pump(
+        rx,
+        wire,
+        beats.clone(),
+        Arc::default(),
+        sequence.clone(),
+        Arc::new(std::sync::Mutex::new(Some("session".into()))),
+    );
+    tokio::task::yield_now().await;
+    let mut guard = sequence.lock().await;
+    beats
+        .publish(
+            &Registered {
+                session_id: "session".into(),
+                lease_id: "lease".into(),
+            },
+            &integration::grpc::v0_4::NodeStatus {
+                health: "online".into(),
+                detail: String::new(),
+            },
+            None,
+            &priority,
+            &sequence,
+        )
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    *guard += 1;
+    priority
+        .send(NodeMessage {
+            message: Some(NodePayload::CommandReceipt(
+                integration::grpc::v0_4::CommandReceipt {
+                    session_id: "session".into(),
                     sequence: *guard,
                     ..Default::default()
-                })),
-            })
-            .expect("priority heartbeat queues");
-    }
-
-    let first = tokio::time::timeout(Duration::from_secs(2), wire_rx.recv())
-        .await
-        .expect("first frame arrives")
-        .expect("stream open");
-    assert!(matches!(
-        first.message,
-        Some(NodePayload::Heartbeat(Heartbeat { sequence: 1, .. }))
-    ));
-
-    let second = tokio::time::timeout(Duration::from_secs(2), wire_rx.recv())
-        .await
-        .expect("priority frame overtakes queued state")
-        .expect("stream open");
-    assert!(matches!(
-        second.message,
-        Some(NodePayload::Heartbeat(Heartbeat { sequence: 2, .. }))
-    ));
-
-    let third = tokio::time::timeout(Duration::from_secs(2), wire_rx.recv())
-        .await
-        .expect("coalesced state arrives")
-        .expect("stream open");
-    let Some(NodePayload::StateObservationBatch(batch)) = third.message else {
-        panic!("expected coalesced StateObservationBatch");
-    };
-    assert_eq!(batch.sequence, 3);
-    assert_eq!(batch.observations.len(), 1);
-    assert_eq!(batch.observations[0].json_value, br#"{"sample":10}"#);
-    pump.abort();
+                },
+            )),
+        })
+        .unwrap();
+    drop(guard);
+    assert!(
+        matches!(next_wire(&mut frames).await, NodePayload::CommandReceipt(r) if r.sequence == 1)
+    );
+    assert!(matches!(next_wire(&mut frames).await, NodePayload::Heartbeat(h) if h.sequence == 2));
+    drop(priority);
+    pump.await.unwrap();
 }
 
 /// Silent mock server simulating a blackholed half-open roam link after Registered.

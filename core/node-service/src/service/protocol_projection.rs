@@ -125,38 +125,18 @@ pub(super) fn readiness_snapshot(
         .collect()
 }
 
-/// Builds an ordered management batch with one monotonic sequence shared by updates and heartbeats.
-pub(super) fn management_messages(
-    session_id: &str,
-    lease_id: &str,
-    sequence: &mut u64,
+/// Projects an effective readiness change into a reliable registration update.
+pub(super) fn changed_registration(
     catalog: &crate::CompiledLocalCatalog,
     observation: &crate::NodeObservation,
     previous_readiness: &mut BTreeMap<String, bool>,
-) -> Vec<NodeMessage> {
+) -> Option<NodeRegistration> {
     let readiness = readiness_snapshot(catalog, observation.capabilities());
-    let mut messages = Vec::with_capacity(2);
-    if readiness != *previous_readiness {
-        *sequence = sequence.saturating_add(1);
-        messages.push(NodeMessage {
-            message: Some(NodePayload::RegistrationUpdate(RegistrationUpdate {
-                session_id: session_id.to_string(),
-                sequence: *sequence,
-                registration: Some(registration_from_readiness(catalog, &readiness)),
-            })),
-        });
-        *previous_readiness = readiness;
+    if readiness == *previous_readiness {
+        return None;
     }
-    *sequence = sequence.saturating_add(1);
-    messages.push(NodeMessage {
-        message: Some(NodePayload::Heartbeat(Heartbeat {
-            session_id: session_id.to_string(),
-            lease_id: lease_id.to_string(),
-            sequence: *sequence,
-            status: Some(observation.status().clone()),
-        })),
-    });
-    messages
+    *previous_readiness = readiness;
+    Some(registration_from_readiness(catalog, previous_readiness))
 }
 
 /// Builds one wire registration from a complete exact-contract availability snapshot.

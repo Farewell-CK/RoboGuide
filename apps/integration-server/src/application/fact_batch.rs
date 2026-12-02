@@ -219,6 +219,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                     integration::grpc::v0_4::node_message::Message::Heartbeat(_)
                     | integration::grpc::v0_4::node_message::Message::StateObservationBatch(_))))
         });
+        let single_periodic = only_periodic && inputs.len() == 1;
         let mut dispositions = Vec::with_capacity(inputs.len());
         let mut rejected_sessions = BTreeSet::new();
         let correlation = domain::CorrelationId::new("integration-server")?;
@@ -245,10 +246,18 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                 ));
                 continue;
             }
-            let cloning =
-                StageObservation::start(self.diagnostics, kind, DiagnosticStage::Clone, identity);
-            let mut candidate = working.clone();
-            drop(cloning);
+            // Rejection of a sole periodic input discards the entire private batch and SQL
+            // savepoint. Mixed batches keep an isolated candidate for every input.
+            let mut isolated = (!single_periodic).then(|| {
+                let _cloning = StageObservation::start(
+                    self.diagnostics,
+                    kind,
+                    DiagnosticStage::Clone,
+                    identity,
+                );
+                working.clone()
+            });
+            let candidate = isolated.as_mut().unwrap_or(&mut working);
             let now = self.clock.now();
             let received = metadata.as_ref().map_or(now, |meta| meta.received_at);
             let registration = matches!(event, GrpcNodeEvent::Registered { .. });
@@ -276,12 +285,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                     ) = &message.message
                 {
                     super::memory_use_query::receipt(
-                        &mut candidate,
-                        node_id,
-                        session_id,
-                        receipt,
-                        received,
-                        now,
+                        candidate, node_id, session_id, receipt, received, now,
                     )
                     .map_err(FactFailure::Rejected)?;
                 }
@@ -295,12 +299,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                     )) = &message.message
                 {
                     super::memory_use::receipt(
-                        &mut candidate,
-                        node_id,
-                        session_id,
-                        receipt,
-                        received,
-                        now,
+                        candidate, node_id, session_id, receipt, received, now,
                     )
                     .map_err(FactFailure::Rejected)?;
                 }
@@ -316,12 +315,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                     ) = &message.message
                 {
                     super::memory_preparation::receipt(
-                        &mut candidate,
-                        node_id,
-                        session_id,
-                        receipt,
-                        received,
-                        now,
+                        candidate, node_id, session_id, receipt, received, now,
                     )
                     .map_err(FactFailure::Rejected)?;
                 }
@@ -343,7 +337,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                         ));
                     }
                     super::memory_query::receipt(
-                        &mut candidate,
+                        candidate,
                         node_id,
                         receipt,
                         received,
@@ -367,7 +361,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                             "Memory receipt session differs".into(),
                         ));
                     }
-                    super::memory_import::receipt(&mut candidate, node_id, receipt, received)
+                    super::memory_import::receipt(candidate, node_id, receipt, received)
                         .map_err(FactFailure::Rejected)?;
                 }
                 candidate
@@ -382,22 +376,17 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                     })?;
                     if let Some(receipt) = &stop_receipt {
                         safety_stop::receipt(
-                            &mut candidate,
-                            &node_id,
-                            session_id,
-                            receipt,
-                            received,
-                            now,
+                            candidate, &node_id, session_id, receipt, received, now,
                         )
                         .map_err(FactFailure::Rejected)?;
                     }
                 }
-                safety_stop::tick(&mut candidate, now).map_err(|error| {
+                safety_stop::tick(candidate, now).map_err(|error| {
                     FactFailure::Fatal(Box::new(orchestration::IntegrationRuntimeError::Protocol(
                         error,
                     )))
                 })?;
-                self.derive(&mut candidate, registration, now, &correlation)
+                self.derive(candidate, registration, now, &correlation)
                     .map_err(FactFailure::Fatal)
             })?;
             drop(reduction);
@@ -406,7 +395,9 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             }
             match transition {
                 Ok(()) => {
-                    working = candidate;
+                    if let Some(accepted) = isolated {
+                        working = accepted;
+                    }
                     dispositions.push(Ok(()));
                 }
                 Err(FactFailure::Rejected(reason)) => {
