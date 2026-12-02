@@ -160,6 +160,71 @@ impl LocalIntegrationEngine {
         }
     }
 
+    /// Keeps successful independent samples and attributes mapping, driver or task failure to its configured source.
+    async fn collect_samples<T: 'static>(
+        &self,
+        kind: &'static str,
+        mut tasks: tokio::task::JoinSet<Result<T, EngineError>>,
+        mut ids: BTreeMap<tokio::task::Id, String>,
+    ) -> Vec<T> {
+        let mut facts = Vec::new();
+        while let Some(joined) = tasks.join_next_with_id().await {
+            let (id, failure) = match joined {
+                Ok((id, Ok(fact))) => {
+                    facts.push(fact);
+                    (id, None)
+                }
+                Ok((id, Err(error))) => (id, Some(error.to_string())),
+                Err(error) => (
+                    error.id(),
+                    Some(
+                        if error.is_panic() {
+                            "sampling task panicked"
+                        } else {
+                            "sampling task was cancelled"
+                        }
+                        .to_owned(),
+                    ),
+                ),
+            };
+            let source = ids
+                .remove(&id)
+                .expect("every sampling task has a configured source");
+            let key = (kind, source);
+            if let Some(detail) = self.changed_sample_failure(&key, failure) {
+                eprintln!("Node {kind} {:?} sample omitted: {detail}", key.1);
+            }
+        }
+        facts
+    }
+
+    /// Reports a new diagnostic once per configured source and clears it on the first success.
+    fn changed_sample_failure(
+        &self,
+        key: &(&'static str, String),
+        error: Option<String>,
+    ) -> Option<String> {
+        let mut previous = self
+            .inner
+            .observation_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(detail) = error else {
+            previous.remove(key);
+            return None;
+        };
+        let detail: String = detail
+            .chars()
+            .take(384)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        if previous.get(key) == Some(&detail) {
+            return None;
+        }
+        previous.insert(key.clone(), detail.clone());
+        Some(detail)
+    }
+
     /// Samples selected configured State exports without changing health or execution lifecycle.
     ///
     /// A failed local sample is omitted so the Controller retains the previous record until its
@@ -169,25 +234,22 @@ impl LocalIntegrationEngine {
         export_ids: &BTreeSet<String>,
     ) -> Vec<StateExportFact> {
         let mut tasks = tokio::task::JoinSet::new();
+        let mut ids = BTreeMap::new();
         for export_id in export_ids {
             let Some(export) = self.inner.catalog.state_exports().get(export_id).cloned() else {
                 continue;
             };
             let engine = self.clone();
-            tasks.spawn(async move {
+            let task = tasks.spawn(async move {
                 let mut context = WorkflowContext::new(serde_json::json!({}));
                 engine
                     .run_steps(std::slice::from_ref(export.step()), &mut context)
                     .await?;
                 export.map(&context).map_err(EngineError::Mapping)
             });
+            ids.insert(task.id(), export_id.clone());
         }
-        let mut facts = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            if let Ok(Ok(fact)) = result {
-                facts.push(fact);
-            }
-        }
+        let mut facts = self.collect_samples("State export", tasks, ids).await;
         facts.sort_by(|left, right| left.export_id.cmp(&right.export_id));
         facts
     }
@@ -201,6 +263,7 @@ impl LocalIntegrationEngine {
         observer_ids: &BTreeSet<String>,
     ) -> Vec<LocalPeerChannelReadiness> {
         let mut tasks = tokio::task::JoinSet::new();
+        let mut ids = BTreeMap::new();
         for observer_id in observer_ids {
             let Some(observer) = self
                 .inner
@@ -212,20 +275,22 @@ impl LocalIntegrationEngine {
                 continue;
             };
             let engine = self.clone();
-            tasks.spawn(async move {
+            let task = tasks.spawn(async move {
                 let mut context = WorkflowContext::new(serde_json::json!({}));
                 engine
                     .run_steps(std::slice::from_ref(observer.step()), &mut context)
                     .await?;
                 observer.map(&context).map_err(EngineError::Mapping)
             });
+            ids.insert(task.id(), observer_id.clone());
         }
-        let mut facts = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            if let Ok(Ok(observed)) = result {
-                facts.extend(observed.into_iter().map(LocalPeerChannelReadiness::from));
-            }
-        }
+        let mut facts: Vec<_> = self
+            .collect_samples("peer observer", tasks, ids)
+            .await
+            .into_iter()
+            .flatten()
+            .map(LocalPeerChannelReadiness::from)
+            .collect();
         facts.sort_by(|left, right| {
             (
                 left.group_id.as_str(),
@@ -373,5 +438,119 @@ impl LocalIntegrationEngine {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+    use crate::local_engine::driver::{
+        BoxDriverFuture, CompiledDriverRequest, DriverEvent, DriverResponse,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Provides local JSON only; it does not create a Node or actuate a device.
+    struct SampleDriver(Arc<AtomicBool>);
+
+    impl LocalDriver for SampleDriver {
+        /// Uses the example profile's HTTP sampling connection.
+        fn kind(&self) -> DriverKind {
+            DriverKind::Http
+        }
+        /// Supplies either invalid adapter units or a valid normalized confidence.
+        fn invoke<'a>(&'a self, _: &'a CompiledDriverRequest) -> BoxDriverFuture<'a> {
+            Box::pin(async move {
+                let value = if self.0.load(Ordering::SeqCst) {
+                    0.9
+                } else {
+                    900_000.0
+                };
+                let (sender, events) = tokio::sync::mpsc::channel(1);
+                sender
+                    .try_send(Ok(DriverEvent {
+                        sequence: 1,
+                        payload: if self.0.load(Ordering::SeqCst) {
+                            serde_json::json!({"confidence":value, "channels":[]})
+                        } else {
+                            serde_json::json!({"confidence":value})
+                        },
+                        terminal: true,
+                    }))
+                    .unwrap();
+                Ok(DriverResponse { events })
+            })
+        }
+    }
+
+    /// A mapping failure yields no wire fact and the diagnostic can recur after a successful sample.
+    #[tokio::test]
+    async fn failed_state_samples_are_omitted_and_recovery_resets_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: crate::NodeServiceConfig =
+            toml::from_str(include_str!("../../../../config/node.toml")).unwrap();
+        config.state_exports[0].confidence_pointer = Some("/confidence".into());
+        let export = &config.state_exports[0];
+        config
+            .peer_channel_observers
+            .push(crate::PeerChannelObserverConfig {
+                id: export.id.clone(),
+                owner: export.owner.clone(),
+                interval_ms: 1000,
+                valid_for_ms: 3000,
+                step: export.step.clone(),
+                channels_pointer: "/channels".into(),
+            });
+        let catalog = CompiledLocalCatalog::compile(config, dir.path()).unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let engine = LocalIntegrationEngine::new(
+            catalog,
+            [Arc::new(SampleDriver(ready.clone())) as Arc<dyn LocalDriver>],
+        )
+        .unwrap();
+        let id = "runtime-summary".to_string();
+        let key = ("State export", id.clone());
+        let selected = BTreeSet::from([id]);
+        assert!(engine.observe_state_exports(&selected).await.is_empty());
+        let detail = engine.inner.observation_failures.lock().unwrap()[&key].clone();
+        assert!(detail.contains("/confidence") && detail.contains("millionths"));
+        assert!(
+            engine
+                .changed_sample_failure(&key, Some(detail.clone()))
+                .is_none()
+        );
+        let peer_key = ("peer observer", key.1.clone());
+        assert!(
+            engine
+                .observe_peer_channel_readiness(&selected)
+                .await
+                .is_empty()
+        );
+        assert!(engine.inner.observation_failures.lock().unwrap()[&peer_key].contains("/channels"));
+        ready.store(true, Ordering::SeqCst);
+        assert_eq!(
+            engine.observe_state_exports(&selected).await[0].confidence_millionths,
+            Some(900_000)
+        );
+        assert!(
+            engine
+                .inner
+                .observation_failures
+                .lock()
+                .unwrap()
+                .contains_key(&peer_key)
+        );
+        assert!(
+            engine
+                .observe_peer_channel_readiness(&selected)
+                .await
+                .is_empty()
+        );
+        assert!(engine.inner.observation_failures.lock().unwrap().is_empty());
+        ready.store(false, Ordering::SeqCst);
+        assert!(engine.observe_state_exports(&selected).await.is_empty());
+        assert_eq!(
+            engine.inner.observation_failures.lock().unwrap()[&key],
+            detail
+        );
     }
 }

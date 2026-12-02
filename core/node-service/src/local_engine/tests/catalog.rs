@@ -502,3 +502,40 @@ fn compiles_spatial_artifact_bindings() {
     assert_eq!(artifacts.connect_timeout_ms(), 1_234);
     assert_eq!(artifacts.read_timeout_ms(), 5_678);
 }
+
+/// The same export rejects malformed confidence without conflating it with an absent pointer.
+#[test]
+fn state_export_requires_normalized_confidence() {
+    let mut config: NodeServiceConfig =
+        toml::from_str(include_str!("../../../../../config/node.toml")).unwrap();
+    config.state_exports[0].confidence_pointer = Some("/confidence".into());
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = CompiledLocalCatalog::compile(config, dir.path()).unwrap();
+    let export = &catalog.state_exports()["runtime-summary"];
+    let mapped = |value| {
+        let mut context = WorkflowContext::new(serde_json::json!({}));
+        context.record_step("runtime-state", value).unwrap();
+        export.map(&context)
+    };
+    for value in [
+        serde_json::json!(900_000),
+        serde_json::json!(-0.1),
+        serde_json::json!("0.9"),
+        serde_json::Value::Null,
+    ] {
+        let error = mapped(serde_json::json!({"confidence":value})).unwrap_err();
+        assert!(
+            matches!(&error, MappingError::InvalidValue { pointer, .. } if pointer == "/confidence")
+        );
+        assert!(error.to_string().contains("[0.0, 1.0]"));
+    }
+    assert_eq!(
+        mapped(serde_json::json!({"confidence":0.9}))
+            .unwrap()
+            .confidence_millionths,
+        Some(900_000)
+    );
+    assert!(
+        matches!(mapped(serde_json::json!({})), Err(MappingError::MissingSource(p)) if p == "/confidence")
+    );
+}
