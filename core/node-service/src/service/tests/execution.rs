@@ -965,3 +965,56 @@ fn explicit_unknown_survives_restart_without_redispatch() {
         );
     });
 }
+
+/// Concurrent deliveries for one physical intent converge at journal admission and at the driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_concurrent_execute_has_one_driver_start_and_one_journal_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FlakyStatusDriver::new(
+        0,
+        StatusFault::Transport,
+        "COMPLETED",
+    ));
+    let engine = Arc::new(
+        crate::LocalIntegrationEngine::new(
+            semantic_gated_catalog("http://127.0.0.1:50051".into(), dir.path().into()),
+            vec![Arc::clone(&driver) as Arc<dyn LocalDriver>],
+        )
+        .unwrap(),
+    );
+    let mut facts = engine.subscribe();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let barrier = barrier.clone();
+        let engine = engine.clone();
+        workers.push(tokio::spawn(async move {
+            barrier.wait().await;
+            engine
+                .execute(
+                    "one-intent".into(),
+                    flaky_status_invocation(),
+                    vec!["base".into()],
+                )
+                .unwrap()
+        }));
+    }
+    let mut admitted = 0;
+    for worker in workers {
+        admitted += usize::from(matches!(
+            worker.await.unwrap(),
+            crate::ExecuteDisposition::Started
+        ));
+    }
+    wait_for_local_phase(
+        &mut facts,
+        integration::grpc::v0_4::ExecutionPhase::Completed,
+    )
+    .await;
+    assert_eq!(admitted, 1);
+    assert_eq!(driver.dispatch_calls.load(Ordering::SeqCst), 1);
+    let journal = engine.owned_journal();
+    let record = journal.get("one-intent").unwrap().unwrap();
+    assert_eq!(record.local_handle(), Some("local-flaky"));
+    assert_eq!(record.status(), crate::JournalStatus::Completed);
+}

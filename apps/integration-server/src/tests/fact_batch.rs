@@ -1303,3 +1303,34 @@ async fn superseded_registration_preserves_current_lease_and_other_node_writes()
     }
     assert!(fixture.events.write_status().unwrap().write_enabled);
 }
+
+/// A queued old-session health transition cannot overwrite a replacement's live heartbeat.
+#[tokio::test]
+async fn audit_queued_heartbeat_is_fenced_after_session_replacement() {
+    let mut f = Fixture::new().await;
+    let first = f.heartbeat(0, 1, 3).await;
+    f.run(vec![first]).unwrap();
+    let stale = f.heartbeat_with_health(0, 2, 4, "offline").await;
+    f.router
+        .fence_current_session("worker-0", &f.peers[0].session)
+        .unwrap();
+    f.enroll(1, registration).await;
+    let current = f.heartbeat(2, 1, 5).await;
+    let sibling = f.heartbeat(1, 1, 6).await;
+    f.run(vec![current, stale, sibling]).unwrap();
+    f.ack(2, 1).await;
+    f.ack(1, 1).await;
+    let live = f.controller.lock().unwrap();
+    let nodes = live.bridge.state().nodes();
+    let node = nodes
+        .iter()
+        .find(|n| n.node_id().as_str() == "worker-0")
+        .unwrap();
+    assert_eq!(node.reported_status().health(), domain::NodeHealth::Online);
+    assert_eq!(node.liveness().observed_at().as_millis(), 5);
+    assert_eq!(node.reported_status_received_at().as_millis(), 5);
+    assert_eq!(
+        live.bridge.current_node_session(node.node_id()),
+        Some(f.peers[2].session.as_str())
+    );
+}

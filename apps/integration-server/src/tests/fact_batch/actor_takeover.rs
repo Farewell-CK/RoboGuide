@@ -1,5 +1,7 @@
 //! Explicit Actor takeover through the HTTP writer, durable SQLite and three real Node sessions.
 
+mod interleavings;
+
 use super::*;
 use domain::TimestampMs;
 use serde_json::{Value, json};
@@ -304,6 +306,8 @@ async fn restart(mut old: Fixture) -> Fixture {
         )
         .unwrap();
         live.orchestrator = MissionOrchestrator::restore_json(&saved.orchestration_json).unwrap();
+        live.safety_stops = saved.safety_stops;
+        assert!(!application::safety_stop::validate_restored(&live).unwrap());
         live.bridge
             .control_mut()
             .install_physical_entity_registry(registry(1))
