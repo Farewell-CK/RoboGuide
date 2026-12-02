@@ -722,7 +722,7 @@ pub(crate) fn admit(
         controller,
         &record.request.source_group_id,
         now,
-        record.request.deadline_ms - now.as_millis(),
+        Some(record.request.deadline_ms - now.as_millis()),
     )?;
     if record
         .request
@@ -788,7 +788,7 @@ fn manual(
                 )
                 .map_err(|e| e.to_string())?;
         }
-        super::safety_stop::admit_group_stop(controller, group, now, 10_000)?;
+        super::safety_stop::admit_group_stop(controller, group, now, None)?;
         super::memory_use::revoke_group(
             controller,
             group,

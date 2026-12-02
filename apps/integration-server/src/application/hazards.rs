@@ -265,7 +265,7 @@ pub(crate) fn monitor(
             command.task_ref(),
             command.role_id(),
             now,
-            timeout,
+            Some(timeout),
         )?;
         controller
             .hazards

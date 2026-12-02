@@ -67,7 +67,7 @@
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "core/node-service/src/service/mod.rs": "e77e1cfe76b37bb0352f46408d4ce93058711ab4e0ddd115c9950b5bd5b46b83",
+        "core/node-service/src/service/mod.rs": "f7d0d6afa92205aa8d76c5646974b4823f1388dcc96b0253bdc49a2d28a4c052",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638"
       },
@@ -150,7 +150,7 @@
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "core/node-service/src/service/mod.rs": "e77e1cfe76b37bb0352f46408d4ce93058711ab4e0ddd115c9950b5bd5b46b83",
+        "core/node-service/src/service/mod.rs": "f7d0d6afa92205aa8d76c5646974b4823f1388dcc96b0253bdc49a2d28a4c052",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638"
       },
@@ -375,8 +375,8 @@
       "height": 1024,
       "evidence_sha256": {
         "core/orchestration/src/mission/lifecycle.rs": "19299d4616c4a853054573b5823b8d2130230f082f03084e2c20bae4fbb8511a",
-        "apps/integration-server/src/application/outcomes.rs": "46ef38173c70045d55495c3303528c64e16623cd57d0cfca64d2c8fef58a4e1d",
-        "apps/integration-server/src/application/memory_use.rs": "0c8903b704672f2ed611a00f5d9d67fe0756c4234e00de4d1fa22743931f3d31"
+        "apps/integration-server/src/application/outcomes.rs": "4e1cacdb746ff79fb435adbba65ade06920be50ca7ccf40f4d512cbf479ad8c0",
+        "apps/integration-server/src/application/memory_use.rs": "28ef2be14ebe398e5885a0d8ae7c2292372c327f13f40bc0f72d8dbd391ea616"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/completion.zh.reference-v2.txt",
       "kind": "flow",
@@ -420,8 +420,8 @@
       "height": 1024,
       "evidence_sha256": {
         "core/orchestration/src/mission/lifecycle.rs": "19299d4616c4a853054573b5823b8d2130230f082f03084e2c20bae4fbb8511a",
-        "apps/integration-server/src/application/outcomes.rs": "46ef38173c70045d55495c3303528c64e16623cd57d0cfca64d2c8fef58a4e1d",
-        "apps/integration-server/src/application/memory_use.rs": "0c8903b704672f2ed611a00f5d9d67fe0756c4234e00de4d1fa22743931f3d31"
+        "apps/integration-server/src/application/outcomes.rs": "4e1cacdb746ff79fb435adbba65ade06920be50ca7ccf40f4d512cbf479ad8c0",
+        "apps/integration-server/src/application/memory_use.rs": "28ef2be14ebe398e5885a0d8ae7c2292372c327f13f40bc0f72d8dbd391ea616"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/completion.en.reference-v2.txt",
       "kind": "flow",
@@ -467,7 +467,7 @@
       "evidence_sha256": {
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "apps/integration-server/src/application/memory_preparation.rs": "5b96f5e9c7c135b444c0a9505abe085d80bf92a55f317d1e3724543c70c58852",
+        "apps/integration-server/src/application/memory_preparation.rs": "96c43587e94ea9211001fb5b82438d0484df922e72a20af7eb7afb32289c32b1",
         "integrations/spatial-provider/roboguide_spatial_provider/shared_map_job.py": "8f8e77fd8a1b12ec30c249a4fee1082c365eda34b8ec5aed1015d942d3c60741"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/state-memory.zh.reference-v2.txt",
@@ -514,7 +514,7 @@
       "evidence_sha256": {
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "apps/integration-server/src/application/memory_preparation.rs": "5b96f5e9c7c135b444c0a9505abe085d80bf92a55f317d1e3724543c70c58852",
+        "apps/integration-server/src/application/memory_preparation.rs": "96c43587e94ea9211001fb5b82438d0484df922e72a20af7eb7afb32289c32b1",
         "integrations/spatial-provider/roboguide_spatial_provider/shared_map_job.py": "8f8e77fd8a1b12ec30c249a4fee1082c365eda34b8ec5aed1015d942d3c60741"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/state-memory.en.reference-v2.txt",
@@ -559,9 +559,9 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/application/safety_stop.rs": "f4cd49353e0bd232aa8e6fae6b9bf3d3d6bbe79a8900747e9472a00402093a05",
-        "apps/integration-server/src/application/recovery.rs": "cbc8df63bab11f6d462fc4723db9b625305dc1575960c77cf5877538aa2fbf2b",
-        "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
+        "apps/integration-server/src/application/safety_stop.rs": "58d05a3c248d4caf3e7f805ff39e448b4a7c7fc1c9eea39e4880f1f20499eca6",
+        "apps/integration-server/src/application/recovery.rs": "c4940476008d4e172ba42551ead0d6d796c7604703fa975c941b59bd7fe25c30",
+        "apps/integration-server/src/application/plan_revision/switching.rs": "0d44badec4970d4f91131c1683f48def72434b5e83e494b6dbcf843fa045bfa1"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/recovery.zh.reference-v2.txt",
       "kind": "flow",
@@ -605,9 +605,9 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/application/safety_stop.rs": "f4cd49353e0bd232aa8e6fae6b9bf3d3d6bbe79a8900747e9472a00402093a05",
-        "apps/integration-server/src/application/recovery.rs": "cbc8df63bab11f6d462fc4723db9b625305dc1575960c77cf5877538aa2fbf2b",
-        "apps/integration-server/src/application/plan_revision/switching.rs": "8b2816383e5976644c2c65ab863da1a269e817ba5bba328f65b5d727d42ae652"
+        "apps/integration-server/src/application/safety_stop.rs": "58d05a3c248d4caf3e7f805ff39e448b4a7c7fc1c9eea39e4880f1f20499eca6",
+        "apps/integration-server/src/application/recovery.rs": "c4940476008d4e172ba42551ead0d6d796c7604703fa975c941b59bd7fe25c30",
+        "apps/integration-server/src/application/plan_revision/switching.rs": "0d44badec4970d4f91131c1683f48def72434b5e83e494b6dbcf843fa045bfa1"
       },
       "spec_prompt": "docs/images/architecture/2026-11-26/prompts/recovery.en.reference-v2.txt",
       "kind": "flow",
@@ -647,7 +647,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "2463e6e94a343cb8e2b0c1500a1fb5e8bae572b395730a57921fbf45bf42afd2",
+        "apps/integration-server/src/controller_http/server.rs": "a93757d7ed82de320d91ff1c117443181508f98e7ae30534e34c7c1ba1bc53db",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },
@@ -694,7 +694,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "2463e6e94a343cb8e2b0c1500a1fb5e8bae572b395730a57921fbf45bf42afd2",
+        "apps/integration-server/src/controller_http/server.rs": "a93757d7ed82de320d91ff1c117443181508f98e7ae30534e34c7c1ba1bc53db",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },

@@ -225,7 +225,10 @@ uses the proposal scope defined later; the same goal, contract, policy and autho
   earliest-start lower bound exists; do not remove it as ungrounded, and do not invent a positive
   timing constraint or duration estimate;
 - do not duplicate Actor identity inside TaskRoles;
-- keep physical grounding only when the exact entity reference was admitted in the same
+- An ungrounded Actor in the canonical draft omits `physical_entity`. This has the same
+  meaning as null in strict provider output. Preserve the unbound Actor and emit null when the
+  output schema requires the key. An omitted canonical field alone requires no repair.
+  Keep physical grounding only when the exact entity reference was admitted in the same
   Grounding Context. Repair Context-scoped `distinct-physical-entities` constraints when the
   requested participation requires different executors; pairwise distinct eventual bindings do
   not select concrete entities and do not require setting Actor `physical_entity`. Never invent an

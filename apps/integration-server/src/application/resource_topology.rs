@@ -85,7 +85,7 @@ pub(crate) fn monitor(
             "original resource time booking expired",
             now,
         )?;
-        super::safety_stop::admit(controller, &group, &task, &role, now, timeout)?;
+        super::safety_stop::admit(controller, &group, &task, &role, now, Some(timeout))?;
     }
     Ok(())
 }

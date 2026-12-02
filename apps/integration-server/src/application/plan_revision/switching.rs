@@ -361,7 +361,7 @@ pub(super) fn begin(
                     &attempt.task_ref,
                     &attempt.role_id,
                     now,
-                    duration,
+                    Some(duration),
                 )?;
             }
             super::super::memory_use::revoke_group(

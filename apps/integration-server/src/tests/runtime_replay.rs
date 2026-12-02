@@ -988,7 +988,7 @@ fn group_stop_covers_all_current_peers_without_replacing_original_purposes() {
         &mut fixture.controller,
         &fixture.group_id,
         TimestampMs::new(11),
-        100,
+        Some(100),
     )
     .unwrap();
     let frozen = serde_json::to_value(&fixture.controller.safety_stops).unwrap();
@@ -1005,7 +1005,7 @@ fn group_stop_covers_all_current_peers_without_replacing_original_purposes() {
         &mut fixture.controller,
         &fixture.group_id,
         TimestampMs::new(12),
-        200,
+        Some(200),
     )
     .unwrap();
     assert_eq!(

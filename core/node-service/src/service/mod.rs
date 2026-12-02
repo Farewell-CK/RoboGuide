@@ -14,7 +14,7 @@ use integration::grpc::v0_4::{
     LocalSystemDescriptor, MemoryImportReceipt, MemoryImportReceiptStatus, MemoryKind,
     MemoryProviderDescriptor, MemoryScopeKind, MemoryVisibility, NodeMessage, NodeRegistration,
     OperationRef, OperationSupport, PROTOCOL_VERSION, PeerChannelReadiness, ProtocolError,
-    Register, RegistrationUpdate, Resource, ScalarValue, Sensor, ServerMessage,
+    Register, Registered, RegistrationUpdate, Resource, ScalarValue, Sensor, ServerMessage,
     StateExportDescriptor, StateObjectClass, StateObservation, StateObservationBatch,
     StateSemantic,
 };
@@ -46,6 +46,64 @@ const NODE_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_TCP_KEEPALIVE: Duration = Duration::from_secs(10);
 /// Bounded wire channel capacity feeding the gRPC outbound stream so backpressure coalesces stale state.
 const OUTBOUND_WIRE_CAPACITY: usize = 16;
+
+/// Retains the latest unsent renewal for one session. Only the pump assigns its wire sequence.
+#[derive(Default)]
+struct CoalescedHeartbeatOutbox {
+    /// The most recent observation that has not acquired wire capacity.
+    pending: std::sync::Mutex<Option<Heartbeat>>,
+    /// Wakes the pump even when no reliable messages or State exports arrive.
+    notify: Notify,
+}
+
+impl CoalescedHeartbeatOutbox {
+    /// Queue each readiness transition reliably and replace the unsent periodic health sample.
+    async fn publish(
+        &self,
+        registered: &Registered,
+        status: &integration::grpc::v0_4::NodeStatus,
+        update: Option<NodeRegistration>,
+        outbound: &mpsc::UnboundedSender<NodeMessage>,
+        management_sequence: &tokio::sync::Mutex<u64>,
+    ) -> Result<(), NodeServiceError> {
+        let heartbeat = Heartbeat {
+            session_id: registered.session_id.clone(),
+            lease_id: registered.lease_id.clone(),
+            status: Some(status.clone()),
+            sequence: 0,
+        };
+        // A pump that has sent this update must see health from the same sample or newer.
+        // Keep the sequence locked until the old heartbeat has been replaced.
+        let registration_turn = if let Some(registration) = update {
+            let mut seq = management_sequence.lock().await;
+            *seq = seq.saturating_add(1);
+            outbound
+                .send(NodeMessage {
+                    message: Some(NodePayload::RegistrationUpdate(RegistrationUpdate {
+                        session_id: registered.session_id.clone(),
+                        sequence: *seq,
+                        registration: Some(registration),
+                    })),
+                })
+                .map_err(|_| NodeServiceError::Closed)?;
+            Some(seq)
+        } else {
+            None
+        };
+        *self.pending.lock().expect("heartbeat outbox lock") = Some(heartbeat);
+        drop(registration_turn);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    /// Reports whether the pump has a renewal to sequence.
+    fn has_pending(&self) -> bool {
+        self.pending
+            .lock()
+            .expect("heartbeat outbox lock")
+            .is_some()
+    }
+}
 
 /// Coalesces periodic State snapshots by export_id so roam congestion never queues stale telemetry.
 #[derive(Default)]
@@ -200,11 +258,13 @@ impl NodeService {
         let (outbound, priority_rx) = mpsc::unbounded_channel();
         let (wire_tx, wire_rx) = mpsc::channel(OUTBOUND_WIRE_CAPACITY);
         let management_sequence = Arc::new(tokio::sync::Mutex::new(0_u64));
+        let heartbeats = Arc::new(CoalescedHeartbeatOutbox::default());
         let state_outbox = Arc::new(CoalescedStateOutbox::default());
         let pump_session_id = Arc::new(std::sync::Mutex::new(None::<String>));
         let pump_task = spawn_outbound_pump(
             priority_rx,
             wire_tx,
+            Arc::clone(&heartbeats),
             Arc::clone(&state_outbox),
             Arc::clone(&management_sequence),
             Arc::clone(&pump_session_id),
@@ -314,9 +374,9 @@ impl NodeService {
             return Err(err);
         }
         let heartbeat_task = self.spawn_heartbeat(
-            registered.session_id.clone(),
-            registered.lease_id.clone(),
+            registered.clone(),
             welcome.heartbeat_interval_ms.max(1),
+            heartbeats,
             outbound.clone(),
             initial_readiness,
             Arc::clone(&management_sequence),
@@ -494,9 +554,9 @@ impl NodeService {
     /// Runs health observation independently so a slow local system cannot block Cancel/Execute.
     fn spawn_heartbeat(
         &self,
-        session_id: String,
-        lease_id: String,
+        registered: Registered,
         interval_ms: u64,
+        heartbeats: Arc<CoalescedHeartbeatOutbox>,
         outbound: mpsc::UnboundedSender<NodeMessage>,
         mut previous_readiness: BTreeMap<String, bool>,
         sequence: Arc<tokio::sync::Mutex<u64>>,
@@ -505,21 +565,27 @@ impl NodeService {
         tokio::spawn(async move {
             let mut heartbeat =
                 tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 heartbeat.tick().await;
+                if outbound.is_closed() {
+                    return;
+                }
                 let observation = engine.observe().await;
-                let mut sequence = sequence.lock().await;
-                for message in management_messages(
-                    &session_id,
-                    &lease_id,
-                    &mut sequence,
-                    engine.catalog(),
-                    &observation,
-                    &mut previous_readiness,
-                ) {
-                    if outbound.send(message).is_err() {
-                        return;
-                    }
+                let update =
+                    changed_registration(engine.catalog(), &observation, &mut previous_readiness);
+                if heartbeats
+                    .publish(
+                        &registered,
+                        observation.status(),
+                        update,
+                        &outbound,
+                        &sequence,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
             }
         })
@@ -1298,10 +1364,11 @@ fn configure_node_endpoint(endpoint: Endpoint) -> Endpoint {
         .keep_alive_while_idle(true)
 }
 
-/// Drains priority control/heartbeat frames ahead of coalesced latest-only State snapshots.
+/// Drains reliable facts, then the latest heartbeat, then periodic State as wire capacity permits.
 fn spawn_outbound_pump(
     mut priority_rx: mpsc::UnboundedReceiver<NodeMessage>,
     wire_tx: mpsc::Sender<NodeMessage>,
+    heartbeats: Arc<CoalescedHeartbeatOutbox>,
     state_outbox: Arc<CoalescedStateOutbox>,
     management_sequence: Arc<tokio::sync::Mutex<u64>>,
     session_id: Arc<std::sync::Mutex<Option<String>>>,
@@ -1316,11 +1383,27 @@ fn spawn_outbound_pump(
                 permit.send(message);
                 continue;
             }
-            if !pending_state_batches.is_empty() || state_outbox.has_pending() {
+            if heartbeats.has_pending()
+                || !pending_state_batches.is_empty()
+                || state_outbox.has_pending()
+            {
                 let mut seq = management_sequence.lock().await;
+                // Number periodic frames only after all previously numbered reliable facts.
                 if let Ok(message) = priority_rx.try_recv() {
-                    drop(seq);
                     permit.send(message);
+                    continue;
+                }
+                if let Some(mut beat) = heartbeats
+                    .pending
+                    .lock()
+                    .expect("heartbeat outbox lock")
+                    .take()
+                {
+                    *seq = seq.saturating_add(1);
+                    beat.sequence = *seq;
+                    permit.send(NodeMessage {
+                        message: Some(NodePayload::Heartbeat(beat)),
+                    });
                     continue;
                 }
                 if pending_state_batches.is_empty() {
@@ -1331,23 +1414,25 @@ fn spawn_outbound_pump(
                     && let Some(sid) = session_id.lock().expect("session id lock").clone()
                 {
                     *seq = seq.saturating_add(1);
-                    let batch_seq = *seq;
-                    drop(seq);
                     permit.send(NodeMessage {
                         message: Some(NodePayload::StateObservationBatch(StateObservationBatch {
                             session_id: sid,
-                            sequence: batch_seq,
+                            sequence: *seq,
                             observations,
                         })),
                     });
                     continue;
                 }
-                drop(seq);
             }
-            let notified = state_outbox.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !pending_state_batches.is_empty() || state_outbox.has_pending() {
+            let heartbeat_ready = heartbeats.notify.notified();
+            let state_ready = state_outbox.notify.notified();
+            tokio::pin!(heartbeat_ready, state_ready);
+            heartbeat_ready.as_mut().enable();
+            state_ready.as_mut().enable();
+            if heartbeats.has_pending()
+                || !pending_state_batches.is_empty()
+                || state_outbox.has_pending()
+            {
                 drop(permit);
                 continue;
             }
@@ -1359,9 +1444,8 @@ fn spawn_outbound_pump(
                     };
                     permit.send(message);
                 }
-                () = &mut notified => {
-                    drop(permit);
-                }
+                () = &mut heartbeat_ready => {},
+                () = &mut state_ready => {},
             }
         }
     })

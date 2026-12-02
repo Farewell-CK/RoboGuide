@@ -551,7 +551,7 @@ pub(crate) fn prepare(
                 attempt.execution_id() == record.execution_id && !attempt.status().is_terminal()
             })
         {
-            super::safety_stop::admit_group_stop(controller, &context.group_id, now, 10_000)?;
+            super::safety_stop::admit_group_stop(controller, &context.group_id, now, None)?;
         }
         if record.phase == MemoryPreparationPhase::Importing {
             match admit_inputs(controller, &record, now) {

@@ -484,7 +484,7 @@ async fn late_no_effects_terminal_preserves_other_peer_fact_in_same_batch() {
             first.task_ref(),
             first.role_id(),
             domain::TimestampMs::new(6),
-            100,
+            Some(100),
         )
         .unwrap();
         application::safety_stop::receipt(
@@ -930,6 +930,17 @@ async fn rejected_owner_fact_does_not_discard_another_sessions_accepted_fact() {
 /// A late second record must not leak the tentative replacement of the first one.
 #[tokio::test]
 async fn rejected_state_candidate_preserves_payload_and_other_peer_commit() {
+    check_rejected_state_candidate(true).await;
+}
+
+/// A singleton's rejected private batch must never publish its partially updated State.
+#[tokio::test]
+async fn rejected_single_periodic_input_preserves_checkpoint_and_live_state() {
+    check_rejected_state_candidate(false).await;
+}
+
+/// Rejects the second observation after a tentative change to the first, alone or in a mixed batch.
+async fn check_rejected_state_candidate(with_sibling: bool) {
     /// Returns two distinct declared exports to exercise rejection after a valid record.
     fn two_exports(index: usize) -> wire::NodeRegistration {
         let mut node = registration(index);
@@ -986,9 +997,15 @@ async fn rejected_state_candidate_preserves_payload_and_other_peer_commit() {
                 .bridge
                 .state_records()
                 .records();
-            let other = fixture.heartbeat_with_health(1, 1, 9, "degraded").await;
-            fixture.run(vec![delivery, other]).unwrap();
-            fixture.ack(1, 1).await;
+            if with_sibling {
+                let other = fixture.heartbeat_with_health(1, 1, 9, "degraded").await;
+                fixture.run(vec![delivery, other]).unwrap();
+                fixture.ack(1, 1).await;
+            } else {
+                let checkpoint = fixture.events.load_checkpoint().unwrap();
+                fixture.run(vec![delivery]).unwrap();
+                assert_eq!(fixture.events.load_checkpoint().unwrap(), checkpoint);
+            }
             assert!(
                 !fixture
                     .router

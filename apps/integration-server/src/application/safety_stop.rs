@@ -514,12 +514,15 @@ pub(crate) fn has_live_group_attempts(
         })
 }
 
+/// Ordinary cancellation uses this interval only if the operation has no stop declaration.
+const DEFAULT_STOP_TIMEOUT_MS: u64 = 10_000;
+
 /// Admits the same stop authority for operator cancellation of every live current Group attempt.
 pub(crate) fn admit_group_stop(
     controller: &mut ControllerState,
     group_id: &domain::ExecutionGroupId,
     now: TimestampMs,
-    timeout_ms: u64,
+    policy_limit_ms: Option<u64>,
 ) -> Result<(), String> {
     let command = controller
         .bridge
@@ -543,7 +546,7 @@ pub(crate) fn admit_group_stop(
             command.task_ref(),
             command.role_id(),
             now,
-            timeout_ms,
+            policy_limit_ms,
         )?;
     }
     Ok(())
@@ -556,12 +559,11 @@ pub(crate) fn admit(
     task_ref: &TaskRef,
     role_id: &domain::RoleId,
     now: TimestampMs,
-    timeout_ms: u64,
+    policy_limit_ms: Option<u64>,
 ) -> Result<(), String> {
-    if timeout_ms == 0
-        || timeout_ms > 3_600_000
-        || now.as_millis().checked_add(timeout_ms).is_none()
-    {
+    if policy_limit_ms.is_some_and(|ms| {
+        !(1..=3_600_000).contains(&ms) || now.as_millis().checked_add(ms).is_none()
+    }) {
         return Err("invalid application stop policy deadline".into());
     }
     let Some(target) = controller
@@ -606,15 +608,8 @@ pub(crate) fn admit(
     }
     let correlation =
         domain::CorrelationId::new("relation-safety-stop").map_err(|error| error.to_string())?;
-    controller
-        .orchestrator
-        .hold_for_safety(
-            task_ref.mission_id(),
-            now,
-            &correlation,
-            &mut controller.bridge.event_sink().clone(),
-        )
-        .map_err(|error| error.to_string())?;
+    // Resolve every attempt's exclusive deadline before publishing the Group hold or stop audits.
+    let mut new_purposes = Vec::new();
     for attempt in attempts {
         if controller.safety_stops.contains_key(attempt.execution_id()) {
             continue;
@@ -643,9 +638,16 @@ pub(crate) fn admit(
             .bridge
             .current_node_session(command.node_id())
             .map(str::to_owned);
-        let wait = support.as_ref().map_or(timeout_ms, |support| {
-            support.stop_deadline_ms.min(timeout_ms)
-        });
+        let wait = match (support.as_ref(), policy_limit_ms) {
+            (Some(support), Some(limit)) => support.stop_deadline_ms.min(limit),
+            (Some(support), None) => support.stop_deadline_ms,
+            (None, Some(limit)) => limit,
+            (None, None) => DEFAULT_STOP_TIMEOUT_MS,
+        };
+        let deadline = now
+            .as_millis()
+            .checked_add(wait)
+            .ok_or("stop deadline overflow")?;
         let identity = SafetyStopIdentity {
             group_id: group_id.clone(),
             task_ref: command.task_ref().clone(),
@@ -658,7 +660,7 @@ pub(crate) fn admit(
         let mut record = SafetyStopRecord::new(
             identity,
             now,
-            TimestampMs::new(now.as_millis() + wait),
+            TimestampMs::new(deadline),
             "controller-relation-policy",
             digest(command)?,
         )
@@ -687,12 +689,24 @@ pub(crate) fn admit(
             legacy_evidence: None,
             reason,
         };
+        new_purposes.push(purpose);
+    }
+    controller
+        .orchestrator
+        .hold_for_safety(
+            task_ref.mission_id(),
+            now,
+            &correlation,
+            &mut controller.bridge.event_sink().clone(),
+        )
+        .map_err(|error| error.to_string())?;
+    for purpose in new_purposes {
         if purpose.record.phase == SafetyStopPhase::ManualEscalation {
             purpose.audit_manual_escalation(now, &mut controller.bridge.event_sink().clone());
         }
         controller
             .safety_stops
-            .insert(attempt.execution_id().into(), purpose);
+            .insert(purpose.record.identity.execution_id.clone(), purpose);
     }
     controller
         .bridge
