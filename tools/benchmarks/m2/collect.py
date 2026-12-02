@@ -7,7 +7,7 @@ import os
 import platform
 import subprocess
 from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -48,7 +48,7 @@ def main():
         "batches": args.batches,
         "rounds_per_batch": args.rounds_per_batch,
         "warmup_rounds_per_process": 1,
-        "utc_start": datetime.now(timezone.utc).isoformat(),
+        "utc_start": datetime.now(UTC).isoformat(),
         "kernel": platform.platform(),
         "cpu": next(
             line.split(":", 1)[1].strip()
@@ -82,7 +82,7 @@ def main():
                     raise RuntimeError(f"M2 worker failed in batch {batch}")
         print(f"Completed batch {batch + 1}/{args.batches}", flush=True)
     manifest.update(
-        utc_end=datetime.now(timezone.utc).isoformat(),
+        utc_end=datetime.now(UTC).isoformat(),
         raw_sha256={p.name: digest(p) for p in sorted(raw.glob("*.jsonl"))},
     )
     (raw.parent / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
