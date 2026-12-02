@@ -59,10 +59,13 @@ def main():
             original_connection_limit=128,
             runs=[],
         )
-        for g in groups:
-            if g["n"] < 100 or g["current"]["measured"] or g["current"]["runs"] != 3:
-                continue
-            n, phase, load, policy = (g[k] for k in ("n", "phase", "load", "policy"))
+        cases = [
+            (g["n"], g["phase"], g["load"], g["policy"])
+            for g in groups
+            if g["n"] >= 100 and not g["current"]["measured"] and g["current"]["runs"] == 3
+        ]
+        while cases:
+            n, phase, load, policy = cases.pop(0)
             key = f"staged-{phase}-n{n}-{load}-r1-{policy}"
             dest = ROOT / key
             path = dest / "result.json"
@@ -91,6 +94,10 @@ def main():
             row = json.loads(path.read_text())
             if file_digest(OUT / row["evidence"]) != row["evidence_sha256"]:
                 raise ValueError(f"Diagnostic evidence differs for {key}")
+            if phase == "M1+-B" and row["health"]["passed"] and n in (100, 150):
+                extension = (150 if n == 100 else 200, phase, load, policy)
+                if extension not in cases:
+                    cases.append(extension)
             provenance["runs"].append(row)
             write_json(ROOT / "summary.json", provenance)
             print(key, row["health"], flush=True)
