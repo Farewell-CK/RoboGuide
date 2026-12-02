@@ -284,7 +284,7 @@ pub(crate) fn apply_task_verifier(
                 "final verifier rejected Mission",
                 now,
             )?;
-            safety_stop::admit_group_stop(controller, &group_id, now, 10_000)?;
+            safety_stop::admit_group_stop(controller, &group_id, now, None)?;
             continue;
         }
         if verdict.satisfied {

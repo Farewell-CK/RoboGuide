@@ -100,7 +100,7 @@ fn apply_selected_outcomes(
                 timestamp,
             )?;
             if safety_stop::has_live_group_attempts(controller, &group_id) {
-                safety_stop::admit_group_stop(controller, &group_id, timestamp, 10_000)?;
+                safety_stop::admit_group_stop(controller, &group_id, timestamp, None)?;
                 continue;
             }
             if super::memory_use::blocks_release(controller, &mission_id) {

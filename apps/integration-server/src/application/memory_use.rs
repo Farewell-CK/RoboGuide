@@ -481,7 +481,7 @@ fn revoke(
         attempt.execution_id() == record.execution_id && !attempt.status().is_terminal()
     });
     if live {
-        super::safety_stop::admit_group_stop(controller, &group, now, 10_000)?;
+        super::safety_stop::admit_group_stop(controller, &group, now, None)?;
     }
     Ok(())
 }

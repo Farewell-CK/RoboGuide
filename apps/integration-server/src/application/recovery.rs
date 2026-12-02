@@ -165,7 +165,7 @@ pub(crate) fn apply_runtime_events(
                     relation.target_task_ref(),
                     relation.target_role_id(),
                     timestamp,
-                    10_000,
+                    None,
                 )
                 .map_err(|error| format!("relation stop admission failed: {error}"))?;
             }

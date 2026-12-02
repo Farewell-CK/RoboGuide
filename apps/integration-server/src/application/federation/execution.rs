@@ -998,7 +998,7 @@ fn stop(
                 command.task_ref(),
                 command.role_id(),
                 now,
-                30_000,
+                Some(30_000),
             )?;
         }
         if controller

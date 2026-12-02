@@ -484,7 +484,7 @@ async fn late_no_effects_terminal_preserves_other_peer_fact_in_same_batch() {
             first.task_ref(),
             first.role_id(),
             domain::TimestampMs::new(6),
-            100,
+            Some(100),
         )
         .unwrap();
         application::safety_stop::receipt(

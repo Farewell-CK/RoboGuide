@@ -562,7 +562,7 @@ pub(crate) fn apply_pending(
                 "final verifier rejected Mission",
                 now,
             )?;
-            safety_stop::admit_group_stop(controller, &group, now, timeout)?;
+            safety_stop::admit_group_stop(controller, &group, now, Some(timeout))?;
             continue;
         }
         if input.verdict == SemanticVerdict::Satisfied {
@@ -756,7 +756,12 @@ fn check_continuous(
                     || now.as_millis() >= receipt.valid_until_ms
             });
         if failed {
-            safety_stop::admit_group_stop(controller, &group, now, watch.source.stop_timeout_ms)?;
+            safety_stop::admit_group_stop(
+                controller,
+                &group,
+                now,
+                Some(watch.source.stop_timeout_ms),
+            )?;
         }
     }
     Ok(())

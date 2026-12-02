@@ -3673,7 +3673,7 @@ where
                         &mut candidate,
                         &group_id,
                         now,
-                        10_000,
+                        None,
                     )?;
                     application::memory_use::revoke_group(
                         &mut candidate,
@@ -4224,7 +4224,7 @@ where
                         command.task_ref(),
                         command.role_id(),
                         clock.now(),
-                        10_000,
+                        None,
                     )?;
                     candidate
                         .bridge

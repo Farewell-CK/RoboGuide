@@ -42,6 +42,7 @@ fn with_observation_source(
         schema,
         assurance,
         received,
+        100,
     );
     fixture
 }
@@ -54,6 +55,7 @@ fn declare_observation_source(
     schema: &str,
     assurance: &str,
     received: u64,
+    stop_deadline_ms: u64,
 ) {
     let process = schema == domain::PROCESS_EXIT_OBSERVATION_SCHEMA;
     let node = attempt.command().node_id().clone();
@@ -78,7 +80,7 @@ fn declare_observation_source(
     );
     profile["operations"].as_array_mut().unwrap().push(serde_json::json!({
         "operation": attempt.command().intent().operation(), "safe_state_export_id": export_id,
-        "max_evidence_age_ms": 10, "stop_deadline_ms": 100, "min_confidence_millionths": if process || assurance == "no-effects" { None } else { Some(800000) },
+        "max_evidence_age_ms": 10, "stop_deadline_ms": stop_deadline_ms, "min_confidence_millionths": if process || assurance == "no-effects" { None } else { Some(800000) },
         "assurance": assurance
     }));
     *contract = serde_json::Value::String(profile.to_string());
@@ -149,6 +151,7 @@ pub(crate) fn device_fixture_with_completed_predecessor() -> stop_recovery::Fixt
         domain::PROCESS_EXIT_OBSERVATION_SCHEMA,
         "software-process",
         6,
+        100,
     );
     fixture
 }
@@ -162,7 +165,7 @@ pub(super) fn admit(fixture: &mut stop_recovery::Fixture) {
         command.task_ref(),
         command.role_id(),
         domain::TimestampMs::new(6),
-        100,
+        Some(100),
     )
     .unwrap();
 }
@@ -632,6 +635,92 @@ fn legacy_stop_confirmation_requires_reconciliation_and_migrates_hold() {
     ));
 }
 
+/// Registers the same software operation with a Node-declared 90-second stop interval.
+fn long_stop_fixture() -> stop_recovery::Fixture {
+    let mut fixture = stop_recovery::Fixture::new();
+    let attempt = fixture.attempt.clone();
+    declare_observation_source(
+        &mut fixture,
+        &attempt,
+        "safe-process",
+        domain::PROCESS_EXIT_OBSERVATION_SCHEMA,
+        "software-process",
+        5,
+        90_000,
+    );
+    fixture
+}
+
+/// An unrepresentable declared deadline cannot partially hold the Group or append stop events.
+#[test]
+fn overflowing_declared_stop_deadline_preserves_group() {
+    let mut fixture = long_stop_fixture();
+    let before = server_checkpoint_json(&fixture.controller).unwrap();
+    let sequence = fixture.events.latest_sequence().unwrap();
+    let error = safety_stop::admit_group_stop(
+        &mut fixture.controller,
+        fixture.attempt.command().group_id(),
+        domain::TimestampMs::new(u64::MAX - 10_000),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("deadline overflow"));
+    assert_eq!(server_checkpoint_json(&fixture.controller).unwrap(), before);
+    assert_eq!(fixture.events.latest_sequence().unwrap(), sequence);
+}
+
+/// Both public Cancel routes must freeze the declared interval or the missing-support fallback.
+#[tokio::test]
+async fn http_cancels_persist_declared_deadline_or_missing_support_fallback() {
+    for mission in [true, false] {
+        for declared in [true, false] {
+            let fixture = if declared {
+                long_stop_fixture()
+            } else {
+                stop_recovery::Fixture::new()
+            };
+            let execution_id = fixture.attempt.execution_id();
+            let path = if mission {
+                format!(
+                    "/v1/missions/{}/cancel",
+                    fixture.attempt.command().mission_id()
+                )
+            } else {
+                format!("/v1/executions/{execution_id}/cancel")
+            };
+            let controller = Arc::new(Mutex::new(fixture.controller));
+            let (status, response) =
+                super::admission::request(&controller, &fixture.events, "POST", &path, b"{}").await;
+            assert!(status.contains("202 Accepted"), "{status} {response}");
+            let saved: serde_json::Value = serde_json::from_str(
+                &fixture
+                    .events
+                    .load_checkpoint()
+                    .unwrap()
+                    .unwrap()
+                    .checkpoint_json,
+            )
+            .unwrap();
+            let record: domain::SafetyStopRecord =
+                serde_json::from_value(saved["safety_stops"][execution_id]["record"].clone())
+                    .unwrap();
+            assert_eq!(
+                record.deadline.as_millis() - record.requested_at.as_millis(),
+                if declared { 90_000 } else { 10_000 },
+                "{path}"
+            );
+            assert_eq!(
+                record.phase,
+                if declared {
+                    domain::SafetyStopPhase::StopRequested
+                } else {
+                    domain::SafetyStopPhase::ManualEscalation
+                }
+            );
+        }
+    }
+}
+
 /// The public Mission cancellation route releases ownership only after the complete software proof.
 #[tokio::test]
 async fn confirmed_software_stop_allows_public_mission_cancellation() {
@@ -1014,7 +1103,7 @@ fn active_hazard_registry(fixture: &stop_recovery::Fixture) -> domain::DecisionP
 /// A fresh attributed source is admitted; its original receive expiry stops the full Group without renewal.
 #[test]
 fn active_hazard_expiry_retains_original_watch_hold_and_stop_deadline() {
-    let mut fixture = fixture_with_process_exit(true);
+    let mut fixture = long_stop_fixture();
     let registry = active_hazard_registry(&fixture);
     fixture
         .controller
@@ -1038,6 +1127,10 @@ fn active_hazard_expiry_retains_original_watch_hold_and_stop_deadline() {
     let deadline = serde_json::to_value(&fixture.controller.safety_stops).unwrap()
         [fixture.attempt.execution_id()]["record"]["deadline"]
         .clone();
+    assert_eq!(
+        deadline, 117,
+        "100 ms hazard cap on a 90 s Node declaration"
+    );
     assert!(
         fixture
             .controller
@@ -1154,7 +1247,7 @@ fn low_battery_natural_failure_confirms_stop_after_device_safe_state() {
         command.task_ref(),
         command.role_id(),
         domain::TimestampMs::new(8),
-        100,
+        Some(100),
     )
     .unwrap();
     safety_stop::tick(&mut fixture.controller, domain::TimestampMs::new(8)).unwrap();
