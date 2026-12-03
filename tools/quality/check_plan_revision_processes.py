@@ -187,7 +187,7 @@ def run(
     certificates = directory / "pki"
     leaves = pki(certificates)
     profile = {
-        "schema_version": "roboguide.operator-authorization/v0.2",
+        "schema_version": "roboguide.operator-authorization/v0.3",
         "registry_id": uuid.uuid4().hex,
         "revision": 1,
         "grants": {
@@ -199,7 +199,8 @@ def run(
             for name, principal, role, tenants in (
                 ("admin", "revision-administrator", "recovery-admin", ["*"]),
                 ("viewer", "revision-proposer", "operator", ["local"]),
-                ("enrolment-first", "independent-goal-producer", "operator", ["local"]),
+                ("enrolment-first", "independent-goal-producer", "verifier", ["local"]),
+                ("enrolment-next", "other-verifier", "verifier", ["local"]),
             )
         },
     }
@@ -234,7 +235,10 @@ def run(
     )
     grpc, http, artifact = (address() for _ in range(3))
     origin = "https://" + http
-    contexts = {name: client(certificates, name) for name in ("admin", "viewer", "enrolment-first")}
+    contexts = {
+        name: client(certificates, name)
+        for name in ("admin", "viewer", "enrolment-first", "enrolment-next")
+    }
     root = directory / "local-eaios"
     root.mkdir()
     (root / "inputs").mkdir()
@@ -727,6 +731,15 @@ def run(
             {"status": rejected[0], "response": rejected[1]},
         )
         assert rejected[0] == 409
+        status, denial = https(
+            origin, contexts["enrolment-next"], "/v1/mission-goal-evidence", evidence
+        )
+        assert status == 409 and "goal source" in str(denial), denial
+        for action in ("install-policy", "approve-alternative"):
+            status, denial = https(
+                origin, contexts["enrolment-first"], revision_path, {"action": {"kind": action}}
+            )
+            assert status == 403, denial
         receipt = exchange("/v1/mission-goal-evidence", evidence, "enrolment-first")
         wait_for(
             lambda: exchange(f"/v1/missions/{mission}")["status"] == "Completed",

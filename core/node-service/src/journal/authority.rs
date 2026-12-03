@@ -742,12 +742,31 @@ impl ExecutionJournal {
         Ok(records)
     }
 
-    /// Returns every known execution in stable execution-ID order for reconnect snapshots.
+    /// Records delivery of this exact terminal fact without modifying execution identity or status.
+    pub(crate) fn acknowledge_terminal(
+        &self,
+        execution_id: &str,
+        sequence: u64,
+        status: JournalStatus,
+    ) -> Result<(), JournalError> {
+        if status.is_terminal() {
+            let sequence = i64::try_from(sequence).map_err(|_| JournalError::SequenceOverflow)?;
+            self.lock_connection()?.execute(
+                "UPDATE execution_authority_v7 SET controller_acked_sequence=?2
+                 WHERE execution_id=?1 AND sequence=?2 AND status=?3 AND controller_acked_sequence<?2",
+                params![execution_id, sequence, status.as_str()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Returns active executions and terminal facts still awaiting Controller commit, in stable order.
     pub fn replay_records(&self) -> Result<Vec<JournalExecution>, JournalError> {
         self.query_records(
             "SELECT execution_id, invocation_content, invocation_digest, workflow_digest,
                     resource_ids, local_handle, cancellation_requested, sequence, status, reason
-             FROM execution_authority_v7 ORDER BY execution_id",
+             FROM execution_authority_v7 WHERE status NOT IN ('completed','failed','cancelled')
+             OR controller_acked_sequence < sequence ORDER BY execution_id",
         )
     }
 

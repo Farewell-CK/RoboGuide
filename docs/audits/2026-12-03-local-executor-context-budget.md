@@ -2,7 +2,7 @@
 
 ## Episode 59 的调用链
 
-感知 RG 臂 109 局共记录 370,095,062 Token，其中局部执行 366,256,606（98.96%）。最高十局占全臂 98.39%，十局官方 PDDL 均为 false。以下定位对应 RG 新跑的 perception-pair-0024，代码 3db88160。该题的另一臂是独立复用的 native EMOS 记录。[逐局审计](/data/workspace/paper_hub/sim_summaries/e1_v1_1_token_and_cost_deep_audit.md)
+感知 RG 臂 109 局共记录 370,095,062 Token，其中局部执行 366,256,606（98.96%）。最高十局占全臂 98.39%，十局官方 PDDL 均为 false。以下定位对应 RG 新跑的 perception-pair-0024，代码 3db88160。该题的另一臂是独立复用的 native EMOS 记录。逐局数据见实验归档中的 `e1_v1_1_token_and_cost_deep_audit.md`。
 
 原始目录为 `/data/workspace/code/roboguide-e1-staged-batch-20261027T015410Z-1ixj2e2l/cases/perception-pair-0024/roboguide`。
 

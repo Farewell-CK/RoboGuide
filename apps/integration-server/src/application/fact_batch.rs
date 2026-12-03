@@ -47,7 +47,8 @@ fn classify_fact_error(error: orchestration::IntegrationRuntimeError) -> FactFai
             | orchestration::IntegrationRuntimeError::State(_)
             | orchestration::IntegrationRuntimeError::StateRecord(_)
             | orchestration::IntegrationRuntimeError::Control(
-                control::ControlError::UnknownLease { .. }
+                control::ControlError::RegistrationRejected(_)
+                    | control::ControlError::UnknownLease { .. }
                     | control::ControlError::LeaseExpired { .. }
                     | control::ControlError::InvalidLease(_)
                     | control::ControlError::SharedState(_)
@@ -527,5 +528,24 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             semantic_verifier::monitor_active(candidate, now)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+
+    /// The same diagnostic text cannot downgrade an internal Control invariant to input rejection.
+    #[test]
+    fn registration_rejection_does_not_hide_internal_proposals() {
+        let detail = "resource identity conflict".to_owned();
+        assert!(matches!(
+            classify_fact_error(control::ControlError::RegistrationRejected(detail.clone()).into()),
+            FactFailure::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_fact_error(control::ControlError::InvalidProposal(detail).into()),
+            FactFailure::Fatal(_)
+        ));
     }
 }

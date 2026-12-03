@@ -42,6 +42,13 @@ pub enum MappingError {
     DuplicateTarget(String),
     /// A source pointer does not exist in the current workflow context.
     MissingSource(String),
+    /// A present observation field cannot be interpreted according to its mapping contract.
+    InvalidValue {
+        /// Configured field in the local workflow response.
+        pointer: String,
+        /// Expected type, range or units, without copying a raw payload.
+        detail: &'static str,
+    },
     /// A target cannot be applied to the configured JSON shape.
     InvalidTarget(String),
     /// A conversion function received the wrong number or kind of arguments.
@@ -60,6 +67,9 @@ impl Display for MappingError {
             }
             Self::MissingSource(pointer) => {
                 write!(formatter, "mapping source `{pointer}` does not exist")
+            }
+            Self::InvalidValue { pointer, detail } => {
+                write!(formatter, "invalid mapping value at {pointer:?}: {detail}")
             }
             Self::InvalidTarget(pointer) => {
                 write!(formatter, "request target `{pointer}` cannot be populated")

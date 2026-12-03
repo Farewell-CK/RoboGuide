@@ -117,6 +117,7 @@ impl OrchestrationError {
                     Disposition::Deferred(Reason::ResourceConflict)
                 }
                 ControlError::InvalidProposal(_)
+                | ControlError::RegistrationRejected(_)
                 | ControlError::InvalidLease(_)
                 | ControlError::UnknownNode(_)
                 | ControlError::UnknownGroup(_)

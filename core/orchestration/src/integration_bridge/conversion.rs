@@ -175,6 +175,17 @@ pub(super) fn remote_status(status: ExecutionStatus) -> RemoteExecutionStatus {
 pub(super) fn registration_from_wire(
     wire: NodeRegistration,
 ) -> Result<domain::NodeRegistration, IntegrationRuntimeError> {
+    // Only shape/contract errors from this pure wire decoder belong to the submitting peer.
+    decode_registration(wire).map_err(|error| match error {
+        IntegrationRuntimeError::Protocol(reason) => IntegrationRuntimeError::FactRejected(reason),
+        other => other,
+    })
+}
+
+/// Parses the submitted declarations without consulting or mutating Controller state.
+fn decode_registration(
+    wire: NodeRegistration,
+) -> Result<domain::NodeRegistration, IntegrationRuntimeError> {
     let semantic_profiles = matches!(
         wire.node_contract_version.as_str(),
         integration::grpc::v0_4::SCOPED_MAP_NODE_CONTRACT_VERSION

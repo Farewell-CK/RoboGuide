@@ -84,6 +84,7 @@ class LlmSettings:
     compact_grounding_for_llm: bool = False
     static_provider_schema: bool = False
     planner_compact_output: bool = False
+    max_http_retries: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +250,11 @@ def load_settings(
             disable_response_storage=_boolean(llm, "disable_response_storage", "mission.llm"),
             network_access=_string(llm, "network_access", "mission.llm"),
             timeout_seconds=_positive_number(llm, "timeout_seconds", "mission.llm"),
+            max_http_retries=(
+                _bounded_nonnegative_integer(llm, "max_http_retries", "mission.llm", 2)
+                if "max_http_retries" in llm
+                else 2
+            ),
             interpreter_model=_optional_string(llm, "interpreter_model", "mission.llm"),
             interpreter_reasoning_effort=_optional_string(
                 llm, "interpreter_reasoning_effort", "mission.llm"
