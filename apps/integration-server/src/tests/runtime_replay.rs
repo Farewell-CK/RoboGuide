@@ -6,7 +6,7 @@ use integration::grpc::v0_4::{ExecutionPhase, NodeMessage, node_message::Message
 use sha2::{Digest, Sha256};
 
 #[path = "runtime_replay_memory.rs"]
-mod memory;
+pub(crate) mod memory;
 
 /// Decodes a canonical v0.7 Mission so production checkpoint normalization is also exercised.
 fn parallel_plan() -> domain::MissionPlan {

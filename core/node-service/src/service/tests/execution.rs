@@ -1001,10 +1001,13 @@ async fn audit_concurrent_execute_has_one_driver_start_and_one_journal_handle() 
     }
     let mut admitted = 0;
     for worker in workers {
-        admitted += usize::from(matches!(
-            worker.await.unwrap(),
-            crate::ExecuteDisposition::Started
-        ));
+        match worker.await.unwrap() {
+            crate::ExecuteDisposition::Started => admitted += 1,
+            crate::ExecuteDisposition::DispatchPending => {}
+            crate::ExecuteDisposition::Existing(snapshot) => {
+                assert_eq!(snapshot.execution_id, "one-intent")
+            }
+        }
     }
     wait_for_local_phase(
         &mut facts,
@@ -1014,6 +1017,7 @@ async fn audit_concurrent_execute_has_one_driver_start_and_one_journal_handle() 
     assert_eq!(admitted, 1);
     assert_eq!(driver.dispatch_calls.load(Ordering::SeqCst), 1);
     let journal = engine.owned_journal();
+    assert_eq!(journal.terminal_records().unwrap().len(), 1);
     let record = journal.get("one-intent").unwrap().unwrap();
     assert_eq!(record.local_handle(), Some("local-flaky"));
     assert_eq!(record.status(), crate::JournalStatus::Completed);

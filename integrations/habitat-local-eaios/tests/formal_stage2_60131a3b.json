@@ -1,0 +1,111 @@
+{
+  "pair": {
+    "local_how": {
+      "schema_version": "roboguide.habitat-local-how-profile/v0.2",
+      "navigation_point_resolver": "original-emos-oracle",
+      "official_success_authority": "habitat-pddl",
+      "stage2_execution_feedback_profile": "observed-local-skill-feedback/v0.1",
+      "reset_route_support_enabled": false
+    },
+    "requests": [
+      {
+        "messages": "a840b35d94bdd93aeb61dabde30048e94ea0cbc4d2934c1a99187de6493432b6",
+        "tools": "bbcf79e0f31b866e7a8df4839fbd9c2e4f28afc21b1b2a86a368677a1d9dcb70"
+      },
+      {
+        "messages": "a840b35d94bdd93aeb61dabde30048e94ea0cbc4d2934c1a99187de6493432b6",
+        "tools": "17f8d3106c509118aacc82f8a3e41f5db7ccb982dfe3cf442b76099d2003e8d2"
+      },
+      {
+        "messages": "bddeb4eff35e7c4981ce0548036d130cfef9f007b3390377efbe10c0b69f130a",
+        "tools": "bbcf79e0f31b866e7a8df4839fbd9c2e4f28afc21b1b2a86a368677a1d9dcb70"
+      },
+      {
+        "messages": "f14cff6ea159ad8a7a86c208e4de972090de69d612329702640bdaf73a81c36a",
+        "tools": "17f8d3106c509118aacc82f8a3e41f5db7ccb982dfe3cf442b76099d2003e8d2"
+      },
+      {
+        "messages": "ab57c271cfcce6041665f2fd50dcb3256e37d5eac052bfb96bb0dd1b0d11f775",
+        "tools": "bbcf79e0f31b866e7a8df4839fbd9c2e4f28afc21b1b2a86a368677a1d9dcb70"
+      },
+      {
+        "messages": "a56eef74f8746d9d7fc38776d23500fd18a6cd1fffb2351a278a8fee06559a6c",
+        "tools": "17f8d3106c509118aacc82f8a3e41f5db7ccb982dfe3cf442b76099d2003e8d2"
+      }
+    ],
+    "steps": 3,
+    "outcomes": [
+      [
+        0,
+        "COMPLETED",
+        "oracle-nav-skill",
+        true,
+        [
+          "nav_to_obj|nav_to_obj"
+        ]
+      ],
+      [
+        1,
+        "COMPLETED",
+        "oracle-nav-skill",
+        true,
+        [
+          "nav_to_obj|nav_to_obj"
+        ]
+      ]
+    ]
+  },
+  "independent-live": {
+    "local_how": {
+      "schema_version": "roboguide.habitat-local-how-profile/v0.2",
+      "navigation_point_resolver": "original-emos-oracle",
+      "official_success_authority": "habitat-pddl",
+      "stage2_execution_feedback_profile": "observed-local-skill-feedback/v0.1",
+      "reset_route_support_enabled": false
+    },
+    "requests": [
+      {
+        "messages": "1f22f94fa58bf910aee50aa854589f56ad8a70ba100a6de2132873d22b63c0ac",
+        "tools": "eb4658b204550d117595441dcd30bc5d19c0ef014ba1a0739e29dcb71224387d"
+      },
+      {
+        "messages": "d36737bc5727a90452b3cecc4036d13f6b36e03fa55414a60ba9c4dfa7e78a6c",
+        "tools": "df996a088d47f986a3db207b24f129286b8089ed7d817d9efa8ef39040c64f72"
+      },
+      {
+        "messages": "e1c6e2671221d9bbfad0ffad1bf725b359c8a5a1d803a959e5df1039c73d476c",
+        "tools": "eb4658b204550d117595441dcd30bc5d19c0ef014ba1a0739e29dcb71224387d"
+      },
+      {
+        "messages": "a5ab688b88e150cf1d65abe0c880676d2968786638fb4d1f7c5cd055410ee020",
+        "tools": "df996a088d47f986a3db207b24f129286b8089ed7d817d9efa8ef39040c64f72"
+      },
+      {
+        "messages": "53445a0ffb4a277bef453d30264fc74d2ba67c706a89b87b86d1b6fb0f5233ca",
+        "tools": "df996a088d47f986a3db207b24f129286b8089ed7d817d9efa8ef39040c64f72"
+      }
+    ],
+    "steps": 3,
+    "outcomes": [
+      [
+        0,
+        "COMPLETED",
+        "original-local-skill",
+        true,
+        [
+          "nav_to_obj|nav_to_obj"
+        ]
+      ],
+      [
+        1,
+        "COMPLETED",
+        "original-local-skill",
+        true,
+        [
+          "nav_to_obj|nav_to_obj",
+          "wait|nav_to_obj"
+        ]
+      ]
+    ]
+  }
+}

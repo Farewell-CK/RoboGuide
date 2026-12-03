@@ -820,3 +820,54 @@ fn check_manual_settlement_refusals(phase: ExecutionPhase) {
         );
     }
 }
+
+/// A completed predecessor cannot cancel its running successor or mutate either command stream.
+#[tokio::test]
+async fn late_cancel_of_completed_predecessor_is_read_only() {
+    use super::admission::request;
+    let fixture = stop_recovery::Fixture::with_completed_predecessor();
+    let live = Arc::new(Mutex::new(fixture.controller));
+    let log = fixture.events;
+    let id = live
+        .lock()
+        .unwrap()
+        .bridge
+        .attempt_history()
+        .into_iter()
+        .find(|a| a.command().task_ref().task_id().as_str() == "prepare")
+        .unwrap()
+        .execution_id()
+        .to_owned();
+    let state = server_checkpoint_json(&live.lock().unwrap()).unwrap();
+    log.begin_batch().unwrap();
+    log.save_checkpoint(SERVER_CHECKPOINT_SCHEMA, &state)
+        .unwrap();
+    log.commit_batch().unwrap();
+    let before = log.load_checkpoint().unwrap().unwrap();
+    let cursor = log.latest_sequence().unwrap();
+    let (status, body) = request(
+        &live,
+        &log,
+        "POST",
+        &format!("/v1/executions/{id}/cancel"),
+        b"{}",
+    )
+    .await;
+    assert!(status.contains("409"), "{status}: {body}");
+    assert_eq!(body["code"], "execution_terminal");
+    assert_eq!(log.latest_sequence().unwrap(), cursor);
+    assert_eq!(log.load_checkpoint().unwrap().unwrap(), before);
+    let live = live.lock().unwrap();
+    assert_eq!(state, server_checkpoint_json(&live).unwrap());
+    assert!(live.safety_stops.is_empty());
+    for a in live.bridge.attempt_history() {
+        assert!(!live.bridge.attempt_cancellation_pending(a.execution_id()));
+        assert!(
+            live.orchestrator
+                .execution(a.command().mission_id())
+                .unwrap()
+                .isolation()
+                .is_none()
+        );
+    }
+}

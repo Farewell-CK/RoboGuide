@@ -83,3 +83,6 @@ release；旧布局保留原格式。凭证是独立显式挂载输入，恢复�
 | **静态 Node 在线采用** | `POST /v1/node-identities/adopt` | 管理员将静态 Node 证书纳入生命周期热注册并保留原凭据与冷恢复边界（ADR-0239 / [`hot-node-enrollment-v0.1.md`](reference/hot-node-enrollment-v0.1.md)） |
 | **协作关系查看与对账** | `GET /v1/missions/{id}/shared-view?context_id=...`、`POST /v1/missions/{id}/relations/{relation_id}/reconcile` | 查看 Mode 3/4 共享视图新鲜度并在条件恢复后受控解除 `relation_fences`（PR #40） |
 | **安全停机与人工取消结案** | `GET /v1/executions/{id}/safety-stop`、`POST /v1/executions/{id}/safety-stop/reconcile` | 核对独立 `SafeStateObservation`；支持对 `Cancelled`/`Failed`/`Completed` 尝试执行受控人工结案（PR #17/#33/#40） |
+
+
+Mission、Group 和 Execution HTTP 路由把完整 UTF-8 ID 作为一个 URL 路径段编码，ID 内的斜杠、百分号和问号也须编码。写入时复核该对象的租户。取消未知 execution 返回 404（`execution_not_found`），已被接替或已终结返回 409（`execution_superseded` 或 `execution_terminal`），持久化失败返回 503（`execution_storage_unavailable`）。重复提交已经落盘的 execution 取消返回原来的 202。

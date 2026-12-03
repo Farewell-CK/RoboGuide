@@ -86,3 +86,12 @@ Explicit process v0.9 retains its original v0.6/v0.7 profile through `coordinate
 | **Online static-Node adoption** | `POST /v1/node-identities/adopt` | Enrolls static Node certificates into lifecycle management while preserving credentials and cold-restore boundaries (ADR-0239 / [`hot-node-enrollment-v0.1.md`](reference/hot-node-enrollment-v0.1.md)) |
 | **Relation views and reconciliation** | `GET /v1/missions/{id}/shared-view?context_id=...`, `POST /v1/missions/{id}/relations/{relation_id}/reconcile` | Reads Mode 3/4 shared-view freshness and clears `relation_fences` after recovery (PR #40) |
 | **Safety-stop and manual settlement** | `GET /v1/executions/{id}/safety-stop`, `POST /v1/executions/{id}/safety-stop/reconcile` | Inspects independent `SafeStateObservation`; settles `Cancelled`/`Failed`/`Completed` attempts manually under admin identity (PR #17/#33/#40) |
+
+
+For Mission, Group and Execution HTTP routes, encode the complete UTF-8 object ID as
+one URL path segment (including literal slash, percent or question mark within the ID).
+The writer checks the tenant of that exact object. Execution cancellation returns
+`execution_not_found` (404) for an unknown ID, `execution_superseded` or
+`execution_terminal` (409) for a stale or finished attempt, and
+`execution_storage_unavailable` (503) on a persistence failure. Repeating a committed
+execution cancellation returns its original 202 decision.

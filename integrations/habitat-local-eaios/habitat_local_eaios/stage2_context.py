@@ -27,10 +27,11 @@ MAX_HISTORY_EXCHANGES = 16_384
 class Stage2BudgetExceeded(IntegrationError):
     """Report an attempt-local budget stop before another model selection or dispatch."""
 
-    def __init__(self, agent_name: str, reason: str) -> None:
+    def __init__(self, agent_name: str, reason: str, **evidence: Any) -> None:
         """Retain a stable failure code and the affected endpoint."""
         self.agent_name = agent_name
         self.reason = reason
+        self.evidence = evidence
         super().__init__(f"{agent_name}: {reason}")
 
 
@@ -55,20 +56,50 @@ class Stage2AttemptBudget:
     limits: Stage2Budget
     selections: int = 0
     last_sequence: int = 0
-    last_outcome: object = None
+    previous_failures: tuple[str, ...] = ()
+    failure_streak: int = 0
+    identical_run: int = 0
+    alternating_run: int = 0
+    negative_samples: int = 0
+    last_phase: tuple[object, ...] = ()
+    last_step: int = -1
     stalled_actions: int = 0
 
-    def before_selection(self, sequence: int, outcome: object) -> str | None:
+    def before_selection(self, sequence: int, outcome: tuple[Any, ...] | None) -> str | None:
         """Charge every selection, counting an observed action only once across reselections."""
         if sequence > self.last_sequence:
             self.last_sequence = sequence
-            if outcome is None:
-                self.stalled_actions = 0
-            elif outcome == self.last_outcome:
-                self.stalled_actions += 1
+            failed = outcome is not None and outcome[0] == "failed-action"
+            if failed and outcome is not None:
+                name = str(outcome[1]["name"])
+                same = bool(self.previous_failures and name == self.previous_failures[-1])
+                self.identical_run = self.identical_run + 1 if same else 1
+                if same or not self.previous_failures:
+                    self.alternating_run = 1
+                elif len(self.previous_failures) == 2 and name == self.previous_failures[-2]:
+                    self.alternating_run += 1
+                else:
+                    self.alternating_run = 2
+                self.failure_streak = max(self.identical_run, self.alternating_run)
+                self.previous_failures = (*self.previous_failures, name)[-2:]
             else:
-                self.stalled_actions = 1
-            self.last_outcome = outcome
+                self.failure_streak = self.identical_run = self.alternating_run = 0
+                self.previous_failures = ()
+            if outcome is not None and outcome[0] == "observed-false":
+                phase, step, motion = outcome[1:]
+                if step > self.last_step:
+                    if phase != self.last_phase:
+                        self.stalled_actions = self.negative_samples = 0
+                    self.negative_samples += 1
+                    self.stalled_actions = self.stalled_actions + 1 if motion is False else 0
+                    self.last_phase, self.last_step = phase, step
+            else:
+                self.stalled_actions = self.negative_samples = 0
+                self.last_phase = ()
+        if self.identical_run >= self.limits.max_stalled_actions or self.alternating_run >= max(
+            4, self.limits.max_stalled_actions
+        ):
+            return "stage2_repeated_action_failure"
         if self.stalled_actions >= self.limits.max_stalled_actions:
             return "stage2_no_progress"
         if self.selections >= self.limits.max_selections:
@@ -110,10 +141,15 @@ def _message_bytes(message: Any) -> int:
         raise IntegrationError("Stage2 context message cannot be serialized") from error
 
 
+def serialized_message_bytes(messages: list[Any]) -> int:
+    """Count the complete JSON array with the declared ASCII escaping and separators."""
+    return 2 + sum(map(_message_bytes, messages)) + 2 * max(0, len(messages) - 1)
+
+
 def check_bootstrap_history(agent_name: str, history: list[list[Any]]) -> None:
     """Refuse an oversized seed before native reinitialization can replay it outside agent.chat."""
     if len(history) > 1 + MAX_RECENT_EXCHANGES or (
-        2 + sum(_message_bytes(message) + 2 for exchange in history for message in exchange)
+        serialized_message_bytes([message for exchange in history for message in exchange])
         > MAX_CONTEXT_BYTES
     ):
         raise Stage2BudgetExceeded(agent_name, "stage2_bootstrap_history_exhausted")
@@ -185,7 +221,7 @@ def bounded_messages(model: Any, messages: Any) -> tuple[list[Any], dict[str, An
     _complete_exchange(initial)
     mandatory = [messages[0], *initial, *history[-1]]
     # Two array brackets and conservative comma/space overhead form the actual JSON bound.
-    byte_count = 2 + sum(_message_bytes(message) + 2 for message in mandatory)
+    byte_count = serialized_message_bytes(mandatory)
     if byte_count > MAX_CONTEXT_BYTES:
         raise IntegrationError("mandatory Stage2 input exceeds the declared context budget")
     retained: list[list[Any]] = []

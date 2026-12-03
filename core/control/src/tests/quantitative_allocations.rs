@@ -523,18 +523,19 @@ fn audit_revision_retires_borrowers_and_quota_together() {
         (0, Some(4))
     );
     let after = serde_json::to_value(control.checkpoint()).unwrap();
-    assert!(
-        control
-            .supersede_mission_group(
-                &source,
-                target,
-                &plan,
-                &plan,
-                now,
-                &correlation(),
-                &mut events
-            )
-            .is_err()
-    );
+    let event_count = events.records.len();
+    assert!(matches!(
+        control.supersede_mission_group(
+            &source,
+            target,
+            &plan,
+            &plan,
+            now,
+            &correlation(),
+            &mut events
+        ),
+        Err(ControlError::InvalidProposal(_))
+    ));
+    assert_eq!(events.records.len(), event_count);
     assert_eq!(serde_json::to_value(control.checkpoint()).unwrap(), after);
 }

@@ -1373,6 +1373,7 @@ fn queued_operator_command_rechecks_transport_authority_before_any_mutation() {
             &metadata,
             None,
             domain::TimestampMs::new(10),
+            None,
         ));
         let body = serde_json::to_vec(&serde_json::json!({
             "command_id":"queued-original-command", "expected_revision":0,
@@ -1458,5 +1459,75 @@ fn queued_operator_command_rechecks_transport_authority_before_any_mutation() {
             );
             assert_eq!(log.len().unwrap(), count);
         }
+    }
+}
+
+/// A scoped writer uses the same decoded identity for authority and mutation, including historical IDs.
+#[tokio::test]
+async fn owned_route_writes_match_tenant_for_plain_and_encoded_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = state::SqliteEventLog::open(directory.path().join("scope.sqlite")).unwrap();
+    let controller = controller(&log);
+    let mut template: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../scenarios/phase1-mission-v0.3/mission-plan.json"
+    ))
+    .unwrap();
+    for (id, owner) in [("ordinary", "alpha"), ("history/a%?", "beta")] {
+        template["mission"]["id"] = id.into();
+        let plan = decode_mission_plan(&template.to_string()).unwrap();
+        let mut live = controller.lock().unwrap();
+        let ControllerState {
+            bridge,
+            orchestrator,
+            ..
+        } = &mut *live;
+        bridge
+            .control_mut()
+            .register_mission_tenant(plan.goal().mission_id().clone(), owner)
+            .unwrap();
+        orchestrator
+            .submit(
+                plan,
+                domain::ExecutionGroupId::new(format!("group-{id}")).unwrap(),
+                bridge.control_mut(),
+                domain::TimestampMs::new(1),
+                &domain::CorrelationId::new("tenant-test").unwrap(),
+                &mut log.clone(),
+            )
+            .unwrap();
+    }
+    for (encoded, owner, other) in [
+        ("ordinary", "alpha", "beta"),
+        ("history%2Fa%25%3F", "beta", "alpha"),
+    ] {
+        let principal = |t: &str| OperatorPrincipal {
+            role: Some("operator".into()),
+            tenants: Some(BTreeSet::from([t.into()])),
+            subject: Some(format!("test-{t}")),
+            ..Default::default()
+        };
+        let target = format!("/v1/missions/{encoded}/scheduling-policy");
+        let req = request("POST", &target, br#"{"priority":2}"#, None);
+        let before = server_checkpoint_json(&controller.lock().unwrap()).unwrap();
+        let cursor = log.latest_sequence().unwrap();
+        let count = log.control_command_count().unwrap();
+        let denied = route(&controller, &log, &principal(other), &req).await;
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+        assert_eq!(
+            before,
+            server_checkpoint_json(&controller.lock().unwrap()).unwrap()
+        );
+        assert_eq!(cursor, log.latest_sequence().unwrap());
+        assert_eq!(count, log.control_command_count().unwrap());
+        let accepted = route(&controller, &log, &principal(owner), &req).await;
+        assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+        let missing = route(
+            &controller,
+            &log,
+            &principal(owner),
+            &request("POST", "/v1/groups/absent/recover", b"{}", None),
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 403"));
     }
 }

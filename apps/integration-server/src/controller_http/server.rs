@@ -19,6 +19,10 @@ use std::io::BufReader;
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
 
+#[path = "resource_route.rs"]
+mod resource_route;
+use resource_route::{Action, ExecutionError, ResourceRoute};
+
 #[path = "operator_authorization.rs"]
 mod authorization;
 use authorization::{
@@ -132,6 +136,7 @@ fn authorize_tenant_path(
     controller: &ControllerState,
     tenant: Option<&str>,
     path: &str,
+    object: Option<&ResourceRoute>,
 ) -> Result<(), String> {
     let Some(tenant) = tenant else {
         return Ok(());
@@ -162,49 +167,8 @@ fn authorize_tenant_path(
     {
         return Err("global projection requires explicit global delegation".into());
     }
-    let scope = if let Some(suffix) = path.strip_prefix("/v1/missions/") {
-        if matches!(suffix, "assess-initial-support" | "validate-plan") {
-            return Ok(());
-        }
-        let id = suffix
-            .split('/')
-            .next()
-            .ok_or("Mission path has no identity")?;
-        domain::MissionId::new(id).ok()
-    } else if let Some(suffix) = path.strip_prefix("/v1/executions/") {
-        let id = suffix
-            .split('/')
-            .next()
-            .ok_or("execution path has no identity")?;
-        controller
-            .bridge
-            .attempt_history()
-            .into_iter()
-            .find(|attempt| attempt.execution_id() == id)
-            .map(|attempt| attempt.command().mission_id().clone())
-    } else if let Some(suffix) = path.strip_prefix("/v1/groups/") {
-        let id = suffix
-            .split('/')
-            .next()
-            .ok_or("Group path has no identity")?;
-        controller
-            .orchestrator
-            .mission_ids()
-            .into_iter()
-            .find(|mission| {
-                controller
-                    .orchestrator
-                    .execution(mission)
-                    .is_some_and(|execution| execution.group_id().as_str() == id)
-            })
-    } else {
-        None
-    };
-    if let Some(mission) = scope
-        && controller.orchestrator.execution(&mission).is_some()
-        && controller.bridge.control().mission_tenant(&mission) != Some(tenant)
-    {
-        return Err("Mission belongs to another tenant or lacks trusted migration".into());
+    if let Some(object) = object {
+        object.authorize(controller, tenant)?;
     }
     if matches!(
         path,
@@ -963,11 +927,27 @@ where
         )
         .await;
     }
+    let object = match ResourceRoute::parse(method, path) {
+        Ok(object) => object,
+        Err(error) => {
+            return write_http_response(
+                stream,
+                if error == "invalid UTF-8 object identity" {
+                    "400 Bad Request"
+                } else {
+                    "404 Not Found"
+                },
+                serde_json::json!({"code":"invalid_object_route","error":error}),
+            )
+            .await;
+        }
+    };
+    let object_id = || object.as_ref().expect("matched object route").id.as_str();
     let tenant_check = {
         let live = controller
             .lock()
             .map_err(|_| "controller lock is poisoned")?;
-        authorize_tenant_path(&live, tenant.as_deref(), path)
+        authorize_tenant_path(&live, tenant.as_deref(), path, object.as_ref())
     };
     if let Err(error) = tenant_check {
         return write_http_response(stream, "403 Forbidden", serde_json::json!({"error":error}))
@@ -1002,6 +982,7 @@ where
         &request,
         tenant.clone(),
         authorization_time,
+        object.clone(),
     ));
     let event_write_gate = &authorized_write_gate;
     if method == "GET" && path == "/v1/authority-status" {
@@ -1149,13 +1130,11 @@ where
             }
         };
     }
-    if let Some(id) = path
-        .strip_prefix("/v1/missions/")
-        .and_then(|path| path.strip_suffix("/plan-revisions"))
-        && !id.is_empty()
-        && !id.contains('/')
+    if object
+        .as_ref()
+        .is_some_and(|r| r.action == Action::PlanRevision)
     {
-        let mission = domain::MissionId::new(id)?;
+        let mission = domain::MissionId::new(object_id())?;
         if method == "GET" {
             let snapshot = controller
                 .lock()
@@ -1942,10 +1921,7 @@ where
             )
         }
         ("GET", path) if path.starts_with("/v1/executions/") && path.ends_with("/safety-stop") => {
-            let execution_id = path
-                .trim_start_matches("/v1/executions/")
-                .trim_end_matches("/safety-stop")
-                .trim_end_matches('/');
+            let execution_id = object_id();
             let live = controller
                 .lock()
                 .map_err(|_| "controller lock is poisoned")?;
@@ -1968,9 +1944,7 @@ where
         ("POST", path)
             if path.starts_with("/v1/executions/") && path.ends_with("/safety-stop/reconcile") =>
         {
-            let execution_id = path
-                .trim_start_matches("/v1/executions/")
-                .trim_end_matches("/safety-stop/reconcile");
+            let execution_id = object_id();
             let command = match application::safety_stop::ReconciliationRequest::parse(
                 request_body.as_bytes(),
             ) {
@@ -1999,7 +1973,7 @@ where
                     let live = controller
                         .lock()
                         .map_err(|_| "controller lock is poisoned")?;
-                    authorize_tenant_path(&live, tenant.as_deref(), path)?;
+                    authorize_tenant_path(&live, tenant.as_deref(), path, object.as_ref())?;
                     let mut candidate = live.clone();
                     let replay = candidate
                         .safety_stops
@@ -2474,10 +2448,7 @@ where
             ("200 OK", assessment)
         }
         ("GET", path) if path.starts_with("/v1/missions/") && path.ends_with("/tenant") => {
-            let mission = domain::MissionId::new(
-                path.trim_start_matches("/v1/missions/")
-                    .trim_end_matches("/tenant"),
-            )?;
+            let mission = domain::MissionId::new(object_id())?;
             let live = controller
                 .lock()
                 .map_err(|_| "controller lock is poisoned")?;
@@ -2492,10 +2463,7 @@ where
         ("GET", path)
             if path.starts_with("/v1/missions/") && path.ends_with("/scheduling-costs") =>
         {
-            let mission = domain::MissionId::new(
-                path.trim_start_matches("/v1/missions/")
-                    .trim_end_matches("/scheduling-costs"),
-            )?;
+            let mission = domain::MissionId::new(object_id())?;
             let live = controller
                 .lock()
                 .map_err(|_| "controller lock is poisoned")?;
@@ -2520,10 +2488,7 @@ where
         ("GET", path)
             if path.starts_with("/v1/missions/") && path.ends_with("/execution-attempts") =>
         {
-            let mission = domain::MissionId::new(
-                path.trim_start_matches("/v1/missions/")
-                    .trim_end_matches("/execution-attempts"),
-            )?;
+            let mission = domain::MissionId::new(object_id())?;
             let controller = controller
                 .lock()
                 .map_err(|_| "controller lock is poisoned")?;
@@ -2921,9 +2886,7 @@ where
             }
         }
         ("GET", path) if path.starts_with("/v1/missions/") && path.ends_with("/admission") => {
-            let mission_text = path
-                .trim_start_matches("/v1/missions/")
-                .trim_end_matches("/admission");
+            let mission_text = object_id();
             let mission_id = domain::MissionId::new(mission_text)?;
             let controller = controller
                 .lock()
@@ -2940,10 +2903,7 @@ where
             }
         }
         ("GET", path) if path.starts_with("/v1/missions/") && path.ends_with("/recovery") => {
-            let mission_text = path
-                .trim_start_matches("/v1/missions/")
-                .trim_end_matches("/recovery")
-                .trim_end_matches('/');
+            let mission_text = object_id();
             let mission_id = domain::MissionId::new(mission_text)?;
             let live = controller
                 .lock()
@@ -2980,7 +2940,7 @@ where
             }
         }
         ("GET", path) if parse_shared_view_path(path).is_some() => {
-            let mission_text = parse_shared_view_path(path).expect("shared-view path matched");
+            let mission_text = object_id();
             let mission_id = match domain::MissionId::new(mission_text) {
                 Ok(mission_id) => mission_id,
                 Err(error) => {
@@ -3050,9 +3010,7 @@ where
         }
         ("GET", path) if path.starts_with("/v1/missions/") => {
             let now = clock.now();
-            let mission_text = path
-                .trim_start_matches("/v1/missions/")
-                .trim_end_matches('/');
+            let mission_text = object_id();
             let mission_id = domain::MissionId::new(mission_text)?;
             let controller = controller
                 .lock()
@@ -3151,7 +3109,7 @@ where
                 event_log,
                 event_write_gate,
                 clock,
-                path,
+                object_id(),
                 request_body,
                 &diagnostics,
             )?
@@ -3164,7 +3122,7 @@ where
                 event_log,
                 event_write_gate,
                 clock,
-                path,
+                (object_id(), tenant.as_deref()),
                 request_body,
                 &diagnostics,
             )?
@@ -3219,10 +3177,7 @@ where
                 )
                 .await;
             }
-            let mission = domain::MissionId::new(
-                path.trim_start_matches("/v1/missions/")
-                    .trim_end_matches("/resume"),
-            )?;
+            let mission = domain::MissionId::new(object_id())?;
             let write_guard = event_write_gate.lock()?;
             if let Err(error) = event_log.begin_batch() {
                 drop(write_guard);
@@ -3353,10 +3308,7 @@ where
                 )
                 .await;
             };
-            let mission = domain::MissionId::new(
-                path.trim_start_matches("/v1/missions/")
-                    .trim_end_matches("/review"),
-            )?;
+            let mission = domain::MissionId::new(object_id())?;
             let _write_guard = event_write_gate.lock()?;
             if let Err(error) = event_log.begin_batch() {
                 drop(_write_guard);
@@ -3431,8 +3383,12 @@ where
             }
         }
         ("POST", path) if parse_relation_reconcile_path(path).is_some() => {
-            let (mission_text, relation_text) =
-                parse_relation_reconcile_path(path).expect("relation reconcile path matched");
+            let mission_text = object_id();
+            let Action::Relation(relation_text) =
+                &object.as_ref().expect("matched relation").action
+            else {
+                unreachable!("matched reconciliation")
+            };
             if !request_body.trim().is_empty() {
                 let body: serde_json::Value = match serde_json::from_str::<serde_json::Value>(
                     request_body,
@@ -3471,7 +3427,7 @@ where
                     .await;
                 }
             };
-            let relation_id = match domain::ExecutionRelationId::new(relation_text) {
+            let relation_id = match domain::ExecutionRelationId::new(relation_text.as_str()) {
                 Ok(relation_id) => relation_id,
                 Err(error) => {
                     return write_http_response(
@@ -3505,7 +3461,7 @@ where
                 let live = controller
                     .lock()
                     .map_err(|_| unavailable("controller lock is poisoned".into()))?;
-                authorize_tenant_path(&live, tenant.as_deref(), path)
+                authorize_tenant_path(&live, tenant.as_deref(), path, object.as_ref())
                     .map_err(|error| ("403 Forbidden", error))?;
                 let clone_sample = StageObservation::start(
                     live.bridge.diagnostics(),
@@ -3632,10 +3588,7 @@ where
             response
         }
         ("POST", path) if path.starts_with("/v1/missions/") && path.ends_with("/cancel") => {
-            let mission_text = path
-                .trim_start_matches("/v1/missions/")
-                .trim_end_matches("/cancel")
-                .trim_end_matches('/');
+            let mission_text = object_id();
             let mission_id = domain::MissionId::new(mission_text)?;
             let gate_wait = StageObservation::start(
                 &diagnostics,
@@ -3864,9 +3817,7 @@ where
             )
         }
         ("GET", path) if path.starts_with("/v1/executions/") && path.ends_with("/progress") => {
-            let execution_id = path
-                .trim_start_matches("/v1/executions/")
-                .trim_end_matches("/progress");
+            let execution_id = object_id();
             let parameters = parse_query(query);
             let stall_after_ms = parameters
                 .get("stall_after_ms")
@@ -3912,11 +3863,7 @@ where
             }
         }
         ("GET", path) if path.starts_with("/v1/groups/") && path.ends_with("/recovery") => {
-            let group_id = match domain::ExecutionGroupId::new(
-                path.trim_start_matches("/v1/groups/")
-                    .trim_end_matches("/recovery")
-                    .trim_end_matches('/'),
-            ) {
+            let group_id = match domain::ExecutionGroupId::new(object_id()) {
                 Ok(group_id) => group_id,
                 Err(error) => {
                     return write_http_response(
@@ -3963,11 +3910,7 @@ where
                     .await;
                 }
             };
-            let group_id = match domain::ExecutionGroupId::new(
-                path.trim_start_matches("/v1/groups/")
-                    .trim_end_matches("/recover")
-                    .trim_end_matches('/'),
-            ) {
+            let group_id = match domain::ExecutionGroupId::new(object_id()) {
                 Ok(group_id) => group_id,
                 Err(error) => {
                     return write_http_response(
@@ -4064,9 +4007,7 @@ where
             }
         }
         ("GET", path) if path.starts_with("/v1/executions/") && path.ends_with("/recovery") => {
-            let execution_id = path
-                .trim_start_matches("/v1/executions/")
-                .trim_end_matches("/recovery");
+            let execution_id = object_id();
             let controller = controller
                 .lock()
                 .map_err(|_| "controller lock is poisoned")?;
@@ -4093,8 +4034,7 @@ where
             }
         }
         ("GET", path) if path.starts_with("/v1/executions/") => {
-            let execution_id = path.trim_start_matches("/v1/executions/");
-            let execution_id = execution_id.trim_end_matches("/");
+            let execution_id = object_id();
             let controller = controller
                 .lock()
                 .map_err(|_| "controller lock is poisoned")?;
@@ -4114,8 +4054,9 @@ where
                 && (path.ends_with("/cancel")
                     || path.ends_with("/recover")
                     || path.ends_with("/takeover")) =>
-        {
-            let takeover = if path.ends_with("/takeover") {
+        'execution_action: {
+            let target = object.as_ref().expect("matched execution action");
+            let takeover = if target.action == Action::Takeover {
                 match super::recovery::ActorTakeoverCommand::parse(request_body) {
                     Ok(command) => Some(command),
                     Err(error) => {
@@ -4130,7 +4071,7 @@ where
             } else {
                 None
             };
-            let recovery = if path.ends_with("/recover") {
+            let recovery = if target.action == Action::Recover {
                 match super::recovery::RecoveryCommand::parse(request_body) {
                     Ok(command) => Some(command),
                     Err(error) => {
@@ -4145,12 +4086,7 @@ where
             } else {
                 None
             };
-            let (execution_id, _) = path
-                .strip_prefix("/v1/executions/")
-                .expect("matched execution route")
-                .rsplit_once('/')
-                .expect("matched action suffix");
-            let execution_id = execution_id.trim_end_matches('/').to_owned();
+            let execution_id = target.id.clone();
             let gate_wait = StageObservation::start(
                 &diagnostics,
                 DiagnosticKind::Http,
@@ -4159,11 +4095,35 @@ where
             );
             let _write_guard = event_write_gate.lock()?;
             drop(gate_wait);
-            event_log.begin_batch()?;
-            let result: Result<(ControllerState, String), String> = (|| {
+            let cancellation_key = (target.action == Action::Cancel).then(|| {
+                use sha2::{Digest, Sha256};
+                format!(
+                    "execution-http-cancel:{:x}",
+                    Sha256::digest(execution_id.as_bytes())
+                )
+            });
+            if let Some(key) = &cancellation_key {
+                match event_log.has_control_command(key) {
+                    Ok(true) => {
+                        break 'execution_action (
+                            "202 Accepted",
+                            serde_json::json!({"status":"cancel_requested"}),
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        break 'execution_action ExecutionError::Storage(error.to_string())
+                            .response();
+                    }
+                }
+            }
+            if let Err(error) = event_log.begin_batch() {
+                break 'execution_action ExecutionError::Storage(error.to_string()).response();
+            }
+            let result: Result<(ControllerState, String), ExecutionError> = (|| {
                 let live = controller
                     .lock()
-                    .map_err(|_| "controller lock is poisoned")?;
+                    .map_err(|_| ExecutionError::Storage("controller lock is poisoned".into()))?;
                 let clone_sample = StageObservation::start(
                     live.bridge.diagnostics(),
                     DiagnosticKind::Http,
@@ -4172,6 +4132,12 @@ where
                 );
                 let mut candidate = live.clone();
                 drop(clone_sample);
+                if let Some(tenant) = tenant.as_deref() {
+                    target.authorize(&candidate, tenant)?;
+                }
+                if candidate.bridge.execution_command(&execution_id).is_none() {
+                    return Err(ExecutionError::Missing);
+                }
                 if let Some(command) = &takeover {
                     application::actor_takeover::request(
                         &mut candidate,
@@ -4197,7 +4163,9 @@ where
                                 && mission.isolation().is_none()
                         })
                     {
-                        return Err("only a running Mission can authorize recovery".into());
+                        return Err(ExecutionError::Conflict(
+                            "only a running Mission can authorize recovery".into(),
+                        ));
                     }
                     let node = domain::NodeId::new(&command.expected_node_id)
                         .map_err(|error| error.to_string())?;
@@ -4223,7 +4191,15 @@ where
                         command.role_id(),
                     ) != Some(execution_id.as_str())
                     {
-                        return Err("cancellation attempt is no longer current".into());
+                        return Err(ExecutionError::Stale);
+                    }
+                    use orchestration::RemoteExecutionStatus::{Cancelled, Completed, Failed};
+                    match candidate.bridge.execution_status(&execution_id) {
+                        Some(Cancelled | Completed | Failed) => {
+                            return Err(ExecutionError::Terminal);
+                        }
+                        None => return Err(ExecutionError::Missing),
+                        _ => {}
                     }
                     application::safety_stop::admit(
                         &mut candidate,
@@ -4239,20 +4215,43 @@ where
                         .map_err(|error| error.to_string())?;
                 }
                 let checkpoint = crate::diagnostics::http_checkpoint(&candidate)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| ExecutionError::Storage(error.to_string()))?;
                 Ok((candidate, checkpoint))
             })();
             match result {
                 Ok((candidate, checkpoint)) => {
-                    if let Err(error) =
+                    let saved = if let Some(key) = cancellation_key {
+                        let _save = StageObservation::start(
+                            &diagnostics,
+                            DiagnosticKind::Http,
+                            DiagnosticStage::Save,
+                            None,
+                        );
+                        event_log.current_batch_event_sequence().and_then(|seq| {
+                            let receipt = application::control_command_journal_entry(
+                                key,
+                                None,
+                                execution_id.as_bytes(),
+                                &checkpoint,
+                                seq,
+                            );
+                            event_log.save_checkpoint_with_command(
+                                SERVER_CHECKPOINT_SCHEMA,
+                                &checkpoint,
+                                receipt,
+                            )
+                        })
+                    } else {
                         crate::diagnostics::http_save(event_log, &checkpoint, &diagnostics)
+                    };
+                    if let Err(error) = saved
+                        .and_then(|()| crate::diagnostics::http_commit(event_log, &diagnostics))
                     {
-                        event_log.rollback_batch()?;
-                        return Err(error.into());
-                    }
-                    if let Err(error) = crate::diagnostics::http_commit(event_log, &diagnostics) {
-                        let _ = event_log.rollback_batch();
-                        return Err(error.into());
+                        let detail = match event_log.rollback_batch() {
+                            Ok(()) => error.to_string(),
+                            Err(rollback) => format!("{error}; rollback failed: {rollback}"),
+                        };
+                        break 'execution_action ExecutionError::Storage(detail).response();
                     }
                     let mut live = controller
                         .lock()
@@ -4283,7 +4282,7 @@ where
                 }
                 Err(error) => {
                     event_log.rollback_batch()?;
-                    ("409 Conflict", serde_json::json!({"error": error}))
+                    error.response()
                 }
             }
         }

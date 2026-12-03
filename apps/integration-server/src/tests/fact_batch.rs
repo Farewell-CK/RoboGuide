@@ -1319,9 +1319,34 @@ async fn audit_queued_heartbeat_is_fenced_after_session_replacement() {
     f.enroll(1, registration).await;
     let current = f.heartbeat(2, 1, 5).await;
     let sibling = f.heartbeat(1, 1, 6).await;
+    let cursor = f.events.decoded_events().unwrap().len();
     f.run(vec![current, stale, sibling]).unwrap();
     f.ack(2, 1).await;
     f.ack(1, 1).await;
+    while let Ok(Some(message)) =
+        tokio::time::timeout(Duration::from_secs(1), f.peers[0].incoming.message())
+            .await
+            .unwrap()
+    {
+        assert!(!matches!(message.message,Some(ServerPayload::Ack(ack)) if ack.sequence==2));
+    }
+    let appended = f.events.decoded_events().unwrap();
+    let accepted: Vec<_> = appended[cursor..]
+        .iter()
+        .filter_map(|event| match event.payload() {
+            domain::EventPayload::NodeHeartbeatAccepted { node_id, lease_id } => {
+                Some((node_id.as_str(), lease_id.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        accepted,
+        [
+            ("worker-0", f.peers[2].lease.as_str()),
+            ("worker-1", f.peers[1].lease.as_str())
+        ]
+    );
     let live = f.controller.lock().unwrap();
     let nodes = live.bridge.state().nodes();
     let node = nodes

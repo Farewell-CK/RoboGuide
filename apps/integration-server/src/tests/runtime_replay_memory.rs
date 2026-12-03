@@ -9,7 +9,23 @@ mod queries;
 
 /// Adds explicitly synthetic journal evidence to existing independently scheduled software slots.
 fn retain_memory(fixture: &mut ParallelMission, index: usize, providers: usize) {
-    let attempt = &fixture.attempts[index];
+    retain_for_attempt(
+        &mut fixture.controller,
+        &fixture.attempts[index],
+        index,
+        providers,
+        "memory-session",
+    );
+}
+
+/// Attaches synthetic original Memory journals to the supplied real scheduled attempt.
+pub(crate) fn retain_for_attempt(
+    controller: &mut ControllerState,
+    attempt: &runtime::ExecutionAttemptSnapshot,
+    index: usize,
+    providers: usize,
+    session: &str,
+) {
     let command = attempt.command();
     let configuration = format!("sha256:{}", "c".repeat(64));
     let inputs = (0..providers)
@@ -74,12 +90,11 @@ fn retain_memory(fixture: &mut ParallelMission, index: usize, providers: usize) 
         role_id: command.role_id().clone(),
         execution_id: attempt.execution_id().into(),
         node_id: command.node_id().clone(),
-        source_session_id: "memory-session".into(),
-        membership: fixture
-            .controller
+        source_session_id: session.into(),
+        membership: controller
             .bridge
             .control()
-            .group(&fixture.group_id)
+            .group(command.group_id())
             .unwrap()
             .membership_version()
             .unwrap()
@@ -96,12 +111,18 @@ fn retain_memory(fixture: &mut ParallelMission, index: usize, providers: usize) 
         inputs,
     };
     context.validate().unwrap();
-    fixture
-        .controller
+    if controller
         .bridge
-        .control_mut()
-        .register_node_session(&context.node_id, "memory-session", 5000)
-        .unwrap();
+        .control()
+        .current_node_session(&context.node_id)
+        != Some(session)
+    {
+        controller
+            .bridge
+            .control_mut()
+            .register_node_session(&context.node_id, session, 5000)
+            .unwrap();
+    }
     let probe = domain::MemoryControlCommand {
         schema: "roboguide.memory-control/v0.1".into(),
         preparation_id: context.preparation_id.clone(),
@@ -142,7 +163,7 @@ fn retain_memory(fixture: &mut ParallelMission, index: usize, providers: usize) 
         reason: String::new(),
     };
     available.validate(&probe, &context).unwrap();
-    fixture.controller.memory_preparation.records.insert(
+    controller.memory_preparation.records.insert(
         attempt.execution_id().into(),
         preparation::MemoryPreparationRecord {
             execution_id: attempt.execution_id().into(),
@@ -187,7 +208,7 @@ fn retain_memory(fixture: &mut ParallelMission, index: usize, providers: usize) 
         valid_for_ms: 30_000,
     };
     grant.command_id = grant.expected_command_id();
-    fixture.controller.memory_use.records.insert(
+    controller.memory_use.records.insert(
         attempt.execution_id().into(),
         usage::MemoryUseRecord {
             execution_id: attempt.execution_id().into(),
@@ -212,21 +233,24 @@ fn retain_memory(fixture: &mut ParallelMission, index: usize, providers: usize) 
 
 /// Constructs an authenticated-envelope unit ACK with exact retained original backend identities.
 fn use_ack(fixture: &mut ParallelMission, index: usize) -> domain::MemoryUseReceipt {
-    let record = fixture
-        .controller
-        .memory_use
-        .records
-        .get_mut(fixture.attempts[index].execution_id())
-        .unwrap();
+    make_use_ack(
+        &mut fixture.controller,
+        fixture.attempts[index].execution_id(),
+    )
+}
+
+/// Constructs the original provider reply for the revoke that the application issued.
+fn make_use_ack(controller: &mut ControllerState, execution_id: &str) -> domain::MemoryUseReceipt {
+    let record = controller.memory_use.records.get_mut(execution_id).unwrap();
     let delivery = record
         .controls
         .values_mut()
         .find(|delivery| delivery.command.operation == MemoryUseOperation::Revoke)
         .unwrap();
     delivery.deliveries = 1;
-    delivery.last_delivery_ms = Some(10);
+    delivery.last_delivery_ms = Some(delivery.issued_at_ms.max(10));
     let command = &delivery.command;
-    let context = fixture.controller.memory_preparation.records[&record.execution_id]
+    let context = controller.memory_preparation.records[&record.execution_id]
         .preparation
         .as_ref()
         .unwrap();
@@ -243,27 +267,59 @@ fn admit_use_ack(
     index: usize,
     ack: &domain::MemoryUseReceipt,
 ) -> Result<(), String> {
-    usage::receipt(
+    admit_provider_receipt(
         &mut fixture.controller,
-        fixture.attempts[index].command().node_id().as_str(),
+        &fixture.attempts[index],
+        ack,
         "memory-session",
+    )
+}
+
+/// Admits exact original provider metadata using the retained session.
+fn admit_provider_receipt(
+    controller: &mut ControllerState,
+    attempt: &runtime::ExecutionAttemptSnapshot,
+    ack: &domain::MemoryUseReceipt,
+    session: &str,
+) -> Result<(), String> {
+    let issued = controller.memory_use.records[attempt.execution_id()]
+        .controls
+        .get(&ack.command_id)
+        .map_or(10, |item| item.issued_at_ms);
+    let now = TimestampMs::new(issued.max(10) + 1);
+    usage::receipt(
+        controller,
+        attempt.command().node_id().as_str(),
+        session,
         &integration::grpc::v0_4::MemoryUseReceipt {
-            session_id: "memory-session".into(),
+            session_id: session.into(),
             sequence: 1,
             receipt_json: serde_json::to_string(ack).unwrap(),
         },
-        TimestampMs::new(11),
-        TimestampMs::new(11),
+        now,
+        now,
     )
 }
 
 /// Confirms only the Node context fence; it is deliberately insufficient for provider release.
 fn context_ack(fixture: &mut ParallelMission, index: usize) {
-    let record = fixture
-        .controller
+    confirm_context(
+        &mut fixture.controller,
+        &fixture.attempts[index],
+        "memory-session",
+    );
+}
+
+/// Admits the original context revoke response independently of provider release.
+pub(crate) fn confirm_context(
+    controller: &mut ControllerState,
+    attempt: &runtime::ExecutionAttemptSnapshot,
+    session: &str,
+) {
+    let record = controller
         .memory_preparation
         .records
-        .get_mut(fixture.attempts[index].execution_id())
+        .get_mut(attempt.execution_id())
         .unwrap();
     let delivery = record
         .controls
@@ -271,7 +327,8 @@ fn context_ack(fixture: &mut ParallelMission, index: usize) {
         .find(|delivery| delivery.command.operation == MemoryControlKind::Revoke)
         .unwrap();
     delivery.deliveries = 1;
-    delivery.last_delivery_ms = Some(10);
+    delivery.last_delivery_ms = Some(delivery.issued_at_ms.max(10));
+    let now = TimestampMs::new(delivery.issued_at_ms.max(10) + 1);
     let ack = domain::MemoryControlReceipt {
         configuration_digest: record.configuration_digest.clone(),
         command_id: delivery.command.command_id(),
@@ -283,18 +340,28 @@ fn context_ack(fixture: &mut ParallelMission, index: usize) {
         reason: String::new(),
     };
     preparation::receipt(
-        &mut fixture.controller,
-        fixture.attempts[index].command().node_id().as_str(),
-        "memory-session",
+        controller,
+        attempt.command().node_id().as_str(),
+        session,
         &integration::grpc::v0_4::MemoryControlReceipt {
-            session_id: "memory-session".into(),
+            session_id: session.into(),
             sequence: 1,
             receipt_json: serde_json::to_string(&ack).unwrap(),
         },
-        TimestampMs::new(11),
-        TimestampMs::new(11),
+        now,
+        now,
     )
     .unwrap();
+}
+
+/// Completes the final provider fence for the exact original attempt and session.
+pub(crate) fn confirm_provider(
+    controller: &mut ControllerState,
+    attempt: &runtime::ExecutionAttemptSnapshot,
+    session: &str,
+) {
+    let receipt = make_use_ack(controller, attempt.execution_id());
+    admit_provider_receipt(controller, attempt, &receipt, session).unwrap();
 }
 
 /// Completion records locally, then releases only its own ACK-complete Task while a peer runs.

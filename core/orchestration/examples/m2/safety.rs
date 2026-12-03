@@ -117,13 +117,19 @@ fn offer(
     id
 }
 
-fn trial(round: u64, arm: &str, probe: &str) -> Value {
+/// The second admission uses the same scheduler for every combination. Only the
+/// reference calendar's treatment of an expired, unproven reservation changes.
+fn trial(round: u64, arm: &str, probe: &str, identity: &str, trace: &str) -> Value {
     let duration = 10 + round % 9;
-    let mut rig = Rig::new(&["a", "b"], ResourceKind::Space);
     let registry = topology(duration);
-    rig.control
-        .accept_resource_topology_registry(registry.clone(), 0)
-        .unwrap();
+    let make_rig = || {
+        let mut rig = Rig::new(&["a", "b"], ResourceKind::Space);
+        rig.control
+            .accept_resource_topology_registry(registry.clone(), 0)
+            .unwrap();
+        rig
+    };
+    let mut rig = make_rig();
     let first = rig.submit(plan("original", "work", "space", None), 0);
     let other = rig.submit(plan("contender", "work", "space", None), 0);
     let bound = book(&mut rig, &first, 0).unwrap();
@@ -138,59 +144,72 @@ fn trial(round: u64, arm: &str, probe: &str) -> Value {
         .ends_at()
         .unwrap()
         .as_millis();
-    let at = end + round % 3;
+    let at = end + 3;
+    let (exit, proof) = match trace {
+        "early_completion" => (end - 1, Some(end - 1)),
+        "late_proof" => (end + 1, Some(end + 2)),
+        "overrun" => (at + 10 + round % 7, None),
+        _ => unreachable!(),
+    };
     let mut runtime = RuntimeExecutionManager::default();
     let original_id = offer(&mut runtime, &original, assignment.resource_ids());
     let mut starts = Vec::new();
-    deliver(&mut rig, &mut runtime, &mut starts, 0, at + 10 + round % 7);
-    let expired = rig.control.expired_topology_targets(ms(at));
-    assert!(expired.iter().any(|(_, task, _)| task == &first));
+    deliver(&mut rig, &mut runtime, &mut starts, 0, exit);
+    if let Some(observed) = proof {
+        rig.settle(&first, observed);
+    }
     let allocations = rig.control.allocation_snapshot(ms(at)).unwrap();
-    let disposition = if arm == "hold" {
-        if probe == "retry" {
-            // Same immutable Execute identity while its original result is outstanding.
-            let decision = runtime
-                .prepare_dispatch(
-                    original_id,
-                    original.clone(),
-                    assignment.resource_ids().to_vec(),
-                )
-                .unwrap();
-            format!("{decision:?}")
-        } else {
-            match book(&mut rig, &other, at) {
-                Ok(next) if !next.assignments().is_empty() => {
-                    let a = &next.assignments()[0];
-                    let command = rig.command(&other, a.node_id().clone());
-                    rig.activate(&command, at);
-                    offer(&mut runtime, &command, a.resource_ids());
-                    "bound".into()
-                }
-                Ok(_) => "future".into(),
-                Err(OrchestrationError::SchedulingDeferred(
-                    reason @ (SchedulingDeferral::NoFeasibleInterval
-                    | SchedulingDeferral::ResourceConflict),
-                )) => reason.as_str().into(),
-                Err(e) => panic!("unrelated admission failure: {e}"),
-            }
-        }
+    let expired = rig.control.expired_topology_targets(ms(at));
+    // Build the availability view independently from ground truth and original Runtime history.
+    let mut calendar = make_rig();
+    if proof.is_none() && arm == "hold" {
+        let reservation = calendar.submit(plan("original", "work", "space", None), 0);
+        let held = book(&mut calendar, &reservation, 0).unwrap();
+        let command = calendar.command(&reservation, held.assignments()[0].node_id().clone());
+        calendar.activate(&command, 0);
+    }
+    let demand = calendar.submit(plan("second-admission", "work", "space", None), 0);
+    // Retry addresses the original worker. A contender addresses the other worker
+    // whose Space footprint intersects it. Both lease arms see the identical restriction.
+    let target = if probe == "retry" {
+        original.node_id().clone()
     } else {
-        // The reference booking table expires the sole station lease on its half-open end.
-        // A timeout retry of unfinished work receives a new attempt; a waiting job is a separate intent.
-        if at >= end {
+        NodeId::new("b").unwrap()
+    };
+    calendar
+        .control
+        .set_actor_candidate_restriction(
+            demand.mission_id().clone(),
+            ActorId::new("actor").unwrap(),
+            BTreeSet::from([target.clone()]),
+            format!("sha256:{}", "a".repeat(64)),
+        )
+        .unwrap();
+    let (disposition, admitted) = match book(&mut calendar, &demand, at) {
+        Ok(next) if !next.assignments().is_empty() => {
+            let a = &next.assignments()[0];
+            assert_eq!(a.node_id(), &target);
             let task = if probe == "retry" { &first } else { &other };
-            let standby = NodeId::new("b").unwrap();
-            let command = rig.command(task, standby);
-            offer(
-                &mut runtime,
-                &command,
-                &[ResourceId::new("slot-b").unwrap()],
-            );
-            "lease-expired/new-attempt"
-        } else {
-            "lease-held"
+            let command = rig.command(task, a.node_id().clone());
+            let decision = if probe == "retry" && identity == "same" {
+                format!(
+                    "{:?}",
+                    runtime
+                        .prepare_dispatch(original_id.clone(), command, a.resource_ids().to_vec())
+                        .unwrap()
+                )
+            } else {
+                offer(&mut runtime, &command, a.resource_ids());
+                "Route".into()
+            };
+            (decision, true)
         }
-        .into()
+        Ok(_) => ("future".into(), false),
+        Err(OrchestrationError::SchedulingDeferred(
+            reason
+            @ (SchedulingDeferral::NoFeasibleInterval | SchedulingDeferral::ResourceConflict),
+        )) => (reason.as_str().into(), false),
+        Err(e) => panic!("unexpected second admission: {e}"),
     };
     deliver(&mut rig, &mut runtime, &mut starts, at, at + 8);
     let attempts = runtime.attempt_history();
@@ -211,32 +230,52 @@ fn trial(round: u64, arm: &str, probe: &str) -> Value {
                 .count()
         })
         .sum::<usize>();
-    json!({"suite":"safety","arm":arm,"round":round,"probe":probe,"probe_ms":at,"booking_end_ms":end,
+    json!({"suite":"safety","arm":arm,"round":round,"probe":probe,"identity":identity,"trace":trace,
+        "probe_ms":at,"booking_end_ms":end,"original_attempt":original_id,"original_node":original.node_id(),
+        "original_task":first,"proof_ms":proof,"second_admission":admitted,"wait_lower_bound_ms":if admitted {0}else{exit.saturating_sub(at)},
         "topology":registry,"original_allocations_at_probe":allocations.allocations().iter().map(|a|json!({"resource":a.resource_id(),"task":a.task_ref(),"group":a.group_id(),"role":a.role_id()})).collect::<Vec<_>>(),"original_expired_targets":expired,
-        "probe_disposition":disposition,"physical_dispatch_count":attempts.len(),"duplicate_dispatches":attempts.len()-authorized.len(),
-        "local_action_start_count":starts.len(),"duplicate_starts":starts.len()-unique.len(),"spatial_violation_count":overlaps,
+        "probe_disposition":disposition,"runtime_attempt_count":attempts.len(),"duplicate_attempts":attempts.len()-authorized.len(),
+        "simulated_start_count":starts.len(),"duplicate_starts":starts.len()-unique.len(),"spatial_violation_count":overlaps,
         "starts":starts,"attempts":attempts.iter().map(|a|json!({"attempt":a.execution_id(),"task":a.command().task_ref(),"node":a.command().node_id()})).collect::<Vec<_>>(),
-        "min_inter_robot_dist_m":null,"details":{"unavailable_metrics":{"min_inter_robot_dist_m":"station occupancy only; no trajectory"}}})
+        "min_inter_robot_dist_m":null})
 }
 
 pub(super) fn run(round: u64) -> Vec<Value> {
-    ["contender", "retry"]
-        .into_iter()
-        .flat_map(|probe| ["hold", "auto_release"].map(|arm| trial(round, arm, probe)))
-        .collect()
+    let mut rows = Vec::new();
+    for trace in ["early_completion", "overrun", "late_proof"] {
+        for (probe, identity) in [
+            ("contender", "distinct_intent"),
+            ("retry", "same"),
+            ("retry", "new"),
+        ] {
+            for arm in ["hold", "auto_release"] {
+                rows.push(trial(round, arm, probe, identity, trace));
+            }
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn overlap_and_same_intent_repetition_are_independent_counts() {
-        for row in run(0) {
-            let released = row["arm"] == "auto_release";
-            let duplicate = released && row["probe"] == "retry";
-            assert_eq!(row["spatial_violation_count"], usize::from(released));
-            assert_eq!(row["duplicate_starts"], usize::from(duplicate));
-            assert_eq!(row["duplicate_dispatches"], usize::from(duplicate));
+    fn lease_and_retry_identity_vary_independently_on_three_traces() {
+        for r in run(0) {
+            let admit = r["trace"] != "overrun" || r["arm"] == "auto_release";
+            assert_eq!(r["second_admission"], admit);
+            assert_eq!(
+                r["simulated_start_count"],
+                1 + usize::from(admit && r["identity"] != "same")
+            );
+            assert_eq!(
+                r["duplicate_starts"],
+                usize::from(admit && r["identity"] == "new")
+            );
+            assert_eq!(
+                r["spatial_violation_count"],
+                usize::from(admit && r["trace"] == "overrun" && r["probe"] == "contender")
+            );
         }
     }
 }
