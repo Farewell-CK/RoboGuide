@@ -467,3 +467,74 @@ fn quantitative_quota_rejects_before_mutating_an_available_pool() {
         (2, Some(1))
     );
 }
+
+/// A revision exchanges the whole Context envelope, including concurrent borrowers, exactly once.
+#[test]
+fn audit_revision_retires_borrowers_and_quota_together() {
+    let plan = quantity_plan(ResourceBindingScope::Context, Some(3), &[2, 1]);
+    let (mut control, state, mut events, source) = quantity_fixture(&plan, 4);
+    for index in 0..2 {
+        let committed =
+            quantity_commit(&mut control, &state, &mut events, &plan, &source, index).unwrap();
+        quantity_bind(
+            &mut control,
+            &state,
+            &mut events,
+            &plan,
+            &source,
+            index,
+            &committed,
+        );
+    }
+    let now = TimestampMs::new(1);
+    let target = ExecutionGroupId::new("revised-quantity-group").unwrap();
+    control
+        .block_group(&source, "revision hold", now, &correlation(), &mut events)
+        .unwrap();
+    let mut control = ControlPlane::restore(control.checkpoint()).unwrap();
+    let allocations = control.allocation_snapshot(now).unwrap();
+    assert_eq!(allocations.allocations().len(), 1);
+    assert_eq!(allocations.allocations()[0].borrowers().len(), 2);
+    assert_eq!(
+        control.quota_usage("quantity-tenant", ResourceKind::Compute),
+        (3, Some(1))
+    );
+    control
+        .supersede_mission_group(
+            &source,
+            target.clone(),
+            &plan,
+            &plan,
+            now,
+            &correlation(),
+            &mut events,
+        )
+        .unwrap();
+    let mut control = ControlPlane::restore(control.checkpoint()).unwrap();
+    assert!(
+        control
+            .allocation_snapshot(now)
+            .unwrap()
+            .allocations()
+            .is_empty()
+    );
+    assert_eq!(
+        control.quota_usage("quantity-tenant", ResourceKind::Compute),
+        (0, Some(4))
+    );
+    let after = serde_json::to_value(control.checkpoint()).unwrap();
+    assert!(
+        control
+            .supersede_mission_group(
+                &source,
+                target,
+                &plan,
+                &plan,
+                now,
+                &correlation(),
+                &mut events
+            )
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(control.checkpoint()).unwrap(), after);
+}

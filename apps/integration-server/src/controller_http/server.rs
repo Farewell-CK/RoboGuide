@@ -4214,11 +4214,17 @@ where
                 } else {
                     let command = candidate
                         .bridge
-                        .attempt_history()
-                        .into_iter()
-                        .find(|attempt| attempt.execution_id() == execution_id)
-                        .map(|attempt| attempt.command().clone())
+                        .execution_command(&execution_id)
+                        .cloned()
                         .ok_or_else(|| "unknown cancellation attempt".to_string())?;
+                    if candidate.bridge.current_task_attempt_id(
+                        command.group_id(),
+                        command.task_ref(),
+                        command.role_id(),
+                    ) != Some(execution_id.as_str())
+                    {
+                        return Err("cancellation attempt is no longer current".into());
+                    }
                     application::safety_stop::admit(
                         &mut candidate,
                         command.group_id(),

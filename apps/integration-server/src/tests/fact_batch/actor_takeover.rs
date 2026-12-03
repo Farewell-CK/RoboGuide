@@ -1,5 +1,7 @@
 //! Explicit Actor takeover through the HTTP writer, durable SQLite and three real Node sessions.
 
+mod interleavings;
+
 use super::*;
 use domain::TimestampMs;
 use serde_json::{Value, json};
@@ -277,7 +279,7 @@ fn held(f: &Fixture) {
 }
 
 /// Restores the actual saved wrapper into a fresh server, SQLite handle, process clock and router.
-async fn restart(mut old: Fixture) -> Fixture {
+async fn restart(mut old: Fixture, registration: fn(usize) -> wire::NodeRegistration) -> Fixture {
     let mut fresh = Fixture::with_peers(0, actor_node).await;
     std::mem::swap(&mut old.directory, &mut fresh.directory);
     drop(old);
@@ -304,6 +306,8 @@ async fn restart(mut old: Fixture) -> Fixture {
         )
         .unwrap();
         live.orchestrator = MissionOrchestrator::restore_json(&saved.orchestration_json).unwrap();
+        live.safety_stops = saved.safety_stops;
+        assert!(!application::safety_stop::validate_restored(&live).unwrap());
         live.bridge
             .control_mut()
             .install_physical_entity_registry(registry(1))
@@ -313,7 +317,7 @@ async fn restart(mut old: Fixture) -> Fixture {
             .validate_physical_entity_registry_on_restore()
             .unwrap();
     }
-    fresh.enroll(3, actor_node).await;
+    fresh.enroll(3, registration).await;
     let mut beats = Vec::new();
     for index in 0..3 {
         beats.push(fresh.heartbeat(index, 1, 8).await);
@@ -335,7 +339,7 @@ async fn controlled_takeover_survives_restart_and_routes_downstream() {
         assert_eq!(accepted["stop_intent"]["release_authorized"], false);
         held(&f);
         if cold {
-            f = restart(f).await;
+            f = restart(f, actor_node).await;
         }
         let retry = http(&f, "recovery-admin", "POST", &id, "takeover", &request()).await;
         assert_eq!(retry.0, 202, "{}", retry.1);
@@ -588,4 +592,30 @@ async fn corrupt_scoped_stop_is_rejected_while_legacy_wrapper_bytes_are_preserve
             .is_err()
         );
     }
+}
+
+/// Attempt-scoped cancellation must preserve the new owner's entire running cohort.
+#[tokio::test]
+async fn audit_cancel_preserves_replacement_after_original_attempt_closed() {
+    let (mut f, original) = running(true, actor_node).await;
+    let accepted = http(
+        &f,
+        "recovery-admin",
+        "POST",
+        &original,
+        "takeover",
+        &request(),
+    )
+    .await;
+    assert_eq!(accepted.0, 202);
+    report(&mut f, 0, &original, 2, wire::ExecutionPhase::Cancelled, 6).await;
+    let replacement = next_execute(&mut f, 1).await;
+    report(&mut f, 1, &replacement, 1, wire::ExecutionPhase::Started, 7).await;
+    let checkpoint = f.events.load_checkpoint().unwrap();
+    let response = http(&f, "operator", "POST", &original, "cancel", &json!({})).await;
+    assert_eq!(response.0, 409);
+    assert_eq!(f.events.load_checkpoint().unwrap(), checkpoint);
+    let live = f.controller.lock().unwrap();
+    assert!(live.safety_stops.is_empty());
+    assert!(!live.bridge.attempt_cancellation_pending(&replacement));
 }

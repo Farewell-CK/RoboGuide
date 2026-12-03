@@ -488,3 +488,38 @@ fn prior_wrapper_preserves_original_memory_history_and_restart_fences() {
     );
     assert!(!usage::restore(&mut fixture.controller, TimestampMs::new(13)).unwrap());
 }
+
+/// Out-of-order revocation proofs can release one attempt while a revision still waits for peers.
+#[test]
+fn audit_revision_release_gate_joins_both_revoke_proofs_per_attempt() {
+    let mut f = ParallelMission::new();
+    for index in 0..2 {
+        retain_memory(&mut f, index, 2);
+    }
+    let mission = f.attempts[0].command().mission_id().clone();
+    usage::revoke_group(
+        &mut f.controller,
+        &f.group_id,
+        "revision stop",
+        TimestampMs::new(10),
+    )
+    .unwrap();
+    let first = use_ack(&mut f, 0);
+    admit_use_ack(&mut f, 0, &first).unwrap();
+    context_ack(&mut f, 1);
+    for attempt in &f.attempts {
+        assert!(usage::blocks_attempt_release(
+            &f.controller,
+            attempt.execution_id()
+        ));
+    }
+    context_ack(&mut f, 0);
+    assert!(!usage::blocks_attempt_release(
+        &f.controller,
+        f.attempts[0].execution_id()
+    ));
+    assert!(usage::blocks_release(&f.controller, &mission));
+    let second = use_ack(&mut f, 1);
+    admit_use_ack(&mut f, 1, &second).unwrap();
+    assert!(!usage::blocks_release(&f.controller, &mission));
+}
