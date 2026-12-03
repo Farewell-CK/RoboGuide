@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -28,6 +29,8 @@ def run_matched(
     delegate: JsonTransport | None = None,
 ) -> JSONObject:
     """Consume D once from a closed ABC trial; never choose a plan by semantic score."""
+    # Each ablation sample owns exactly one provider POST, including failed observations.
+    settings = replace(settings, llm=replace(settings.llm, max_http_retries=0))
     source = read_object(directory / "result.json")
     public = read_object(directory / "input.json")
     case = read_object(directory / "private-rubric.json")

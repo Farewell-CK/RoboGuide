@@ -194,12 +194,15 @@ pub(crate) fn submit_goal(
         .lock()
         .map_err(|_| "Controller authority unavailable")?
         .clone();
-    let (accepted_at, _tenant) = refresh_goal_authority(&mut candidate, &input.mission_id)?;
+    let (accepted_at, tenant) = refresh_goal_authority(&mut candidate, &input.mission_id)?;
     let now = clock.now();
+    if tenant != input.tenant_id {
+        return Err("goal evidence differs from original Mission tenant".into());
+    }
     if ingress.received_at < accepted_at {
         return Err("goal request predates the original frozen interpretation".into());
     }
-    if !admission::authorized_caller(&candidate, caller, now) {
+    if !admission::authorized_goal_caller(&candidate, caller, now) {
         return Err("goal producer no longer has current original tenant delegation".into());
     }
     let input_digest = digest(&input)?;
@@ -276,7 +279,7 @@ pub(crate) fn submit_goal(
         if candidate.bridge.control().operator_authorization() != before_authority.as_ref() {
             return Err("goal registry changed before actual Commit".into());
         }
-        if !admission::authorized_caller(&candidate, caller, clock.now()) {
+        if !admission::authorized_goal_caller(&candidate, caller, clock.now()) {
             return Err("original goal producer grant expired before actual Commit".into());
         }
         log.commit_batch().map_err(|e| e.to_string())
@@ -354,11 +357,10 @@ pub(crate) fn apply_pending(
             return Err("goal source lacks original receive budget".into());
         };
         if progress.budget.remaining(&kernel) == 0
-            || !admission::authorized_subject(
+            || !admission::authorized_goal_subject(
                 controller,
                 &receipt.authority_subject,
                 &tenant,
-                false,
                 now,
             )
         {

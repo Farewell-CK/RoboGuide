@@ -41,12 +41,26 @@ fn verifier_is_an_allowlist_not_an_operator_tier() {
     assert!(
         authorize_operator_request(&request, &principal, "POST", "/v1/verifier-evidence").is_ok()
     );
+    let goal = "/v1/mission-goal-evidence";
+    assert!(authorize_operator_request(&request, &principal, "POST", goal).is_ok());
+    for tenants in [
+        None,
+        Some(BTreeSet::new()),
+        Some(BTreeSet::from(["*".into()])),
+    ] {
+        let mut invalid = principal.clone();
+        invalid.tenants = tenants;
+        assert!(authorize_operator_request(&request, &invalid, "POST", goal).is_err());
+    }
+    let mut insecure = principal.clone();
+    insecure.mtls = false;
+    assert!(authorize_operator_request(&request, &insecure, "POST", goal).is_err());
     for (method, path) in [
         ("POST", "/v1/missions"),
         ("POST", "/v1/missions/task/cancel"),
         ("POST", "/v1/executions/task/cancel"),
         ("POST", "/v1/verifier-sources"),
-        ("POST", "/v1/mission-goal-evidence"),
+        ("POST", "/v1/missions/task/plan-revisions"),
         ("POST", "/v1/authority/recover"),
         ("GET", "/v1/events"),
         ("GET", "/v1/resource-allocations"),

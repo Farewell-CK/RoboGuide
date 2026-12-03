@@ -270,3 +270,26 @@ def test_latency_boolean_flags_require_strict_booleans(tmp_path: Path, key: str)
     config.write_text(source.replace("[mission.llm]", f'[mission.llm]\n{key} = "true"'))
     with pytest.raises(MissionConfigError, match=key):
         load_settings(config, repository_root=Path.cwd())
+
+
+@pytest.mark.parametrize(
+    "raw, expected", [("0", 0), ("1", 1), ("2", 2), ("-1", None), ("3", None), ("true", None)]
+)
+def test_provider_retry_budget_is_bounded(tmp_path: Path, raw: str, expected: int | None) -> None:
+    """Accept only zero to two extra HTTP calls; older configurations default to two."""
+    source = Path("config/mission.toml")
+    assert load_settings(source, repository_root=Path.cwd()).llm.max_http_retries == 2
+    configured = tmp_path / "mission.toml"
+    configured.write_text(
+        source.read_text(encoding="utf8").replace(
+            "[mission.llm]", f"[mission.llm]\nmax_http_retries = {raw}"
+        ),
+        encoding="utf8",
+    )
+    if expected is None:
+        with pytest.raises(MissionConfigError, match="max_http_retries"):
+            load_settings(configured, repository_root=Path.cwd())
+    else:
+        assert (
+            load_settings(configured, repository_root=Path.cwd()).llm.max_http_retries == expected
+        )

@@ -14,6 +14,10 @@ Controller wrapper 为 `roboguide.controller-checkpoint/v29`。旧 wrapper 不�
 server cert/key/client CA。空 `records` 合法：只有部署后续授权、正式注册和实际工作流才产生
 Node 能力事实；登记凭据不生成设备、能力、资源、LocalSystem 或 PhysicalEntity。
 
+静态映射中的叶证书 SHA-256 可写为 64 位十六进制，或加小写前缀 `sha256:`。
+Controller 加载时将两种写法统一成小写裸 hex。在线采用命令的 `expected_bindings`
+使用这份规范映射进行精确匹配。
+
 管理员通过 `POST /v1/node-identities/commands` 提交 `command_id`、`node_id`、
 `expected_revision` 和 `action`。支持 register、prepare、activate、retire_previous、revoke、
 renew、reenroll、configure_attestation。相同命令返回原 receipt；同 key 不同内容拒绝。
