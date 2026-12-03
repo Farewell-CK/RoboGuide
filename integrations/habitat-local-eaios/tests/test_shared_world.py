@@ -44,6 +44,7 @@ from habitat_local_eaios.shared_world import (  # noqa: E402
 )
 from habitat_local_eaios.stage2_contract import Stage2ExecutionContract  # noqa: E402
 from habitat_local_eaios.store import ExecutionStore  # noqa: E402
+from test_stage2_context import Client, messages  # noqa: E402
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
 
@@ -1023,6 +1024,8 @@ class ContractModel:
         self.calls = 0
         self.selected_tool = "nav_to_obj"
         self.requests: list[dict[str, Any]] = []
+        self.system_message = {"role": "system", "content": "Committed task"}
+        self.client = SimpleNamespace(chat=SimpleNamespace(completions=Client()))
         self.model = "offline-model"
         self.chat_history: list[list[dict[str, Any]]] = []
         self.actions = [
@@ -1044,9 +1047,10 @@ class ContractModel:
         target = "wrong-target" if self.calls == self.violate_at else self.target
         arguments = {"target_obj": target} if self.selected_tool == "nav_to_obj" else {}
         identity = f"call-{self.calls}"
-        self.chat_history.append(
+        self.chat_history.append([{"role": "user", "content": observation}])
+        self.client.chat.completions.create(messages=messages(self), tools=self.actions)
+        self.chat_history[-1].extend(
             [
-                {"role": "user", "content": "observation"},
                 {
                     "role": "assistant",
                     "tool_calls": [
@@ -3303,3 +3307,18 @@ def test_conflicting_active_assignment_rejected(tmp_path: Path) -> None:
     endpoint_a.submit(_request("m", "any_targets|0", "ta"))
     with pytest.raises(IntegrationError, match="another active execution"):
         endpoint_a.submit(_request("m-different", "elsewhere|0", "tb"))
+
+
+def test_selection_budget_reports_failed_without_another_gym_step(tmp_path: Path) -> None:
+    """Stop a valid but cycling policy at the configured bound on the normal execution path."""
+    from habitat_local_eaios.stage2_context import Stage2Budget
+
+    runtime, actor, agents = _single_idle_setup(tmp_path)
+    runtime._config.stage2_budget = Stage2Budget(max_selections=1)
+    gym = StepEnvironment(99)
+    invocation = CanonicalMobilityInvocation.from_request(_request("m", "north", "first"))
+    outcome = _single_idle_loop(runtime, actor, invocation, gym, lambda: False)
+    assert outcome.state == "FAILED" and "stage2_selection_budget_exhausted" in outcome.detail
+    assert not outcome.local_skill_completed and not outcome.benchmark_task_achieved
+    assert gym.calls == agents[0].dispatches == 1
+    assert not agents[1].dispatches

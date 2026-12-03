@@ -25,6 +25,7 @@ from .model import (
     IntegrationError,
 )
 from .spatial_feasibility import FloorTransitionProfile
+from .stage2_context import Stage2Budget
 
 SUBTASK_MODES = ("natural-objective", "entity-grounded")
 
@@ -53,6 +54,7 @@ class CrabAgentBackendConfig(HabitatBackendConfig):
     enable_observation_acquisition: bool = False
     observation_acquisition_max_steps: int = 256
     contract_recovery_attempts: int = 0
+    stage2_budget: Stage2Budget | None = Stage2Budget()
 
     def __post_init__(self) -> None:
         """Reject assignment modes that would silently change local semantics."""

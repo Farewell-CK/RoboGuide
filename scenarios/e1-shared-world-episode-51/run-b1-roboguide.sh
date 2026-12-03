@@ -421,6 +421,7 @@ fi
         "$HABITAT_PYTHON" -u -m habitat_local_eaios \
         --port "${HABITAT_PORT}" \
         --backend shared-emos-stage2 \
+        --formal-b1-stage2 \
         "${PROGRESS_ARGS[@]}" \
         "${GOAL_REGION_ARGS[@]}" \
         "${RETENTION_ARGS[@]}" \

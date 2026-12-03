@@ -51,6 +51,7 @@ from .perception_diagnostics import PerceptionDiagnostics
 from .preassignment_feasibility import preassignment_digest
 from .reset_completion import inspect_reset_completion
 from .shared_world import SharedEmosStage2Runtime
+from .stage2_context import Stage2BudgetExceeded
 from .view_motion import motion_feedback_declaration
 from .view_recovery import preparation_reselection_declaration, view_recovery_declaration
 from .view_recovery_binding import supports_viewpoint_recovery
@@ -400,6 +401,8 @@ class LiveEmosStage2Runtime(SharedEmosStage2Runtime):
                     "execution_profile": LIVE_PROFILE,
                     "termination_reason": f"execution_exception:{type(error).__name__}",
                 }
+                if isinstance(error, Stage2BudgetExceeded):
+                    summary.update(reason=error.reason, agent_name=error.agent_name)
                 _archive_official_metrics(self, summary)
                 self._write_json("live-world-failure.json", summary)
             except Exception:

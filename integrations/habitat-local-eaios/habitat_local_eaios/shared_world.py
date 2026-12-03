@@ -64,6 +64,7 @@ from .safe_state import read_safe_state, validate_safe_state_response
 from .semantic_evidence import build_authoritative_semantic_evidence
 from .source_provenance import build_runtime_source_manifest
 from .spatial_feasibility import assess_spatial_feasibility, load_spatial_profile_snapshot
+from .stage2_context import Stage2BudgetExceeded
 from .stage2_contract import Stage2ContractViolation, Stage2ExecutionContract
 from .store import TERMINAL_STATES, ExecutionStore, StoredExecution
 from .task_verifier import build_task_verifier_source, build_task_verifier_verdict
@@ -880,7 +881,7 @@ class SharedEmosStage2Runtime(EmosStage2Runtime):
         original_group_discussion: Any = None
         contract_restore: Callable[[], None] | None = None
         idle_binding: PassiveIdleBinding | None = None
-        contract_failure: Stage2ContractViolation | None = None
+        contract_failure: Stage2ContractViolation | Stage2BudgetExceeded | None = None
         navigation_failure: NavigationPreparationFailure | None = None
         cancelled = False
         try:
@@ -1116,7 +1117,7 @@ class SharedEmosStage2Runtime(EmosStage2Runtime):
                 if steps >= self._config.max_steps
                 else "skills_completed_settled"
             )
-        except Stage2ContractViolation as error:
+        except (Stage2ContractViolation, Stage2BudgetExceeded) as error:
             contract_failure = error
             termination_reason = "local_contract_failure"
             for agent_id in agent_ids:

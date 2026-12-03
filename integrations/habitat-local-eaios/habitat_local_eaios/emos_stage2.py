@@ -44,6 +44,12 @@ from .spatial_navigation import (
     GOAL_AWARE_POINT_RESOLVER,
     SPATIAL_ARRIVAL_PROFILE,
 )
+from .stage2_context import (
+    MAX_CONTEXT_BYTES,
+    MAX_RECENT_EXCHANGES,
+    Stage2BudgetExceeded,
+    check_bootstrap_history,
+)
 from .stage2_contract import (
     RelocationExecutionState,
     Stage2ActionAudit,
@@ -376,6 +382,7 @@ class EmosStage2Runtime:
             }
             if spatial_arrival_enabled:
                 self._runtime["decode_navigation_action"] = continuous_vector_action_to_hab_dict
+            budget = getattr(self._config, "stage2_budget", None)
             self._write_json(
                 "local-how-profile.json",
                 {
@@ -391,6 +398,18 @@ class EmosStage2Runtime:
                         else "roboguide.habitat-local-how-profile/v0.3"
                         if getattr(self._config, "reset_route_geometry", False)
                         else "roboguide.habitat-local-how-profile/v0.2"
+                    ),
+                    **(
+                        {
+                            "stage2_decision_budget": {
+                                "max_selections": budget.max_selections,
+                                "max_stalled_actions": budget.max_stalled_actions,
+                                "max_recent_exchanges": MAX_RECENT_EXCHANGES,
+                                "max_serialized_message_bytes": MAX_CONTEXT_BYTES,
+                            }
+                        }
+                        if budget is not None
+                        else {}
                     ),
                     "navigation_point_resolver": (
                         GOAL_AWARE_POINT_RESOLVER
@@ -607,7 +626,7 @@ class EmosStage2Runtime:
         module, original_group_discussion = self._install_assignment(assignment)
         idle_binding: PassiveIdleBinding | None = None
         contract_restore: Callable[[], None] | None = None
-        contract_failure: Stage2ContractViolation | None = None
+        contract_failure: Stage2ContractViolation | Stage2BudgetExceeded | None = None
         navigation_failure: NavigationPreparationFailure | None = None
         try:
             idle_binding = install_passive_idle_agents(
@@ -747,7 +766,7 @@ class EmosStage2Runtime:
                     )
                 if self._config.step_period_ms:
                     time.sleep(self._config.step_period_ms / 1_000)
-        except Stage2ContractViolation as error:
+        except (Stage2ContractViolation, Stage2BudgetExceeded) as error:
             contract_failure = error
         except NavigationPreparationFailure as error:
             navigation_failure = error
@@ -960,6 +979,9 @@ class EmosStage2Runtime:
         def committed_assignment(*args: Any, **kwargs: Any) -> dict[str, Any]:
             """Return Control's immutable assignment instead of rerunning EMOS Stage1."""
             del args, kwargs
+            if getattr(self._config, "stage2_budget", None) is not None:
+                for name, arguments in assignment.items():
+                    check_bootstrap_history(name, arguments.chat_history)
             return assignment
 
         multi_llm_policy.group_discussion = committed_assignment
@@ -1052,6 +1074,7 @@ class EmosStage2Runtime:
         feedback = Stage2ExecutionFeedback(
             contracts,
             record_feedback,
+            stage2_budget=getattr(self._config, "stage2_budget", None),
             completion=complete_relocation_action,
             completion_binding=completion_binding,
         )

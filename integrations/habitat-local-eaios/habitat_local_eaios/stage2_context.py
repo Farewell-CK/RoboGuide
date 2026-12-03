@@ -12,6 +12,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from .model import IntegrationError
@@ -21,6 +22,59 @@ _MISSING = object()
 MAX_RECENT_EXCHANGES = 8
 MAX_CONTEXT_BYTES = 131_072
 MAX_HISTORY_EXCHANGES = 16_384
+
+
+class Stage2BudgetExceeded(IntegrationError):
+    """Report an attempt-local budget stop before another model selection or dispatch."""
+
+    def __init__(self, agent_name: str, reason: str) -> None:
+        """Retain a stable failure code and the affected endpoint."""
+        self.agent_name = agent_name
+        self.reason = reason
+        super().__init__(f"{agent_name}: {reason}")
+
+
+@dataclass(frozen=True)
+class Stage2Budget:
+    """Deployment limits on model selections and consecutive non-progress outcomes."""
+
+    max_selections: int = 64
+    max_stalled_actions: int = 16
+
+    def __post_init__(self) -> None:
+        """Reject unbounded or ambiguous settings before starting the simulator."""
+        for limit in (self.max_selections, self.max_stalled_actions):
+            if type(limit) is not int or not 1 <= limit < MAX_HISTORY_EXCHANGES:
+                raise IntegrationError("Stage2 decision limits must be integers in 1..16383")
+
+
+@dataclass
+class Stage2AttemptBudget:
+    """Track one agent's selections and distinct admitted action outcomes."""
+
+    limits: Stage2Budget
+    selections: int = 0
+    last_sequence: int = 0
+    last_outcome: object = None
+    stalled_actions: int = 0
+
+    def before_selection(self, sequence: int, outcome: object) -> str | None:
+        """Charge every selection, counting an observed action only once across reselections."""
+        if sequence > self.last_sequence:
+            self.last_sequence = sequence
+            if outcome is None:
+                self.stalled_actions = 0
+            elif outcome == self.last_outcome:
+                self.stalled_actions += 1
+            else:
+                self.stalled_actions = 1
+            self.last_outcome = outcome
+        if self.stalled_actions >= self.limits.max_stalled_actions:
+            return "stage2_no_progress"
+        if self.selections >= self.limits.max_selections:
+            return "stage2_selection_budget_exhausted"
+        self.selections += 1
+        return None
 
 
 def context_declaration() -> dict[str, Any]:
@@ -54,6 +108,15 @@ def _message_bytes(message: Any) -> int:
         return len(json.dumps(value, ensure_ascii=True, allow_nan=False).encode("utf-8"))
     except (TypeError, ValueError, OverflowError) as error:
         raise IntegrationError("Stage2 context message cannot be serialized") from error
+
+
+def check_bootstrap_history(agent_name: str, history: list[list[Any]]) -> None:
+    """Refuse an oversized seed before native reinitialization can replay it outside agent.chat."""
+    if len(history) > 1 + MAX_RECENT_EXCHANGES or (
+        2 + sum(_message_bytes(message) + 2 for exchange in history for message in exchange)
+        > MAX_CONTEXT_BYTES
+    ):
+        raise Stage2BudgetExceeded(agent_name, "stage2_bootstrap_history_exhausted")
 
 
 def _complete_exchange(exchange: list[Any]) -> None:
