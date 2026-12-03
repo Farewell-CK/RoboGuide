@@ -13,6 +13,7 @@ from .navigation_dispatch import NavigationDispatchLifecycle, inspect_navigation
 from .observation_control import ObservationAcquisitionControl
 from .relocation_completion import RelocationCompletionBinding
 from .reset_completion import ResetCompletionBinding
+from .stage2_context import Stage2BudgetExceeded
 from .stage2_contract import (
     RelocationExecutionState,
     Stage2ActionAudit,
@@ -35,6 +36,7 @@ class LivePolicyBindings:
         """Prevalidate original wait skills, then replace only currently unassigned agents."""
         self.runtime, self.actor, self.assignment, self.step = runtime, actor, assignment, step
         self.originals: dict[int, Any] = {}
+        self.budget_failures: dict[int, Stage2BudgetExceeded] = {}
         self.restores: dict[int, Callable[[], None]] = {}
         self.feedbacks: dict[int, Stage2ExecutionFeedback] = {}
         self.contracts: dict[int, Stage2ExecutionContract] = {}
@@ -263,6 +265,10 @@ class LivePolicyBindings:
                     / f"stage2-agent-{agent}-{invocation.request_key()[:16]}.json"
                 ),
             )
+        except Stage2BudgetExceeded as error:
+            if error.agent_name != original.name:
+                raise
+            self.budget_failures[agent] = error
         except BaseException:
             for rollback in (guard, feedback.close):
                 try:
@@ -295,6 +301,23 @@ class LivePolicyBindings:
                 raise IntegrationError("native reinitialization disagrees with the bound attempt")
             original.initialized = True
 
+        if feedback.has_budget(original.name):
+            guarded_chat = original.chat
+            passive = PassiveIdleAgent(original.name)
+            passive.init_agent("", "", "Nothing to do")
+
+            def own_selection(observation: str) -> Any:
+                """Substitute the passive contribution only for this exhausted attempt."""
+                if agent not in self.budget_failures:
+                    try:
+                        return guarded_chat(observation)
+                    except Stage2BudgetExceeded as error:
+                        if error.agent_name != original.name:
+                            raise
+                        self.budget_failures[agent] = error
+                return passive.chat(observation)
+
+            original.chat = own_selection
         original.init_agent = existing_attempt_init
         self.feedbacks[agent] = feedback
         self.runtime._stage2_accounting_agents[f"agent_{agent}"] = original
@@ -319,6 +342,7 @@ class LivePolicyBindings:
         contract = self.contracts.get(agent)
         if contract is not None:
             self._retire_messages(agent, contract)
+        self.budget_failures.pop(agent, None)
         self.contracts.pop(agent, None)
         restore = self.restores.pop(agent, None)
         if restore is not None:

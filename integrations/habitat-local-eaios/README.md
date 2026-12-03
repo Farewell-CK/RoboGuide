@@ -692,3 +692,15 @@ the adapter does not schedule work or release Control resources. Versioned sessi
 terminal failures from undispatched slots. Dispatches accepted during closure without a child terminal
 remain explicit `unreported_dispatches`, with no invented physical outcome or verifier coverage.
 Official metrics and evidence publication still determine outcome availability and archival closure.
+
+
+In controlled Stage2 runs the current execution contract and active peer contracts are
+projected from the bound attempts into each selection. A peer contract expires when its
+attempt retires. Original peer chat is advisory and carries no independently verifiable
+lifetime or completion proof. The eight-exchange window retains whole recent exchanges.
+Planning measures the complete SDK messages array before sending it, including the system
+message and the new input. A new negative observation alone uses the total selection
+budget. The no-progress limit requires attributable measured stationarity; unchanged or
+alternating confirmed failed actions have a separate failure reason. In independent live
+mode an exhausted endpoint supplies the original passive wait for the joint step and
+closes its own attempt.

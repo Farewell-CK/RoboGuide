@@ -901,11 +901,26 @@ def _guard_agent(
         finally:
             _restore_attribute(model, "chat", previous_model_chat)
 
+    previous_init = vars(agent).get("init_agent", _MISSING)
+    init = getattr(agent, "init_agent", None)
+    guard_init = callable(init) and feedback is not None and feedback.has_budget(agent_name)
+    if guard_init:
+        from .stage2_bootstrap import bootstrap_scope
+
+        def guarded_init(*args: Any, **kwargs: Any) -> Any:
+            """Meter the original bootstrap without changing its messages or tools."""
+            assert callable(init)
+            with bootstrap_scope(agent_name, contract.as_dict(), record):
+                return init(*args, **kwargs)
+
+        agent.init_agent = guarded_init
     agent.chat = guarded_chat
 
     def restore() -> None:
         """Remove the execution-scoped instance hook."""
         _restore_attribute(agent, "chat", previous_chat)
+        if guard_init:
+            _restore_attribute(agent, "init_agent", previous_init)
 
     return restore
 

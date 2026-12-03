@@ -368,16 +368,12 @@ class Stage2ExecutionFeedback:
             content += "\n\nCommitted peer execution scope:\n" + json.dumps(
                 self.peer_execution_scope(agent_name), allow_nan=False, sort_keys=True
             )
-        outcome: object = None
+        outcome: tuple[Any, ...] | None = None
         if (
             pending is not None
             and pending.model is model
-            and pending.document["status"]
-            in {
-                "skill-budget-exhausted",
-                "high-level-interrupted",
-                "skill-exited-completion-unconfirmed",
-            }
+            and pending.document["status"] == "skill-budget-exhausted"
+            and pending.document.get("local_skill_completed") is False
         ):
             outcome = ("failed-action", pending.action, pending.document["status"])
         if self._observation_control is not None:
@@ -388,13 +384,22 @@ class Stage2ExecutionFeedback:
                 and pending.model is model
                 and pending.physical_steps > 0
                 and sample
+                and (
+                    outcome is None
+                    or pending.document.get("view_search_motion", {}).get("rotation_observed")
+                    is not None
+                )
                 and sample.get("condition_holds") is False
             ):
                 outcome = (
                     "observed-false",
-                    sample.get("sensor_uuid"),
-                    sample.get("arrival_condition_holds"),
-                    sample.get("detection_condition_holds"),
+                    (
+                        sample.get("sensor_uuid"),
+                        sample.get("arrival_condition_holds"),
+                        sample.get("detection_condition_holds"),
+                    ),
+                    sample["simulator_step"],
+                    pending.document.get("view_search_motion", {}).get("rotation_observed"),
                 )
             content += "\n\nCurrent operation observation:\n" + json.dumps(
                 document, allow_nan=False, sort_keys=True
@@ -402,6 +407,16 @@ class Stage2ExecutionFeedback:
             self._emit("operation-observation-input", document)
         budget = self._budgets.get(agent_name)
         if budget is not None:
+            content += "\n\nCurrent attempt constraints:\n" + json.dumps(
+                {
+                    "source": "committed-execution-contract",
+                    "valid_until": "attempt-retired",
+                    "contract": self._contracts[agent_name].as_dict(),
+                    "active_peers": self.peer_execution_scope(agent_name),
+                },
+                allow_nan=False,
+                sort_keys=True,
+            )
             reason = budget.before_selection(self._sequences.get(agent_name, 0), outcome)
             if reason:
                 self._emit(
@@ -412,12 +427,21 @@ class Stage2ExecutionFeedback:
                         "contract": self._contracts[agent_name].as_dict(),
                         "action_sequence": budget.last_sequence,
                         "selections": budget.selections,
+                        "negative_samples": budget.negative_samples,
+                        "repeated_failures": budget.failure_streak,
                         "stalled_actions": budget.stalled_actions,
                         "max_selections": budget.limits.max_selections,
                         "max_stalled_actions": budget.limits.max_stalled_actions,
                     },
                 )
-                raise Stage2BudgetExceeded(agent_name, reason)
+                raise Stage2BudgetExceeded(
+                    agent_name,
+                    reason,
+                    selections=budget.selections,
+                    stalled_actions=budget.stalled_actions,
+                    repeated_failures=budget.failure_streak,
+                    negative_samples=budget.negative_samples,
+                )
         return content
 
     def observation_pause_steps(self) -> int | None:
@@ -427,6 +451,10 @@ class Stage2ExecutionFeedback:
             if self._observation_control is not None
             else None
         )
+
+    def has_budget(self, name: str) -> bool:
+        """Identify controlled attempts opting into bootstrap and decision limits."""
+        return name in self._budgets
 
     def request_context(self, agent_name: str, model: Any) -> AbstractContextManager[None]:
         """Bound only an opted-in own model request while retaining complete raw history."""

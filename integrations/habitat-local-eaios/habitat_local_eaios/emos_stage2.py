@@ -382,84 +382,14 @@ class EmosStage2Runtime:
             }
             if spatial_arrival_enabled:
                 self._runtime["decode_navigation_action"] = continuous_vector_action_to_hab_dict
-            budget = getattr(self._config, "stage2_budget", None)
             self._write_json(
                 "local-how-profile.json",
-                {
-                    "schema_version": (
-                        "roboguide.habitat-local-how-profile/v0.8"
-                        if getattr(self._config, "relocation_completion_binding", False)
-                        else "roboguide.habitat-local-how-profile/v0.7"
-                        if goal_aware_arrival_enabled
-                        else "roboguide.habitat-local-how-profile/v0.6"
-                        if spatial_arrival_enabled
-                        else "roboguide.habitat-local-how-profile/v0.4"
-                        if step_aware_enabled
-                        else "roboguide.habitat-local-how-profile/v0.3"
-                        if getattr(self._config, "reset_route_geometry", False)
-                        else "roboguide.habitat-local-how-profile/v0.2"
-                    ),
-                    **(
-                        {
-                            "stage2_decision_budget": {
-                                "max_selections": budget.max_selections,
-                                "max_stalled_actions": budget.max_stalled_actions,
-                                "max_recent_exchanges": MAX_RECENT_EXCHANGES,
-                                "max_serialized_message_bytes": MAX_CONTEXT_BYTES,
-                            }
-                        }
-                        if budget is not None
-                        else {}
-                    ),
-                    "navigation_point_resolver": (
-                        GOAL_AWARE_POINT_RESOLVER
-                        if goal_aware_arrival_enabled
-                        else "official-any-at-agent-navmesh/v0.1"
-                        if goal_region_enabled
-                        else "original-emos-oracle"
-                    ),
-                    "official_success_authority": "habitat-pddl",
-                    "stage2_execution_feedback_profile": (
-                        BOUND_FEEDBACK_PROFILE
-                        if getattr(self._config, "relocation_completion_binding", False)
-                        else FEEDBACK_PROFILE
-                    ),
-                    **(
-                        {"relocation_completion_profile": COMPLETION_PROFILE}
-                        if getattr(self._config, "relocation_completion_binding", False)
-                        else {}
-                    ),
-                    "reset_route_support_enabled": bool(
-                        getattr(self._config, "reset_route_support", False)
-                    ),
-                    **(
-                        {"reset_route_geometry_enabled": True}
-                        if getattr(self._config, "reset_route_geometry", False)
-                        else {}
-                    ),
-                    **(
-                        {"navmesh_resolution_profile": STEP_AWARE_PROFILE}
-                        if step_aware_enabled
-                        else {}
-                    ),
-                    **(
-                        {
-                            "navigation_arrival_profile": (
-                                GOAL_AWARE_ARRIVAL_PROFILE
-                                if goal_aware_arrival_enabled
-                                else SPATIAL_ARRIVAL_PROFILE
-                            ),
-                            "navigation_preparation_profile": NAVIGATION_PREPARATION_PROFILE,
-                        }
-                        if spatial_arrival_enabled
-                        else {}
-                    ),
-                    **(
-                        {"reset_route_probe_policy": "conservative-stop-envelope/v0.1"}
-                        if goal_aware_arrival_enabled
-                        else {}
-                    ),
-                },
+                self._local_how_profile(
+                    goal_aware_arrival_enabled=goal_aware_arrival_enabled,
+                    goal_region_enabled=goal_region_enabled,
+                    spatial_arrival_enabled=spatial_arrival_enabled,
+                    step_aware_enabled=step_aware_enabled,
+                ),
             )
             self._write_json(
                 "runtime-source-manifest.json",
@@ -481,6 +411,88 @@ class EmosStage2Runtime:
         except Exception as error:
             self.close()
             raise IntegrationError(f"EMOS Stage2 initialization failed: {error}") from error
+
+    def _local_how_profile(
+        self,
+        *,
+        goal_aware_arrival_enabled: bool,
+        goal_region_enabled: bool,
+        spatial_arrival_enabled: bool,
+        step_aware_enabled: bool,
+    ) -> dict[str, Any]:
+        """Return the original deployment declaration written alongside execution evidence."""
+        budget = getattr(self._config, "stage2_budget", None)
+        return {
+            "schema_version": (
+                "roboguide.habitat-local-how-profile/v0.8"
+                if getattr(self._config, "relocation_completion_binding", False)
+                else "roboguide.habitat-local-how-profile/v0.7"
+                if goal_aware_arrival_enabled
+                else "roboguide.habitat-local-how-profile/v0.6"
+                if spatial_arrival_enabled
+                else "roboguide.habitat-local-how-profile/v0.4"
+                if step_aware_enabled
+                else "roboguide.habitat-local-how-profile/v0.3"
+                if getattr(self._config, "reset_route_geometry", False)
+                else "roboguide.habitat-local-how-profile/v0.2"
+            ),
+            **(
+                {
+                    "stage2_decision_budget": {
+                        "max_selections": budget.max_selections,
+                        "max_stalled_actions": budget.max_stalled_actions,
+                        "max_recent_exchanges": MAX_RECENT_EXCHANGES,
+                        "max_serialized_message_bytes": MAX_CONTEXT_BYTES,
+                    }
+                }
+                if budget is not None
+                else {}
+            ),
+            "navigation_point_resolver": (
+                GOAL_AWARE_POINT_RESOLVER
+                if goal_aware_arrival_enabled
+                else "official-any-at-agent-navmesh/v0.1"
+                if goal_region_enabled
+                else "original-emos-oracle"
+            ),
+            "official_success_authority": "habitat-pddl",
+            "stage2_execution_feedback_profile": (
+                BOUND_FEEDBACK_PROFILE
+                if getattr(self._config, "relocation_completion_binding", False)
+                else FEEDBACK_PROFILE
+            ),
+            **(
+                {"relocation_completion_profile": COMPLETION_PROFILE}
+                if getattr(self._config, "relocation_completion_binding", False)
+                else {}
+            ),
+            "reset_route_support_enabled": bool(
+                getattr(self._config, "reset_route_support", False)
+            ),
+            **(
+                {"reset_route_geometry_enabled": True}
+                if getattr(self._config, "reset_route_geometry", False)
+                else {}
+            ),
+            **({"navmesh_resolution_profile": STEP_AWARE_PROFILE} if step_aware_enabled else {}),
+            **(
+                {
+                    "navigation_arrival_profile": (
+                        GOAL_AWARE_ARRIVAL_PROFILE
+                        if goal_aware_arrival_enabled
+                        else SPATIAL_ARRIVAL_PROFILE
+                    ),
+                    "navigation_preparation_profile": NAVIGATION_PREPARATION_PROFILE,
+                }
+                if spatial_arrival_enabled
+                else {}
+            ),
+            **(
+                {"reset_route_probe_policy": "conservative-stop-envelope/v0.1"}
+                if goal_aware_arrival_enabled
+                else {}
+            ),
+        }
 
     def execute(
         self,

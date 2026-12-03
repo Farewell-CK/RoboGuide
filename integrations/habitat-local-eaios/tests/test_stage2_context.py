@@ -337,7 +337,10 @@ def test_default_budget_at_sdk_boundary(exchanges: int) -> None:
     assert messages(value) == original
 
 
-def test_stalled_observations_stop_before_provider_or_dispatch() -> None:
+@pytest.mark.parametrize("motion", [None, True, False])
+def test_negative_observations_without_motion_evidence_use_total_selection_budget(
+    motion: bool | None,
+) -> None:
     """Changing call IDs, tools and simulator clocks cannot renew the same negative reading."""
     from habitat_local_eaios.stage2_context import Stage2Budget, Stage2BudgetExceeded
     from habitat_local_eaios.stage2_contract import (
@@ -360,7 +363,7 @@ def test_stalled_observations_stop_before_provider_or_dispatch() -> None:
         {agent.name: contract},
         records.append,
         observation_control=control,
-        stage2_budget=Stage2Budget(max_stalled_actions=2),
+        stage2_budget=Stage2Budget(max_selections=2, max_stalled_actions=2),
     )
     restore = install_stage2_contract_guard(
         [agent], {agent.name: contract}, records.append, feedback=feedback, recovery_attempts=3
@@ -371,13 +374,20 @@ def test_stalled_observations_stop_before_provider_or_dispatch() -> None:
             model.selected_tool = action
             agent.chat("Current observation")
             feedback.physical_step()
+            pending = feedback._pending[agent.name]
+            # A high-level interruption alone does not establish an ineffective physical action.
+            pending.document["status"] = "high-level-interrupted"
+            if motion is not None:
+                pending.document["view_search_motion"] = {"rotation_observed": motion}
         control.update(_sample(control, 12, False))
-        with pytest.raises(Stage2BudgetExceeded, match="stage2_no_progress"):
+        reason = "stage2_no_progress" if motion is False else "stage2_selection_budget_exhausted"
+        with pytest.raises(Stage2BudgetExceeded, match=reason):
             agent.chat("Current observation")
         assert len(model.client.chat.completions.requests) == agent.dispatches == 2
-        assert records[-1]["reason"] == "stage2_no_progress"
+        assert records[-1]["reason"] == reason
         assert records[-1]["contract"] == contract.as_dict()
-        assert records[-1]["stalled_actions"] == 2
+        assert records[-1]["stalled_actions"] == (2 if motion is False else 0)
+        assert records[-1]["negative_samples"] == 2
     finally:
         restore()
         feedback.close()
@@ -404,10 +414,10 @@ def test_stall_counter_requires_distinct_consecutive_outcomes() -> None:
     failed = ("failed-action", {"name": "pick"}, "skill-budget-exhausted")
     assert budget.before_selection(1, failed) is None
     assert budget.before_selection(1, failed) is None
-    assert budget.stalled_actions == 1
+    assert budget.failure_streak == 1
     assert budget.before_selection(2, None) is None
     assert budget.before_selection(3, failed) is None
-    assert budget.before_selection(4, failed) == "stage2_no_progress"
+    assert budget.before_selection(4, failed) == "stage2_repeated_action_failure"
     assert budget.selections == 4
 
 
@@ -419,7 +429,9 @@ def test_formal_runner_keeps_original_policy(
     from habitat_local_eaios.stage2_context import Stage2Budget
 
     runner = _ROOT.parents[1] / "scenarios/e1-shared-world-episode-51/run-b1-roboguide.sh"
-    assert "--backend shared-emos-stage2 \\\n        --formal-b1-stage2" in runner.read_text()
+    assert "--backend shared-emos-stage2 \\\n        --formal-b1-stage2" in runner.read_text(
+        encoding="utf-8"
+    )
     argv = [
         "bridge",
         "--state-db",
@@ -440,3 +452,141 @@ def test_formal_runner_keeps_original_policy(
         _stage2_budget(_arguments())
     with pytest.raises(IntegrationError):
         Stage2Budget(max_stalled_actions=0)
+
+
+@pytest.mark.parametrize("motion", [True, False, None])
+def test_comparable_scan_progress_uses_observed_rotation(motion: bool | None) -> None:
+    """Only comparable, stationary scan outcomes trip the progress threshold."""
+    from habitat_local_eaios.stage2_context import Stage2AttemptBudget, Stage2Budget
+
+    budget = Stage2AttemptBudget(Stage2Budget())
+    for step in range(1, 17):
+        reason = budget.before_selection(
+            step, ("observed-false", ("vision", False, True), step, motion)
+        )
+        assert reason == ("stage2_no_progress" if step == 16 and motion is False else None)
+    assert budget.negative_samples == 16
+
+
+def test_two_action_failure_cycle_counts_distinct_receipts() -> None:
+    """Alternating failure identities trip the fuse despite changing call arguments."""
+    from habitat_local_eaios.stage2_context import Stage2AttemptBudget, Stage2Budget
+
+    budget = Stage2AttemptBudget(Stage2Budget(max_stalled_actions=6))
+    for step in range(1, 7):
+        outcome = (
+            "failed-action",
+            {"name": ("navigate", "pick")[step % 2], "noise": step},
+            "failed",
+        )
+        assert budget.before_selection(step, outcome) == (
+            "stage2_repeated_action_failure" if step == 6 else None
+        )
+        if step < 6:
+            assert budget.before_selection(step, outcome) is None
+        assert budget.failure_streak == step
+
+
+@pytest.mark.parametrize("extra", [-1, 0, 1])
+def test_complete_unicode_message_array_at_byte_limit(extra: int) -> None:
+    """Compare the bounded count to the entire serialized Unicode array."""
+    value = model(0)
+    current = value.chat_history[-1][0]
+    current["content"] = '汉😀"\\\n'
+    size = len(json.dumps(messages(value), ensure_ascii=True).encode())
+    current["content"] += "x" * (MAX_CONTEXT_BYTES - size + extra)
+    assert len(json.dumps(messages(value), ensure_ascii=True).encode()) == MAX_CONTEXT_BYTES + extra
+    if extra > 0:
+        with pytest.raises(IntegrationError, match="exceeds"):
+            bounded_messages(value, messages(value))
+    else:
+        selected, trace = bounded_messages(value, messages(value))
+        assert selected == messages(value)
+        assert trace["serialized_message_bytes_upper_bound"] == MAX_CONTEXT_BYTES + extra
+
+
+def test_bootstrap_checks_actual_messages_before_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Oversized planning input fails even with an empty seed and a fresh client."""
+    from habitat_local_eaios import stage2_bootstrap
+    from habitat_local_eaios.stage2_context import Stage2Budget, Stage2BudgetExceeded
+    from habitat_local_eaios.stage2_contract import install_stage2_contract_guard
+    from habitat_local_eaios.stage2_feedback import Stage2ExecutionFeedback
+    from test_stage2_feedback import _contract
+
+    calls: list[Any] = []
+    rows: list[dict[str, Any]] = []
+
+    class Resource:
+        def create(self, *, messages: list[Any]) -> None:
+            """Record requests which reached the offline provider."""
+            calls.append(messages)
+
+    class BootstrapAgent:
+        name = "agent_0"
+
+        def init_agent(self, task: str, seed: list[Any]) -> None:
+            """Construct a new SDK resource and send the complete planning request."""
+            Resource().create(
+                messages=[
+                    {"role": "system", "content": "plan"},
+                    *seed,
+                    {"role": "user", "content": task},
+                ]
+            )
+
+        def chat(self, _: str) -> None:
+            """Reject unintended entry into action selection."""
+            raise AssertionError("selection was not requested")
+
+    monkeypatch.setattr(stage2_bootstrap, "_resource_type", lambda: Resource)
+    original = Resource.create
+    agent, contracts = BootstrapAgent(), {"agent_0": _contract()}
+    feedback = Stage2ExecutionFeedback(contracts, rows.append, stage2_budget=Stage2Budget())
+    restore = install_stage2_contract_guard([agent], contracts, rows.append, feedback=feedback)
+    try:
+        for _ in range(3):
+            agent.init_agent("short", [])
+        with pytest.raises(Stage2BudgetExceeded, match="bootstrap_context"):
+            agent.init_agent("测" * MAX_CONTEXT_BYTES, [])
+        assert len(calls) == 3 and rows[-1]["phase"] == "bootstrap"
+        assert rows[-1]["serialized_message_bytes"] > MAX_CONTEXT_BYTES
+        assert rows[-1]["contract"] == contracts["agent_0"].as_dict()
+    finally:
+        restore()
+        feedback.close()
+    assert Resource.create is original
+
+
+def test_current_attempt_projection_survives_clipping_and_retires_with_peer() -> None:
+    """Only active peer contracts can outlive the advisory chat exchange in which they appeared."""
+    from habitat_local_eaios.stage2_context import Stage2Budget
+    from habitat_local_eaios.stage2_feedback import Stage2ExecutionFeedback
+    from test_stage2_feedback import _contract
+
+    own, peer = _contract("owner-original"), _contract("peer-original")
+    active = {"agent_0": own, "agent_1": peer}
+    feedback = Stage2ExecutionFeedback(
+        {"agent_0": own},
+        lambda _: None,
+        stage2_budget=Stage2Budget(),
+        peer_contracts=lambda: active,
+    )
+    for alive in (True, False):
+        if not alive:
+            del active["agent_1"]
+        value = model(20)
+        value.chat_history[2][0]["content"] = "retired advisory from chat"
+        value.chat_history[-1][0]["content"] = feedback.before_call("agent_0", value, "observe")
+        selected, info = bounded_messages(value, messages(value))
+        current = selected[-1]["content"].split("Current attempt constraints:\n")[-1]
+        authority = json.loads(current)
+        assert authority["contract"] == own.as_dict()
+        assert authority["valid_until"] == "attempt-retired"
+        identities = [
+            item["canonical_contract"]["invocation_digest"]
+            for item in authority["active_peers"]["peers"]
+        ]
+        assert identities == ([peer.invocation_digest] if alive else [])
+        assert peer.invocation_digest != own.invocation_digest
+        assert info["omitted_complete_exchanges"] > 0
+        assert "retired advisory" not in json.dumps(selected)

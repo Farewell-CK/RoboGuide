@@ -726,13 +726,20 @@ class LiveEmosStage2Runtime(SharedEmosStage2Runtime):
                         if current_feedback is not None
                         else None
                     )
+                    budget_error = bindings.budget_failures.get(agent)
+                    if budget_error is not None:
+                        terminal_failure = dict(
+                            budget_error.evidence, failure_basis=budget_error.reason
+                        )
                     if terminal_failure is not None:
                         self._best_effort_write_json(
                             "live-world-failure.json",
                             {
                                 "schema_version": "roboguide.live-world-failure/v0.1",
                                 "failure_owner": "SUT_SYSTEM",
-                                "failure_stage": "stage2_local_skill",
+                                "failure_stage": "stage2_budget"
+                                if budget_error
+                                else "stage2_local_skill",
                                 "failure_basis": terminal_failure.get("failure_basis"),
                                 "invocation": invocation.as_dict(),
                                 "local_failure": terminal_failure,
@@ -743,7 +750,9 @@ class LiveEmosStage2Runtime(SharedEmosStage2Runtime):
                         )
                         outcome = self._pair_outcome(
                             "FAILED",
-                            "original Stage2 skill requested episode termination",
+                            budget_error.reason
+                            if budget_error
+                            else "original Stage2 skill requested episode termination",
                             invocation,
                             str(environment.current_episode.scene_id),
                             steps,
@@ -752,7 +761,9 @@ class LiveEmosStage2Runtime(SharedEmosStage2Runtime):
                             sequence,
                             local_skill_completed=False,
                             episode_terminated=bool(done or environment.episode_over),
-                            terminal_basis="original-skill-bad-terminate",
+                            terminal_basis=budget_error.reason
+                            if budget_error
+                            else "original-skill-bad-terminate",
                         )
                         completed(agent, ledger.finish(agent, failed=True), outcome)
                         latest[agent] = outcome
