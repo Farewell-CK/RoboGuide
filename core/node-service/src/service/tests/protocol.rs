@@ -378,7 +378,7 @@ fn inbound_liveness_timeout_respects_welcome_lease_and_floor() {
 }
 
 /// Reads the next frame or fails rather than hanging on a missed pump notification.
-async fn next_wire(rx: &mut mpsc::Receiver<NodeMessage>) -> NodePayload {
+pub(super) async fn next_wire(rx: &mut mpsc::Receiver<NodeMessage>) -> NodePayload {
     tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("wire pump woke")
@@ -500,6 +500,7 @@ async fn backpressured_heartbeats_yield_to_reliable_facts_in_sequence() {
         state.clone(),
         sequence.clone(),
         Arc::new(std::sync::Mutex::new(Some(registered.session_id.clone()))),
+        Arc::default(),
     );
 
     for sample in 1..=64 {
@@ -709,6 +710,7 @@ async fn heartbeat_rechecks_reliable_queue_under_sequence_lock() {
         Arc::default(),
         sequence.clone(),
         Arc::new(std::sync::Mutex::new(Some("session".into()))),
+        Arc::default(),
     );
     tokio::task::yield_now().await;
     let mut guard = sequence.lock().await;

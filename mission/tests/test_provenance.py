@@ -79,7 +79,9 @@ def test_actual_transport_model_is_retained_separately_from_requested_model() ->
     assert current_trace("request") is None
 
 
-@pytest.mark.parametrize("case", ("complete", "header-timeout", "body-timeout", "http-error"))
+@pytest.mark.parametrize(
+    "case", ("complete", "header-timeout", "body-timeout", "http-error", "invalid-status")
+)
 def test_provider_http_phases_survive_request_sql_round_trip(tmp_path: Path, case: str) -> None:
     """Prove one wire POST per draft and preserve the received HTTP metadata on failure."""
     posted: list[object] = []
@@ -100,7 +102,7 @@ def test_provider_http_phases_survive_request_sql_round_trip(tmp_path: Path, cas
                 release.wait(5)
                 return
             raw = json.dumps(reply).encode("utf-8")
-            self.send_response(429 if case == "http-error" else 200)
+            self.send_response({"http-error": 429, "invalid-status": 600}.get(case, 200))
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("X-Request-Id", "observed-http-request")
             self.send_header("Set-Cookie", "not-transport-evidence")
@@ -114,6 +116,7 @@ def test_provider_http_phases_survive_request_sql_round_trip(tmp_path: Path, cas
         settings = _local_settings()
         settings = replace(
             settings,
+            llm=replace(settings.llm, max_http_retries=0),
             provider=replace(settings.provider, base_url=f"http://127.0.0.1:{server.server_port}"),
         )
         client = _ResponsesClient(settings, {"OPENAI_API_KEY": "fixture-credential"})
@@ -178,6 +181,7 @@ def test_provider_http_phases_survive_request_sql_round_trip(tmp_path: Path, cas
             "header-timeout": "awaiting_headers",
             "body-timeout": "reading_body",
             "http-error": "http_status",
+            "invalid-status": "http_status",
         }[case]
     )
     if case == "header-timeout":
@@ -187,8 +191,10 @@ def test_provider_http_phases_survive_request_sql_round_trip(tmp_path: Path, cas
     else:
         assert isinstance(timing["headers_received_ms"], int)
         assert timing["upstream_request_id"] == "observed-http-request"
-        assert timing["http_status_code"] == (429 if case == "http-error" else 200)
-    if case in {"complete", "http-error"}:
+        assert timing["http_status_code"] == {"http-error": 429, "invalid-status": None}.get(
+            case, 200
+        )
+    if case in {"complete", "http-error", "invalid-status"}:
         assert isinstance(timing["body_read_ms"], int)
     else:
         assert timing["body_read_ms"] is None

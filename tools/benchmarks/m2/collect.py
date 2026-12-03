@@ -34,11 +34,25 @@ def main():
     if output("git", "status", "--porcelain", "--untracked-files=normal"):
         parser.error("a clean benchmark checkout is required to identify the measured source")
     sha = output("git", "rev-parse", "HEAD")
-    subprocess.run(
-        ["cargo", "build", "--locked", "--release", "-p", "orchestration", "--example", "m2"],
-        check=True,
+    build = output(
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "orchestration",
+        "--example",
+        "m2",
+        "--message-format=json-render-diagnostics",
     )
-    binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/m2"
+    (binary,) = (
+        Path(event["executable"])
+        for event in map(json.loads, build.splitlines())
+        if event["reason"] == "compiler-artifact"
+        and event["target"]["name"] == "m2"
+        and "example" in event["target"]["kind"]
+        and event.get("executable")
+    )
     raw = args.destination.resolve() / "raw"
     raw.mkdir(parents=True, exist_ok=False)
     manifest = {

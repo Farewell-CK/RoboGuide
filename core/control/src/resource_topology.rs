@@ -90,25 +90,25 @@ impl ControlPlane {
     pub(crate) fn validate_topology_registration(
         &self,
         registration: &NodeRegistration,
-    ) -> Result<(), ControlError> {
+    ) -> Result<(), String> {
         let Some(registry) = &self.resource_topology_registry else {
             return Ok(());
         };
         for resource in registration.resources() {
             if resource.kind() == ResourceKind::Compute {
                 if registry.entry(resource.id()).is_some() {
-                    return Err(ControlError::InvalidProposal(
+                    return Err(
                         "Compute resource cannot hide spatial/calendar interpretation".into(),
-                    ));
+                    );
                 }
                 continue;
             }
             if registry.entry(resource.id()).is_none_or(|entry| {
                 &entry.node_id != registration.node_id() || entry.kind != resource.kind()
             }) {
-                return Err(ControlError::InvalidProposal(
+                return Err(
                     "Space/Time declaration lacks exact current deployment topology".into(),
-                ));
+                );
             }
         }
         for held in self
@@ -121,9 +121,7 @@ impl ControlPlane {
                     resource.id() == &held.entry.resource_id && resource.kind() == held.entry.kind
                 })
             {
-                return Err(ControlError::InvalidProposal(
-                    "registration removed an original spatial/calendar resource".into(),
-                ));
+                return Err("registration removed an original spatial/calendar resource".into());
             }
         }
         Ok(())
@@ -164,7 +162,8 @@ impl ControlPlane {
             let node = state
                 .node(assignment.node_id())
                 .ok_or_else(|| ControlError::UnknownNode(assignment.node_id().clone()))?;
-            self.validate_topology_registration(node.registration())?;
+            self.validate_topology_registration(node.registration())
+                .map_err(ControlError::InvalidProposal)?;
             for id in assignment.resource_ids() {
                 let Some(entry) = registry.entry(id) else {
                     continue;

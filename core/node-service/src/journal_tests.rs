@@ -907,7 +907,25 @@ fn terminal_execution_replays_after_restart() {
     assert_eq!(records[0].status(), JournalStatus::Completed);
     assert_eq!(records[0].reason(), "arrived");
     assert_eq!(records[0].spec(), &identity);
+    // An Ack must cover the exact durable sequence and terminal phase.
+    reopened
+        .acknowledge_terminal("execution-a", 2, JournalStatus::Completed)
+        .unwrap();
+    reopened
+        .acknowledge_terminal("execution-a", 3, JournalStatus::Failed)
+        .unwrap();
+    assert_eq!(reopened.replay_records().unwrap(), records);
+    reopened
+        .acknowledge_terminal("execution-a", 3, JournalStatus::Completed)
+        .unwrap();
     drop(reopened);
+    let delivered = ExecutionJournal::open(&path).unwrap();
+    assert!(delivered.replay_records().unwrap().is_empty());
+    assert_eq!(delivered.terminal_records().unwrap(), records);
+    assert!(
+        matches!(delivered.prepare_dispatch("execution-a", &identity).unwrap(), PrepareDispatch::Existing(row) if row == records[0])
+    );
+    drop(delivered);
     drop(directory);
 }
 

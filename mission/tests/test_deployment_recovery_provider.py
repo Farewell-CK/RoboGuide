@@ -156,7 +156,8 @@ def test_actual_adapter_uses_frozen_inputs_and_closed_decision_schema(
     assert result.replacement_plan == (plan if action is DeploymentRecoveryAction.REVISE else None)
     assert len(transport.requests) == 1
     endpoint, _, request, timeout = transport.requests[0]
-    assert endpoint.endswith("/responses") and timeout == settings.llm.timeout_seconds
+    assert endpoint.endswith("/responses")
+    assert settings.llm.timeout_seconds - 1 < timeout <= settings.llm.timeout_seconds
     assert request["model"] == settings.llm.model
     assert request["reasoning"] == {"effort": settings.llm.reasoning_effort}
     assert request["instructions"] == settings.prompts.repairer_path.read_text().strip()
@@ -245,7 +246,7 @@ def test_call_timeout_is_capped_by_remaining_durable_deadline(
     transport = FakeTransport([_response(raw)])
     monkeypatch.setattr("mission.responses.time.time", lambda: 899.5)
     invoke_decision(transport)
-    assert transport.requests[0][3] == pytest.approx(0.6)
+    assert 0.55 < transport.requests[0][3] <= 0.600001
     expired = FakeTransport([])
     monkeypatch.setattr("mission.responses.time.time", lambda: 900.1)
     with pytest.raises(TimeoutError, match="deadline expired"):

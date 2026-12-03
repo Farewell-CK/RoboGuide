@@ -42,21 +42,7 @@ impl ApplicationSession<'_> {
             queue_ticket,
         } = received;
         drop(queue_ticket);
-        let sequence = match &message.message {
-            Some(NodePayload::Heartbeat(value)) => value.sequence,
-            Some(NodePayload::RegistrationUpdate(value)) => value.sequence,
-            Some(NodePayload::StateObservationBatch(value)) => value.sequence,
-            Some(NodePayload::PeerChannelReadiness(value)) => value.sequence,
-            Some(NodePayload::CommandReceipt(value)) => value.sequence,
-            Some(NodePayload::MemoryImportReceipt(value)) => value.sequence,
-            Some(NodePayload::MemoryImportQueryReceipt(value)) => value.sequence,
-            Some(NodePayload::MemoryControlReceipt(value)) => value.sequence,
-            Some(NodePayload::MemoryUseReceipt(value)) => value.sequence,
-            Some(NodePayload::MemoryUseQueryReceipt(value)) => value.sequence,
-            Some(NodePayload::ExecutionEvent(value)) => value.sequence,
-            Some(NodePayload::ExecutionSnapshot(value)) => value.last_sequence,
-            _ => 0,
-        };
+        let sequence = message.acknowledgement_sequence();
         let acceptance = submit_received_fact(
             self.events,
             GrpcNodeEvent::NodeMessage {
