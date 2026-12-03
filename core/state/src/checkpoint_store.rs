@@ -47,9 +47,9 @@ pub(super) struct StoredCheckpoint {
     revision: u64,
     /// Revision of the retained complete baseline.
     base_revision: u64,
-    /// Digest binding the retained baseline to schema, event tail and revision.
+    /// Digest binding the retained baseline to schema, event tail and revision; populated only when `chain` is `true`.
     base_digest: String,
-    /// Exact digest of the cached current result; it is computed once and never inferred from a fingerprint.
+    /// Exact digest of the cached current result; populated only when `chain` is `true`, computed once and never inferred from a fingerprint.
     digest: String,
     /// Actual baseline bytes used to bound cumulative delta work.
     base_bytes: usize,
@@ -421,6 +421,11 @@ pub(super) fn write(
     };
     if let (Some(previous), Some(encoded)) = (previous, delta) {
         let (previous_digest, base_digest) = if previous.chain {
+            if previous.digest.is_empty() || previous.base_digest.is_empty() {
+                return Err(SqliteEventLogError::Codec(
+                    "cached checkpoint chain lacks required digests".into(),
+                ));
+            }
             (previous.digest.clone(), previous.base_digest.clone())
         } else {
             let plain_digest = digest(

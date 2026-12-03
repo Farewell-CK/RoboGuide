@@ -63,25 +63,126 @@ fn incremental_checkpoint_round_trip_and_readonly_inspection() {
 fn plain_read_defers_digest_until_first_delta() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.sqlite3");
+    let first = snapshot(0);
+    let next = snapshot(1);
     let log = SqliteEventLog::open(&path).unwrap();
-    save(&log, "checkpoint/v1", &snapshot(0));
+    save(&log, "checkpoint/v1", &first);
     drop(log);
 
     let sql = Connection::open(&path).unwrap();
     let plain = read(&sql).unwrap().unwrap();
-    assert!(plain.digest.is_empty() && plain.base_digest.is_empty());
+    assert!(!plain.chain && plain.digest.is_empty() && plain.base_digest.is_empty());
+
+    // A rolled-back promotion through the public batch API must leave plain storage untouched.
+    let incremental =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    incremental.begin_batch().unwrap();
+    incremental.save_checkpoint("checkpoint/v1", &next).unwrap();
+    assert!(incremental.checkpoint_write_stats().unwrap().delta);
+    incremental.rollback_batch().unwrap();
+    drop(incremental);
+
+    let inspect_after_rollback = Connection::open(&path).unwrap();
+    let restored_plain = read(&inspect_after_rollback).unwrap().unwrap();
+    assert!(!restored_plain.chain);
+    assert_eq!(restored_plain.snapshot.schema, "checkpoint/v1");
+    assert_eq!(restored_plain.snapshot.event_sequence, 0);
+    assert_eq!(restored_plain.snapshot.checkpoint_json, first);
+    assert_eq!(
+        inspect_after_rollback
+            .query_row("SELECT COUNT(*) FROM controller_checkpoint_head", [], |r| r
+                .get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        inspect_after_rollback
+            .query_row(
+                "SELECT COUNT(*) FROM controller_checkpoint_deltas",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+        0
+    );
+
+    // Committing the promotion binds exact baseline and head digests verifiable on cold read.
+    let incremental =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    assert!(save(&incremental, "checkpoint/v1", &next).delta);
+    drop(incremental);
+
+    let cold = Connection::open(&path).unwrap();
+    let promoted = read(&cold).unwrap().unwrap();
+    assert!(promoted.chain);
+    assert_eq!(promoted.snapshot.checkpoint_json, next);
+    assert_eq!(
+        promoted.base_digest,
+        digest("checkpoint/v1", 0, 0, first.as_bytes())
+    );
+    assert_eq!(
+        promoted.digest,
+        digest("checkpoint/v1", 0, 1, next.as_bytes())
+    );
+}
+
+/// A warm plain write cache entry promotes directly to a verified delta chain and rejects empty chain digests.
+#[test]
+fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.sqlite3");
+    let log = SqliteEventLog::open(&path).unwrap();
+    drop(log);
+
+    let first = snapshot(0);
     let next = snapshot(1);
-    let chain = write(
-        &sql,
-        Some(&plain),
+    let mut sql = Connection::open(&path).unwrap();
+    let tx = sql.transaction().unwrap();
+    let warm_plain = write(
+        &tx,
+        None,
+        CheckpointStoragePolicy::Full,
+        "checkpoint/v1",
+        &first,
+        0,
+    )
+    .unwrap();
+    assert!(!warm_plain.chain && warm_plain.digest.is_empty() && warm_plain.base_digest.is_empty());
+    let promoted = write(
+        &tx,
+        Some(&warm_plain),
         CheckpointStoragePolicy::Incremental,
         "checkpoint/v1",
         &next,
         0,
     )
     .unwrap();
-    assert!(chain.write_stats.delta);
-    assert_eq!(read(&sql).unwrap().unwrap().snapshot.checkpoint_json, next);
+    tx.commit().unwrap();
+
+    assert!(promoted.chain && promoted.write_stats.delta);
+    let cold = read(&Connection::open(&path).unwrap()).unwrap().unwrap();
+    assert_eq!(cold.snapshot.checkpoint_json, next);
+    assert_eq!(
+        cold.base_digest,
+        digest("checkpoint/v1", 0, 0, first.as_bytes())
+    );
+    assert_eq!(cold.digest, digest("checkpoint/v1", 0, 1, next.as_bytes()));
+
+    let mut broken_chain = promoted;
+    broken_chain.digest.clear();
+    let err = write(
+        &sql,
+        Some(&broken_chain),
+        CheckpointStoragePolicy::Incremental,
+        "checkpoint/v1",
+        &snapshot(2),
+        0,
+    )
+    .err()
+    .expect("chain append with empty cached digest must fail");
+    assert!(err.to_string().contains("lacks required digests"));
 }
 
 /// A legacy full checkpoint migrates inside its first delta transaction, including unchanged event tails.
