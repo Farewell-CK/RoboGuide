@@ -225,6 +225,7 @@ class LivePolicyBindings:
                     else None
                 ),
                 bounded_model_context=lifecycle,
+                stage2_budget=getattr(self.runtime._config, "stage2_budget", None),
             )
         except BaseException:
             if scan is not None:

@@ -27,6 +27,7 @@ from habitat_local_eaios.stage2_contract import (  # noqa: E402
     install_stage2_contract_guard,
 )
 from habitat_local_eaios.stage2_feedback import Stage2ExecutionFeedback  # noqa: E402
+from test_stage2_context import Client, messages  # noqa: E402
 
 
 def _request(**parameters: Any) -> dict[str, Any]:
@@ -169,6 +170,8 @@ class _FakeModel:
 
     def __init__(self, response: Any) -> None:
         """Create an offline model with original EMOS-like relocation tools."""
+        self.system_message = {"role": "system", "content": "Committed task"}
+        self.client = SimpleNamespace(chat=SimpleNamespace(completions=Client()))
         self.response = response
         self.planning_stage = False
         self.code_execution = False
@@ -208,14 +211,14 @@ class _FakeModel:
 
     def chat(self, content: str, crab_planning: bool = False) -> Any:
         """Emit one raw tool call and record the schema seen by the provider."""
-        del content
         self.offered_actions = deepcopy(self.actions)
         if crab_planning:
             return "planning"
         name, arguments = self.response
-        self.chat_history.append(
+        self.chat_history.append([{"role": "user", "content": content}])
+        self.client.chat.completions.create(messages=messages(self), tools=self.actions)
+        self.chat_history[-1].extend(
             [
-                {"role": "user", "content": "observation"},
                 {
                     "role": "assistant",
                     "tool_calls": [

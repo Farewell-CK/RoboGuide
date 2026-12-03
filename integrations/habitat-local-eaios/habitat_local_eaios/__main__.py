@@ -19,6 +19,7 @@ from .shared_world import (
     SharedWorldCoordinator,
 )
 from .spatial_feasibility import load_spatial_profile_snapshot
+from .stage2_context import Stage2Budget
 from .store import ExecutionStore
 
 _BACKENDS = ("direct-oracle", "emos-crabagent", "shared-emos-stage2")
@@ -55,6 +56,15 @@ def _arguments() -> argparse.Namespace:
         type=int,
         default=None,
         help="simulator seed forwarded as habitat.seed; None keeps the config default",
+    )
+    parser.add_argument("--stage2-max-selections", type=int, default=Stage2Budget.max_selections)
+    parser.add_argument(
+        "--stage2-max-stalled-actions", type=int, default=Stage2Budget.max_stalled_actions
+    )
+    parser.add_argument(
+        "--formal-b1-stage2",
+        action="store_true",
+        help="use the frozen deployment's original working context and simulator step budgets",
     )
     parser.add_argument("--max-steps", type=int, default=1000)
     parser.add_argument("--step-period-ms", type=int, default=20)
@@ -207,6 +217,16 @@ def _arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _stage2_budget(arguments: argparse.Namespace) -> Stage2Budget | None:
+    """Keep the formal runner's frozen policy separate from configurable controlled runs."""
+    limits = Stage2Budget(arguments.stage2_max_selections, arguments.stage2_max_stalled_actions)
+    if arguments.formal_b1_stage2:
+        if limits != Stage2Budget():
+            raise SystemExit("Formal B1 requires its frozen Stage2 limits")
+        return None
+    return limits
+
+
 def _run_shared_world(arguments: argparse.Namespace) -> None:
     """Serve two Node endpoints over exactly one shared Habitat world."""
     if arguments.endpoint_registry is None and (
@@ -226,6 +246,7 @@ def _run_shared_world(arguments: argparse.Namespace) -> None:
     if arguments.endpoint_registry is None and arguments.agent_id == arguments.agent_b_id:
         raise SystemExit("shared-world endpoints must map to distinct Habitat agents")
     config = CrabAgentBackendConfig(
+        stage2_budget=_stage2_budget(arguments),
         config_path=arguments.habitat_config,
         episode_id=arguments.episode_id,
         agent_id=arguments.agent_id,
@@ -389,6 +410,7 @@ def main() -> None:
     if arguments.backend == "emos-crabagent":
         config: HabitatBackendConfig = CrabAgentBackendConfig(
             **common,
+            stage2_budget=_stage2_budget(arguments),
             subtask_mode=arguments.subtask_mode,
             evidence_dir=arguments.evidence_dir,
             run_id=arguments.run_id,

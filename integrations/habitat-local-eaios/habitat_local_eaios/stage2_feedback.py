@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .model import IntegrationError
+from .stage2_context import Stage2AttemptBudget, Stage2Budget, Stage2BudgetExceeded
 from .view_recovery import ObservationRecoveryUnavailable, ViewpointSearchMiss
 
 if TYPE_CHECKING:
@@ -182,6 +183,7 @@ class Stage2ExecutionFeedback:
         preparation_reselection: bool = False,
         reset_completion: ResetCompletionBinding | None = None,
         bounded_model_context: bool = False,
+        stage2_budget: Stage2Budget | None = None,
     ) -> None:
         """Freeze own contracts, optionally reading a deployment-owned active-peer projection."""
         self._contracts = dict(contracts)
@@ -193,7 +195,12 @@ class Stage2ExecutionFeedback:
         self._navigation_dispatch = navigation_dispatch
         self._view_scan = view_scan
         self._reset_completion = reset_completion
-        self._bounded_model_context = bounded_model_context
+        self._bounded_model_context = bounded_model_context or stage2_budget is not None
+        self._budgets = (
+            {name: Stage2AttemptBudget(stage2_budget) for name in contracts}
+            if stage2_budget is not None
+            else {}
+        )
         if type(bounded_model_context) is not bool or (
             reset_completion is not None
             and (
@@ -361,12 +368,56 @@ class Stage2ExecutionFeedback:
             content += "\n\nCommitted peer execution scope:\n" + json.dumps(
                 self.peer_execution_scope(agent_name), allow_nan=False, sort_keys=True
             )
+        outcome: object = None
+        if (
+            pending is not None
+            and pending.model is model
+            and pending.document["status"]
+            in {
+                "skill-budget-exhausted",
+                "high-level-interrupted",
+                "skill-exited-completion-unconfirmed",
+            }
+        ):
+            outcome = ("failed-action", pending.action, pending.document["status"])
         if self._observation_control is not None:
             document = self._observation_control.snapshot()
+            sample = document["sample"]
+            if (
+                pending is not None
+                and pending.model is model
+                and pending.physical_steps > 0
+                and sample
+                and sample.get("condition_holds") is False
+            ):
+                outcome = (
+                    "observed-false",
+                    sample.get("sensor_uuid"),
+                    sample.get("arrival_condition_holds"),
+                    sample.get("detection_condition_holds"),
+                )
             content += "\n\nCurrent operation observation:\n" + json.dumps(
                 document, allow_nan=False, sort_keys=True
             )
             self._emit("operation-observation-input", document)
+        budget = self._budgets.get(agent_name)
+        if budget is not None:
+            reason = budget.before_selection(self._sequences.get(agent_name, 0), outcome)
+            if reason:
+                self._emit(
+                    "model-budget-exhausted",
+                    {
+                        "reason": reason,
+                        "agent_name": agent_name,
+                        "contract": self._contracts[agent_name].as_dict(),
+                        "action_sequence": budget.last_sequence,
+                        "selections": budget.selections,
+                        "stalled_actions": budget.stalled_actions,
+                        "max_selections": budget.limits.max_selections,
+                        "max_stalled_actions": budget.limits.max_stalled_actions,
+                    },
+                )
+                raise Stage2BudgetExceeded(agent_name, reason)
         return content
 
     def observation_pause_steps(self) -> int | None:

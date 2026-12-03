@@ -310,3 +310,133 @@ def test_production_guard_binds_the_original_response_after_context_selection() 
     finally:
         restore()
         feedback.close()
+
+
+@pytest.mark.parametrize("exchanges", [0, 1, 363])
+def test_default_budget_at_sdk_boundary(exchanges: int) -> None:
+    """Exercise the new default with a short request and the historical peak message shape."""
+    from habitat_local_eaios.crabagent_backend import CrabAgentBackendConfig
+    from habitat_local_eaios.stage2_feedback import Stage2ExecutionFeedback
+    from test_stage2_feedback import _contract
+
+    config = CrabAgentBackendConfig(Path("unused"), "59", 0, 10, 0)
+    assert config.stage2_budget is not None
+    feedback = Stage2ExecutionFeedback(
+        {"agent_0": _contract()}, lambda row: None, stage2_budget=config.stage2_budget
+    )
+    value = model(exchanges)
+    original = messages(value)
+    with feedback.request_context("agent_0", value):
+        value.client.chat.completions.create(messages=original, tools=["unchanged"])
+    sent = value.client.chat.completions.requests[0]["messages"]
+    if exchanges < 2:
+        assert sent == original
+    else:
+        assert len(sent) == 28 and len(original) == 1093
+    assert sent[:3] == original[:3] and sent[-1] == original[-1]
+    assert messages(value) == original
+
+
+def test_stalled_observations_stop_before_provider_or_dispatch() -> None:
+    """Changing call IDs, tools and simulator clocks cannot renew the same negative reading."""
+    from habitat_local_eaios.stage2_context import Stage2Budget, Stage2BudgetExceeded
+    from habitat_local_eaios.stage2_contract import (
+        Stage2ExecutionContract,
+        install_stage2_contract_guard,
+    )
+    from habitat_local_eaios.stage2_feedback import Stage2ExecutionFeedback
+    from test_live_world import Agent
+    from test_observation_control import _control, _sample
+    from test_shared_world import ContractModel
+
+    control = _control()
+    contract = Stage2ExecutionContract.for_invocation(control.invocation)
+    model = ContractModel("marker:north", None)
+    model.actions.append({"name": "wait", "parameters": {"type": "object", "properties": {}}})
+    agent = Agent("agent_0")
+    agent.llm_model = model
+    records: list[dict[str, Any]] = []
+    feedback = Stage2ExecutionFeedback(
+        {agent.name: contract},
+        records.append,
+        observation_control=control,
+        stage2_budget=Stage2Budget(max_stalled_actions=2),
+    )
+    restore = install_stage2_contract_guard(
+        [agent], {agent.name: contract}, records.append, feedback=feedback, recovery_attempts=3
+    )
+    try:
+        for step, action in [(10, "nav_to_obj"), (11, "wait")]:
+            control.update(_sample(control, step, False))
+            model.selected_tool = action
+            agent.chat("Current observation")
+            feedback.physical_step()
+        control.update(_sample(control, 12, False))
+        with pytest.raises(Stage2BudgetExceeded, match="stage2_no_progress"):
+            agent.chat("Current observation")
+        assert len(model.client.chat.completions.requests) == agent.dispatches == 2
+        assert records[-1]["reason"] == "stage2_no_progress"
+        assert records[-1]["contract"] == contract.as_dict()
+        assert records[-1]["stalled_actions"] == 2
+    finally:
+        restore()
+        feedback.close()
+
+
+def test_reinitialization_refuses_long_assignment_seed() -> None:
+    """An original zero-action reinitialization cannot bootstrap from a growing aliased history."""
+    from habitat_local_eaios.stage2_context import Stage2BudgetExceeded, check_bootstrap_history
+
+    value = model(2)
+    check_bootstrap_history("agent_0", value.chat_history)
+    with pytest.raises(Stage2BudgetExceeded, match="stage2_bootstrap_history_exhausted"):
+        check_bootstrap_history("agent_0", model(15).chat_history)
+    value.chat_history[0][0]["content"] = "x" * MAX_CONTEXT_BYTES
+    with pytest.raises(Stage2BudgetExceeded, match="stage2_bootstrap_history_exhausted"):
+        check_bootstrap_history("agent_0", value.chat_history)
+
+
+def test_stall_counter_requires_distinct_consecutive_outcomes() -> None:
+    """A retry shares the last action receipt and new evidence breaks the failure streak."""
+    from habitat_local_eaios.stage2_context import Stage2AttemptBudget, Stage2Budget
+
+    budget = Stage2AttemptBudget(Stage2Budget(max_stalled_actions=2))
+    failed = ("failed-action", {"name": "pick"}, "skill-budget-exhausted")
+    assert budget.before_selection(1, failed) is None
+    assert budget.before_selection(1, failed) is None
+    assert budget.stalled_actions == 1
+    assert budget.before_selection(2, None) is None
+    assert budget.before_selection(3, failed) is None
+    assert budget.before_selection(4, failed) == "stage2_no_progress"
+    assert budget.selections == 4
+
+
+def test_formal_runner_keeps_original_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the actual launcher pin and the arguments consumed by both Stage2 backends."""
+    from habitat_local_eaios.__main__ import _arguments, _stage2_budget
+    from habitat_local_eaios.stage2_context import Stage2Budget
+
+    runner = _ROOT.parents[1] / "scenarios/e1-shared-world-episode-51/run-b1-roboguide.sh"
+    assert "--backend shared-emos-stage2 \\\n        --formal-b1-stage2" in runner.read_text()
+    argv = [
+        "bridge",
+        "--state-db",
+        str(tmp_path / "db"),
+        "--habitat-config",
+        "cfg",
+        "--episode-id",
+        "1",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert _stage2_budget(_arguments()) == Stage2Budget()
+    monkeypatch.setattr(sys, "argv", [*argv, "--formal-b1-stage2"])
+    assert _stage2_budget(_arguments()) is None
+    monkeypatch.setattr(sys, "argv", [*argv, "--stage2-max-selections", "7"])
+    assert _stage2_budget(_arguments()) == Stage2Budget(max_selections=7)
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--formal-b1-stage2"])
+    with pytest.raises(SystemExit, match="frozen"):
+        _stage2_budget(_arguments())
+    with pytest.raises(IntegrationError):
+        Stage2Budget(max_stalled_actions=0)
