@@ -276,6 +276,8 @@ fn reviewed_device_failover_waits_for_stop_and_dispatches_at_most_once() {
         let mission = original.mission_id();
         let fixture = Fixture::from_simulation(&node);
         fixture.install_for_trigger(true);
+        use crate::tests::runtime_replay::memory;
+        fixture.transition(|live| memory::retain_for_attempt(live, &node.attempt, 0, 1, "s1"));
         let target_actor = "standby-worker";
         let standby = domain::NodeId::new(if !standby_present {
             "absent-standby"
@@ -381,7 +383,17 @@ fn reviewed_device_failover_waits_for_stop_and_dispatches_at_most_once() {
         node.controller = fixture.controller.lock().unwrap().clone();
         simulated::observe_predecessor_exit(&mut node, 16);
         *fixture.controller.lock().unwrap() = node.controller.clone();
+        fixture.transition(|live| memory::confirm_context(live, &node.attempt, "s1"));
         fixture.tick(17);
+        {
+            let held = fixture.controller.lock().unwrap();
+            assert_eq!(
+                held.orchestrator.execution(mission).unwrap().group_id(),
+                original.group_id()
+            );
+            assert_eq!(held.bridge.attempt_history().len(), 2);
+        }
+        fixture.transition(|live| memory::confirm_provider(live, &node.attempt, "s1"));
         fixture.tick(18);
         fixture.tick(19);
         let live = fixture.controller.lock().unwrap();

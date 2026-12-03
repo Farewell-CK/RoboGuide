@@ -1878,3 +1878,33 @@ def test_unknown_observation_never_becomes_condition_or_official_false(tmp_path:
     assert outcomes[0].terminal_basis == "condition-observation-unavailable"
     assert summary["identity"]["simulator_steps"] == 0
     assert runtime._actor is not None and runtime._actor.calls == 0
+
+
+def test_budget_fails_one_attempt_after_one_joint_step(tmp_path: Path) -> None:
+    """An exhausted endpoint contributes wait while its active peer completes."""
+    from habitat_local_eaios.stage2_context import Stage2Budget
+
+    actor, gym = Actor(2), Gym({0: 99, 1: 3})
+    runtime = Runtime(tmp_path, 2, gym, actor)
+    runtime._config.stage2_budget = Stage2Budget(max_selections=2)
+    first, second = invocation(0, ("left", "right")), invocation(1, ("left", "right"))
+    finished: list[tuple[int, str | None, LocalExecutionOutcome]] = []
+    _, summary = runtime.execute_live(
+        {0: first},
+        lambda: {1: second} if gym.steps == 1 else {},
+        lambda: False,
+        lambda *args: None,
+        lambda agent, call, outcome: finished.append((agent, call.attempt_id, outcome)),
+        0.1,
+    )
+    assert actor.calls == gym.steps == 3
+    assert [(i, handle, out.state) for i, handle, out in finished] == [
+        (0, first.attempt_id, "FAILED"),
+        (1, second.attempt_id, "COMPLETED"),
+    ]
+    assert finished[0][2].terminal_basis == "stage2_selection_budget_exhausted"
+    assert [a.dispatches for a in actor.originals] == [2, 2]
+    assert [a.initializations for a in actor.originals] == [1, 1]
+    assert summary["termination_reason"] == "all_local_slots_finished"
+    failure = json.loads((tmp_path / "live-world-failure.json").read_bytes())
+    assert failure["local_failure"]["selections"] == 2

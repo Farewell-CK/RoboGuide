@@ -1,6 +1,6 @@
 //! Cost-policy receipts and independent time-indexed worker state under load drift.
 use super::*;
-use control::{BoundedJointScheduler, SchedulingRoleConstraint, TaskSchedulingOutcome};
+use control::{BoundedJointScheduler, TaskSchedulingOutcome};
 use state::DecisionStateSnapshot;
 
 const TTL: u64 = 20;
@@ -54,17 +54,21 @@ fn world(t: u64, lane: usize, round: u64) -> [u64; 2] {
     match (t, lane) {
         (1, 0) | (10, 1) => [900 + noise, 900 + noise],
         (1, 1) | (10, 0) => [100 + noise, 100 + noise],
-        (30, 0) => [999, 1],
+        (30, 0) => match round % 3 {
+            0 => [999, 1],                   // Both metrics worsen.
+            1 => [100 + noise, 100 + noise], // Silent worker remains unchanged.
+            _ => [1, 999],                   // Both metrics improve.
+        },
         (30, 1) => [500, 500],
         _ => unreachable!(),
     }
 }
 
-fn record(p: &SchedulingCostPolicy, t: u64, values: [u64; 2]) -> StateRecord {
+fn record(p: &SchedulingCostPolicy, t: u64, values: [u64; 2], lifetime: u64) -> StateRecord {
     StateRecord::new_with_source_epoch(p.policy.object.clone(),StateSemantic::Observed,
         p.policy.allowed_sources.first().unwrap().clone(),"cost",SCHEDULING_METRICS_SCHEMA,
         json!({"schema_version":SCHEDULING_METRICS_SCHEMA,"load_millionths":values[0],"gpu_memory_bytes":values[1],
-            "queue_delay_ms":null,"travel_distance_um":null,"traffic_delay_ms":null}),Some(ms(t)),ms(t),TTL,None,
+            "queue_delay_ms":null,"travel_distance_um":null,"traffic_delay_ms":null}),Some(ms(t)),ms(t),lifetime,None,
         Some("original-session".into()),t).unwrap()
 }
 
@@ -94,7 +98,7 @@ pub(super) fn run(round: u64) -> Vec<Value> {
         let received = [0, 1].map(|i| if time == 30 && lane(i) == 0 { 10 } else { time });
         let truth = [0, 1].map(|i| world(time, lane(i), round));
         let samples = [0, 1].map(|i| world(received[i], lane(i), round));
-        let records = [0, 1].map(|i| record(&policies[2 * i], received[i], samples[i]));
+        let records = [0, 1].map(|i| record(&policies[2 * i], received[i], samples[i], TTL));
         let state = DecisionStateSnapshot::new(rig.state.clone(), records.to_vec());
         for op in ["work", "infer"] {
             let plan = plan(&format!("{op}-{time}"), op, "compute", None);
@@ -122,10 +126,26 @@ pub(super) fn run(round: u64) -> Vec<Value> {
                         &mut events,
                     )
                     .unwrap();
+                let match_ns = start.elapsed().as_nanos() as u64;
+                let evidence_start = Instant::now();
                 let mut snapshot = rig.control.scheduling_snapshot(ms(time));
-                if arm == "scoped_ttl" {
+                if arm != "lexical" {
+                    // Change only the reference sample lifetime at the measured TTL boundary.
+                    // Original receive/source clocks, raw records and the production audit stay intact.
+                    let extended;
+                    let scoring = if arm == "ignore_ttl" {
+                        extended = DecisionStateSnapshot::new(
+                            rig.state.clone(),
+                            (0..2)
+                                .map(|i| record(&policies[2 * i], received[i], samples[i], TTL + 1))
+                                .collect(),
+                        );
+                        &extended
+                    } else {
+                        &state
+                    };
                     let assessments = rig.control.scoped_scheduling_cost_assessments(
-                        &state,
+                        scoring,
                         task.mission_id(),
                         ms(time),
                         &[(
@@ -134,24 +154,9 @@ pub(super) fn run(round: u64) -> Vec<Value> {
                         )],
                     );
                     snapshot = snapshot.with_policy_cost_evidence(assessments).unwrap();
-                } else if arm == "ignore_ttl" {
-                    // Both candidates have one free local slot. Rank the last reported raw metric, even at expiry.
-                    let best = candidates
-                        .for_role(role.role_id())
-                        .unwrap()
-                        .node_ids()
-                        .iter()
-                        .min_by_key(|id| {
-                            let i = NAMES.iter().position(|s| *s == id.as_str()).unwrap();
-                            cost(samples[i])
-                        })
-                        .unwrap();
-                    snapshot = snapshot.with_role_constraints([SchedulingRoleConstraint::new(
-                        role.role_id().clone(),
-                        best.clone(),
-                        vec![ResourceId::new(format!("slot-{best}")).unwrap()],
-                    )]);
                 }
+                let evidence_ns = evidence_start.elapsed().as_nanos() as u64;
+                let search_start = Instant::now();
                 let TaskSchedulingOutcome::SelectedNow(decision) = BoundedJointScheduler::new()
                     .schedule_task_with_snapshot(
                         &state,
@@ -166,16 +171,20 @@ pub(super) fn run(round: u64) -> Vec<Value> {
                     panic!("expected a free slot")
                 };
                 let selected = decision.selections()[0].node_id();
-                let elapsed = start.elapsed().as_nanos() as u64;
-                rig.control
-                    .audit_scheduling_costs(
-                        &task,
-                        decision.policy_cost_evidence(),
-                        ms(time),
-                        &rig.trace,
-                        &mut events,
-                    )
-                    .unwrap();
+                let search_ns = search_start.elapsed().as_nanos() as u64;
+                let audit_start = Instant::now();
+                if arm == "scoped_ttl" {
+                    rig.control
+                        .audit_scheduling_costs(
+                            &task,
+                            decision.policy_cost_evidence(),
+                            ms(time),
+                            &rig.trace,
+                            &mut events,
+                        )
+                        .unwrap();
+                }
+                let audit_ns = audit_start.elapsed().as_nanos() as u64;
                 let receipts: Vec<_> = events
                     .records()
                     .iter()
@@ -213,7 +222,12 @@ pub(super) fn run(round: u64) -> Vec<Value> {
                     "nodes":NAMES,"truth_load_gpu":truth,"sources":records,"oracle":NAMES[oracle],"selected":selected,
                     "correct":selected.as_str()==NAMES[oracle],"audit_complete":complete,"registry_digest":digest,
                     "audit_events":events.records().iter().filter(|e|matches!(e.payload(),EventPayload::StatePolicyDecision{..})).collect::<Vec<_>>(),
-                    "scheduling_ns":elapsed}));
+                    "aging_scenario": (["worse","unchanged","better"][(round % 3) as usize]),
+                    "feasible_nodes":candidates.for_role(role.role_id()).unwrap().node_ids(),
+                    "source_stale":records.iter().map(|v|v.is_stale_at(ms(time))).collect::<Vec<_>>(),
+                    "audit_status":if arm!="scoped_ttl" {"not_configured"}else if complete {"complete"}else{"missing"},
+                    "match_ns":match_ns,"evidence_ns":evidence_ns,"search_ns":search_ns,"audit_ns":audit_ns,
+                    "scheduling_ns":match_ns+evidence_ns+search_ns}));
             }
         }
     }
@@ -225,17 +239,35 @@ mod tests {
     use super::*;
     #[test]
     fn fresh_drift_and_exact_ttl_boundary_are_audited_for_both_roles() {
-        for round in 0..2 {
+        for round in 0..3 {
             let rows = run(round);
-            assert!(
-                rows.iter()
-                    .filter(|r| r["arm"] == "scoped_ttl")
-                    .all(|r| r["correct"] == true && r["audit_complete"] == true)
-            );
-            assert!(
-                rows.iter()
-                    .any(|r| r["arm"] == "ignore_ttl" && r["phase"] == 2 && r["correct"] == false)
-            );
+            for r in &rows {
+                assert_eq!(r["feasible_nodes"], json!(NAMES));
+                assert_eq!(
+                    r["audit_status"],
+                    if r["arm"] == "scoped_ttl" {
+                        "complete"
+                    } else {
+                        "not_configured"
+                    }
+                );
+                if r["phase"] != 2 && r["arm"] != "lexical" {
+                    assert_eq!(r["correct"], true);
+                }
+                if r["phase"] == 2 {
+                    let silent = NAMES[(round % 2) as usize];
+                    let expected = if r["arm"] == "scoped_ttl"
+                        || r["arm"] == "ignore_ttl" && r["role"] == "infer"
+                    {
+                        NAMES[1 - (round % 2) as usize]
+                    } else if r["arm"] == "ignore_ttl" {
+                        silent
+                    } else {
+                        "a"
+                    };
+                    assert_eq!(r["selected"], expected, "{r}");
+                }
+            }
         }
     }
 }

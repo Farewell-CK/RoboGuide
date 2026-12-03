@@ -326,7 +326,14 @@ async fn actual_mtls_promotion_refuses_corrupt_learner_before_joint_membership()
     let bytes = std::fs::read(&path).unwrap();
     let permissions = std::fs::metadata(&path).unwrap().permissions();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::write(&path, b"actual corruption after Snapshot reception").unwrap();
+    let mut damaged = bytes.clone();
+    damaged[0] ^= 1;
+    std::fs::write(&path, damaged).unwrap();
+    let corrupted = root
+        .verify_content(&key)
+        .expect_err("learner's exact original key must fail its local verification");
+    assert_eq!(corrupted, "actual replica content hash differs");
+    assert_eq!(root.identity().member, member);
     let before = source
         .raft
         .metrics()
@@ -340,7 +347,7 @@ async fn actual_mtls_promotion_refuses_corrupt_learner_before_joint_membership()
         .await
         .unwrap_err();
     assert!(
-        refusal.contains("complete-content voter admission refused"),
+        refusal == format!("complete-content voter admission refused: {corrupted}"),
         "{refusal}"
     );
     let after = source
@@ -355,7 +362,9 @@ async fn actual_mtls_promotion_refuses_corrupt_learner_before_joint_membership()
     eprintln!(
         "actual promotion counter: refusal={refusal}, original_voters={before:?}, observed_voters={after:?}"
     );
-    if before == after {
+    assert_eq!(before, after);
+    root.verify_content(&key).unwrap();
+    {
         source
             .change_membership(desired.clone(), true)
             .await

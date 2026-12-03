@@ -190,6 +190,44 @@ struct ControllerState {
     verifier_source_digest: Option<String>,
 }
 
+/// Restores the persisted application wrapper into the new process's actual handles and clock.
+fn restore_application_wrapper(
+    saved: ServerCheckpoint,
+    event_log: &state::SqliteEventLog,
+    router: integration::GrpcNodeRouter,
+    now: domain::TimestampMs,
+    node_lease_policy: ports::NodeLeasePolicy,
+    artifact_store: Option<artifact_store::FileSystemArtifactStore>,
+    verifier_source_digest: Option<String>,
+) -> Result<ControllerState, Box<dyn std::error::Error>> {
+    application::validate_isolation_checkpoint_schema(&saved)?;
+    application::deployment_management::validate_wrapper(&saved)?;
+    application::federation::validate_wrapper(&saved)?;
+    Ok(ControllerState {
+        published_deployments: saved.published_deployments,
+        federation: saved.federation,
+        mission_admissions: saved.mission_admissions,
+        memory_imports: saved.memory_imports,
+        memory_preparation: saved.memory_preparation,
+        memory_use: saved.memory_use,
+        memory_handoffs: saved.memory_handoffs,
+        runtime_revisions: saved.runtime_revisions,
+        hazards: saved.hazards.unwrap_or_default(),
+        safety_stops: saved.safety_stops,
+        bridge: IntegrationRuntimeBridge::restore_from_checkpoint_with_lease_policy(
+            &saved.integration_json,
+            event_log.clone(),
+            router,
+            now,
+            node_lease_policy,
+        )?,
+        orchestrator: MissionOrchestrator::restore_json(&saved.orchestration_json)?,
+        verifier_seen: saved.verifier_seen,
+        verifier_artifact_store: artifact_store,
+        verifier_source_digest,
+    })
+}
+
 /// Read-only admission adapter from Artifact HTTP into current Controller registration facts.
 struct ControllerMemoryAdmission {
     /// Same Controller receive clock used by original Memory intent deadlines.
@@ -1424,32 +1462,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return Err(error.into());
                 }
             }
-            application::validate_isolation_checkpoint_schema(&saved)?;
-            application::deployment_management::validate_wrapper(&saved)?;
-            application::federation::validate_wrapper(&saved)?;
-            ControllerState {
-                published_deployments: saved.published_deployments,
-                federation: saved.federation,
-                mission_admissions: saved.mission_admissions,
-                memory_imports: saved.memory_imports,
-                memory_preparation: saved.memory_preparation,
-                memory_use: saved.memory_use,
-                memory_handoffs: saved.memory_handoffs,
-                runtime_revisions: saved.runtime_revisions,
-                hazards: saved.hazards.unwrap_or_default(),
-                safety_stops: saved.safety_stops,
-                bridge: IntegrationRuntimeBridge::restore_from_checkpoint_with_lease_policy(
-                    &saved.integration_json,
-                    event_log.clone(),
-                    router,
-                    process_clock.now(),
-                    node_lease_policy,
-                )?,
-                orchestrator: MissionOrchestrator::restore_json(&saved.orchestration_json)?,
-                verifier_seen: saved.verifier_seen,
-                verifier_artifact_store: Some(artifact_store.clone()),
-                verifier_source_digest: configured_verifier_digest,
-            }
+            restore_application_wrapper(
+                saved,
+                &event_log,
+                router,
+                process_clock.now(),
+                node_lease_policy,
+                Some(artifact_store.clone()),
+                configured_verifier_digest,
+            )?
         }
         None if latest_sequence > 0 => {
             return Err(format!(

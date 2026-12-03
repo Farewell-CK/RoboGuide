@@ -20,7 +20,7 @@ pub(super) fn preempt(
     events: &state::SqliteEventLog,
     gate: &dyn crate::application::ApplicationWriteGate,
     clock: &impl Clock,
-    path: &str,
+    target: (&str, Option<&str>),
     body: &str,
     diagnostics: &ports::DiagnosticHandle,
 ) -> Result<(&'static str, serde_json::Value), Box<dyn std::error::Error + Send + Sync>> {
@@ -28,11 +28,7 @@ pub(super) fn preempt(
         let command: PreemptionCommand =
             serde_json::from_str(body).map_err(|error| error.to_string())?;
         Ok::<_, String>(orchestration::FutureSchedulingPreemption {
-            beneficiary: domain::MissionId::new(
-                path.trim_start_matches("/v1/missions/")
-                    .trim_end_matches("/scheduling-preemption"),
-            )
-            .map_err(|error| error.to_string())?,
+            beneficiary: domain::MissionId::new(target.0).map_err(|error| error.to_string())?,
             victim: domain::TaskRef::new(
                 domain::MissionId::new(command.victim_mission_id)
                     .map_err(|error| error.to_string())?,
@@ -56,6 +52,18 @@ pub(super) fn preempt(
         })?;
         let mut candidate = live.clone();
         let now = clock.now();
+        if let Some(tenant) = target.1
+            && candidate
+                .bridge
+                .control()
+                .mission_tenant(request.victim.mission_id())
+                != Some(tenant)
+        {
+            return Err((
+                "403 Forbidden",
+                "object unavailable in authorized tenant".to_string(),
+            ));
+        }
         candidate
             .bridge
             .control()

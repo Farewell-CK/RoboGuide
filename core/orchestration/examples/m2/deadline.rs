@@ -127,7 +127,7 @@ pub(super) fn run(round: u64, template: &StoreTemplate) -> Vec<Value> {
             rows.push(json!({"suite":"deadline","arm":arm,"round":round,"job":i,"tight":deadlines[i].0,
                 "accepted_ms":accepted,"deadline_ms":deadlines[i].1,"service_ms":durations[i],
                 "slot_queue_wait_ms":selected.timestamp().as_millis()-ready.timestamp().as_millis(),
-                "order_ns":order_ns,"terminal_ms":terminal.timestamp().as_millis(),"expected_token":task.mission_id(),
+                "order_diagnostic_ns":order_ns,"terminal_ms":terminal.timestamp().as_millis(),"expected_token":task.mission_id(),
                 "output_token":actual,"deadline_hit":actual==task.mission_id().as_str() && terminal.timestamp().as_millis()<=deadlines[i].1,
                 "events":events}));
         }

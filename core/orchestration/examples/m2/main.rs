@@ -181,6 +181,14 @@ fn write_token(
     output.insert(received.task_ref().clone(), token.to_string());
 }
 
+/// SplitMix64 maps independent queue indices to repeatable workloads shared by all arms.
+fn workload_id(seed: u64, index: u64) -> u64 {
+    let mut x = seed.wrapping_add((index + 1).wrapping_mul(0x9e3779b97f4a7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (x ^ (x >> 31)) % 1_000_003
+}
+
 fn main() {
     let rounds: u64 = std::env::args()
         .nth(1)
@@ -192,17 +200,21 @@ fn main() {
         .nth(2)
         .map(|value| value.parse().unwrap())
         .unwrap_or(0);
+    let seed: Option<u64> = std::env::args().nth(3).map(|s| s.parse().unwrap());
     let template = deadline::StoreTemplate::new();
     for round in std::iter::once(None).chain((offset..offset + rounds).map(Some)) {
         let recorded = round.is_some();
         let round = round.unwrap_or(offset);
 
-        for row in safety::run(round)
+        let workload = seed.map_or(round, |seed| workload_id(seed, round));
+        for mut row in safety::run(workload)
             .into_iter()
-            .chain(deadline::run(round, &template))
-            .chain(compute::run(round))
+            .chain(deadline::run(workload, &template))
+            .chain(compute::run(workload))
         {
             if recorded {
+                row["round"] = round.into();
+                row["workload_id"] = workload.into();
                 println!("{row}");
             }
         }

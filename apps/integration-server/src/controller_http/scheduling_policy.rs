@@ -16,7 +16,7 @@ pub(super) fn update_priority(
     events: &state::SqliteEventLog,
     gate: &dyn crate::application::ApplicationWriteGate,
     clock: &impl Clock,
-    path: &str,
+    mission_id: &str,
     body: &str,
     diagnostics: &ports::DiagnosticHandle,
 ) -> Result<(&'static str, serde_json::Value), Box<dyn std::error::Error + Send + Sync>> {
@@ -29,10 +29,7 @@ pub(super) fn update_priority(
             ));
         }
     };
-    let mission = domain::MissionId::new(
-        path.trim_start_matches("/v1/missions/")
-            .trim_end_matches("/scheduling-policy"),
-    )?;
+    let mission = domain::MissionId::new(mission_id)?;
     let _guard = gate.lock()?;
     events.begin_batch()?;
     let result = (|| {
