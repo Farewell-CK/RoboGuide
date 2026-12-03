@@ -161,6 +161,19 @@ pub(super) fn create_schema(connection: &mut Connection) -> Result<(), JournalEr
         query_id TEXT NOT NULL REFERENCES memory_use_observation_queries(query_id), provider_id TEXT NOT NULL, PRIMARY KEY(query_id,provider_id));
         CREATE TABLE IF NOT EXISTS memory_use_auto_query_times (
         command_id TEXT NOT NULL, provider_id TEXT NOT NULL, last_lower_ms INTEGER NOT NULL, PRIMARY KEY(command_id,provider_id));")?;
+    // An old v15 writer can still replay every row. This delivery cursor adds no execution authority.
+    let has_cursor: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('execution_authority_v7')
+         WHERE name='controller_acked_sequence')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_cursor {
+        transaction.execute_batch(
+            "ALTER TABLE execution_authority_v7 ADD COLUMN controller_acked_sequence INTEGER
+             NOT NULL DEFAULT 0 CHECK(controller_acked_sequence BETWEEN 0 AND sequence)",
+        )?;
+    }
     if prior_version < 2 {
         // Rows created by v1 could already have called Local EAIOS. Migrate them conservatively.
         transaction.execute(

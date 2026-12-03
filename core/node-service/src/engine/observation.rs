@@ -308,7 +308,28 @@ impl LocalIntegrationEngine {
         facts
     }
 
-    /// Returns all durable snapshots for reconnect replay.
+    /// Returns a known execution's durable fact even after its terminal delivery was acknowledged.
+    pub(crate) fn execution_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<Option<ExecutionSnapshot>, EngineError> {
+        Ok(self.inner.journal.get(id)?.and_then(snapshot_from_record))
+    }
+
+    /// Records an ordered Controller Ack for one original terminal sequence and phase.
+    pub(crate) fn acknowledge_terminal(
+        &self,
+        id: &str,
+        sequence: u64,
+        status: JournalStatus,
+    ) -> Result<(), EngineError> {
+        Ok(self
+            .inner
+            .journal
+            .acknowledge_terminal(id, sequence, status)?)
+    }
+
+    /// Returns durable facts still eligible for reconnect replay.
     pub fn snapshots(&self) -> Result<Vec<ExecutionSnapshot>, EngineError> {
         Ok(self
             .inner
