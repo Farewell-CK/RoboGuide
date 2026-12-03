@@ -4,7 +4,8 @@ Supports paper evaluation **F5** (`DEAIOS/paper_hub/field_runs/F5_heterogeneous_
 
 ## Files in This Scenario
 
-- `node.piper.toml` — Validated `roboguide.node-config/v0.13` configuration for local Mock E2E and offline conformance checks (`kind = "transport"`, exact contracts `manipulation.{home,move_joint,gripper,pick_and_place}@v1`, exclusive resource lock `piper-arm-workspace`, `execution-safety/v0.1` with `device-observation`, and `local-execution-recovery/v0.1`).
+- `node.piper.toml` — Validated `roboguide.node-config/v0.13` configuration for local Mock E2E and offline conformance checks (`kind = "transport"`, exact contracts `manipulation.{home,move_joint,gripper,pick_and_place,move_cartesian,pick_object}@v1`, exclusive resource lock `piper-arm-workspace`, `execution-safety/v0.1` with `device-observation`, and `local-execution-recovery/v0.1`).
+- `capability-catalog.json` — Scenario-local `roboguide.capability-catalog/v0.3` vocabulary declaring all 6 `manipulation.*@v1` contracts (plus `mobility.navigate@v1` and `task.delegate@v1` for F5 heterogeneous relay plans).
 - `node.piper.toml.template` — Deployment template with explicit placeholders for edge-box (Jetson aarch64 / Moore Threads) connection to ThinkPad Controller (`:50051`).
 - `mission-piper-smoke.json` — Sequential standalone PiPER validation MissionPlan (`home` -> `move_joint` -> `gripper` -> `pick_and_place`).
 - `mission-f5-heterogeneous-relay.json` — Cross-heterogeneous **F5** relay MissionPlan (`mobile-carrier` `mobility.navigate@v1` to workbench -> causal `depends_on` unlock -> `piper-arm` `manipulation.pick_and_place@v1` handover -> `mobile-carrier` delivery).
