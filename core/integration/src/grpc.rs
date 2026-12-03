@@ -1,5 +1,27 @@
 //! Generated formal gRPC bidirectional streaming contracts for Node Protocol migration.
 
+impl v0_4::NodeMessage {
+    /// Sequence echoed by the ordered post-commit Ack for this frame. Zero has no Ack.
+    pub fn acknowledgement_sequence(&self) -> u64 {
+        use v0_4::node_message::Message as Frame;
+        match &self.message {
+            Some(Frame::Heartbeat(v)) => v.sequence,
+            Some(Frame::RegistrationUpdate(v)) => v.sequence,
+            Some(Frame::StateObservationBatch(v)) => v.sequence,
+            Some(Frame::PeerChannelReadiness(v)) => v.sequence,
+            Some(Frame::CommandReceipt(v)) => v.sequence,
+            Some(Frame::MemoryImportReceipt(v)) => v.sequence,
+            Some(Frame::MemoryImportQueryReceipt(v)) => v.sequence,
+            Some(Frame::MemoryControlReceipt(v)) => v.sequence,
+            Some(Frame::MemoryUseReceipt(v)) => v.sequence,
+            Some(Frame::MemoryUseQueryReceipt(v)) => v.sequence,
+            Some(Frame::ExecutionEvent(v)) => v.sequence,
+            Some(Frame::ExecutionSnapshot(v)) => v.last_sequence,
+            Some(Frame::Hello(_) | Frame::Register(_) | Frame::Error(_)) | None => 0,
+        }
+    }
+}
+
 /// Generated v0.2 protobuf messages and client/server service bindings.
 #[allow(clippy::all, clippy::missing_docs_in_private_items, missing_docs)]
 pub mod v0_2 {

@@ -143,8 +143,10 @@ async fn lagged_replay_during_dispatch_preserves_one_local_execution() {
     let event = lagged.recv().await;
     assert!(matches!(event, Err(broadcast::error::RecvError::Lagged(_))));
     let (outbound, mut messages) = mpsc::unbounded_channel();
-    node.forward_execution_event(event, "session-a", &outbound)
+    let delivery = SessionDelivery::default();
+    node.forward_execution_event(event, "session-a", &outbound, &delivery)
         .expect("lag replay succeeds");
+    assert!(delivery.next_snapshot().is_none());
     assert!(
         messages.try_recv().is_err(),
         "dispatch is not an execution fact"
@@ -183,7 +185,7 @@ async fn lagged_replay_during_dispatch_preserves_one_local_execution() {
             let event = events.recv().await.expect("local fact arrives");
             assert_ne!(event.phase, ExecutionPhase::Unknown);
             let terminal = event.phase == ExecutionPhase::Completed;
-            node.forward_execution_event(Ok(event), "session-a", &outbound)
+            node.forward_execution_event(Ok(event), "session-a", &outbound, &delivery)
                 .expect("real fact forwards");
             if terminal {
                 break;
@@ -196,15 +198,109 @@ async fn lagged_replay_during_dispatch_preserves_one_local_execution() {
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].phase, ExecutionPhase::Completed as i32);
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
-    node.replay_snapshots("reconnected", &outbound)
-        .expect("terminal replay succeeds");
-    let mut completed = false;
-    while let Ok(message) = messages.try_recv() {
-        if let Some(NodePayload::ExecutionSnapshot(snapshot)) = message.message {
-            assert_eq!(snapshot.session_id, "reconnected");
-            assert_eq!(snapshot.phase, ExecutionPhase::Completed as i32);
-            completed = true;
-        }
+    node.replay_snapshots("reconnected", &delivery).unwrap();
+    let snapshot = delivery
+        .next_snapshot()
+        .expect("terminal recovery snapshot");
+    assert_eq!(snapshot.session_id, "reconnected");
+    assert_eq!(snapshot.phase, ExecutionPhase::Completed as i32);
+}
+
+/// Equal integers in different sequence spaces bind only the FIFO head on this connection.
+#[tokio::test]
+async fn terminal_acks_follow_wire_order_and_retain_execution_authority() {
+    use super::protocol::next_wire;
+    use crate::{ExecutionSpec, JournalStatus, PrepareDispatch};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LocalIntegrationEngine::new(
+        gated_catalog_with_artifacts(
+            "http://127.0.0.1:50051".into(),
+            dir.path().into(),
+            None,
+            true,
+        ),
+        vec![Arc::new(GatedDriver::new(Arc::new(AtomicBool::new(true)))) as Arc<dyn LocalDriver>],
+    )
+    .unwrap();
+    let journal = engine.owned_journal();
+    let spec = ExecutionSpec::new(b"{}".to_vec(), "workflow", vec![]).unwrap();
+    for (id, status) in [
+        ("a", JournalStatus::Failed),
+        ("b", JournalStatus::Cancelled),
+        ("c", JournalStatus::Running),
+    ] {
+        journal.prepare_dispatch(id, &spec).unwrap();
+        journal.record_status(id, 1, status, "durable").unwrap();
     }
-    assert!(completed);
+    let delivery = Arc::new(SessionDelivery::default());
+    let (priority, rx) = mpsc::unbounded_channel();
+    let (wire, mut frames) = mpsc::channel(1);
+    wire.try_send(NodeMessage::default()).unwrap();
+    let pump = spawn_outbound_pump(
+        rx,
+        wire,
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        delivery.clone(),
+    );
+    for payload in [
+        NodePayload::CommandReceipt(integration::grpc::v0_4::CommandReceipt {
+            sequence: 1,
+            ..Default::default()
+        }),
+        NodePayload::ExecutionEvent(ExecutionEvent {
+            execution_id: "a".into(),
+            sequence: 1,
+            phase: ExecutionPhase::Failed as i32,
+            ..Default::default()
+        }),
+    ] {
+        priority
+            .send(NodeMessage {
+                message: Some(payload),
+            })
+            .unwrap();
+    }
+    NodeService::new(engine.clone())
+        .replay_snapshots("stream", &delivery)
+        .unwrap();
+    assert!(
+        delivery.acknowledge(1, &engine).is_err(),
+        "queued frames cannot receive an Ack"
+    );
+    frames.recv().await.unwrap();
+    assert!(matches!(
+        next_wire(&mut frames).await,
+        NodePayload::CommandReceipt(_)
+    ));
+    delivery.acknowledge(1, &engine).unwrap();
+    assert_eq!(journal.replay_records().unwrap().len(), 3);
+    assert!(matches!(
+        next_wire(&mut frames).await,
+        NodePayload::ExecutionEvent(_)
+    ));
+    assert!(delivery.acknowledge(2, &engine).is_err());
+    assert_eq!(journal.replay_records().unwrap().len(), 3);
+    delivery.acknowledge(1, &engine).unwrap();
+    assert_eq!(journal.replay_records().unwrap().len(), 2);
+    for id in ["a", "b", "c"] {
+        assert!(
+            matches!(next_wire(&mut frames).await, NodePayload::ExecutionSnapshot(v) if v.execution_id==id)
+        );
+        delivery.acknowledge(1, &engine).unwrap();
+    }
+    assert!(
+        matches!(journal.replay_records().unwrap().as_slice(), [row] if row.execution_id()=="c")
+    );
+    assert!(
+        matches!(journal.prepare_dispatch("a", &spec).unwrap(), PrepareDispatch::Existing(row) if row.status()==JournalStatus::Failed)
+    );
+    assert_eq!(
+        engine.execution_snapshot("b").unwrap().unwrap().phase,
+        ExecutionPhase::Cancelled as i32
+    );
+    drop(priority);
+    pump.await.unwrap();
 }

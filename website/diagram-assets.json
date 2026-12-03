@@ -67,7 +67,7 @@
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "core/node-service/src/service/mod.rs": "f7d0d6afa92205aa8d76c5646974b4823f1388dcc96b0253bdc49a2d28a4c052",
+        "core/node-service/src/service/mod.rs": "74611a66e49c10b555749b516902e549bf9c2807b46a36d34c38d25c94b5fee8",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638"
       },
@@ -150,7 +150,7 @@
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "core/node-service/src/service/mod.rs": "f7d0d6afa92205aa8d76c5646974b4823f1388dcc96b0253bdc49a2d28a4c052",
+        "core/node-service/src/service/mod.rs": "74611a66e49c10b555749b516902e549bf9c2807b46a36d34c38d25c94b5fee8",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638"
       },

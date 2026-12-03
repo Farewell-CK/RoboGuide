@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{TcpListenerStream, UnboundedReceiverStream};
 
 mod actor_takeover;
+mod reconnect_replay;
 mod registration_rejection;
 mod writer_bench;
 
