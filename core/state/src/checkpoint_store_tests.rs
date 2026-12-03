@@ -58,6 +58,32 @@ fn incremental_checkpoint_round_trip_and_readonly_inspection() {
     assert_eq!(reopened.load_checkpoint().unwrap().unwrap(), latest);
 }
 
+/// Full checkpoints only need a chain digest when the first beneficial delta is written.
+#[test]
+fn plain_read_defers_digest_until_first_delta() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.sqlite3");
+    let log = SqliteEventLog::open(&path).unwrap();
+    save(&log, "checkpoint/v1", &snapshot(0));
+    drop(log);
+
+    let sql = Connection::open(&path).unwrap();
+    let plain = read(&sql).unwrap().unwrap();
+    assert!(plain.digest.is_empty() && plain.base_digest.is_empty());
+    let next = snapshot(1);
+    let chain = write(
+        &sql,
+        Some(&plain),
+        CheckpointStoragePolicy::Incremental,
+        "checkpoint/v1",
+        &next,
+        0,
+    )
+    .unwrap();
+    assert!(chain.write_stats.delta);
+    assert_eq!(read(&sql).unwrap().unwrap().snapshot.checkpoint_json, next);
+}
+
 /// A legacy full checkpoint migrates inside its first delta transaction, including unchanged event tails.
 #[test]
 fn legacy_migration_and_full_mode_preserve_the_downgrade_fence() {

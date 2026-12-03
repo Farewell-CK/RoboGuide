@@ -258,15 +258,10 @@ pub(super) fn read(
             ));
         }
         validate_snapshot(&baseline.schema, baseline.checkpoint_json.as_bytes())?;
-        let baseline_digest = digest(
-            &baseline.schema,
-            baseline.event_sequence,
-            0,
-            baseline.checkpoint_json.as_bytes(),
-        );
+        // Plain storage has no persisted chain digest to verify.
         return Ok(Some(StoredCheckpoint {
-            base_digest: baseline_digest.clone(),
-            digest: baseline_digest,
+            base_digest: String::new(),
+            digest: String::new(),
             base_bytes: baseline.checkpoint_json.len(),
             snapshot: Arc::new(baseline),
             revision: 0,
@@ -425,13 +420,21 @@ pub(super) fn write(
         None
     };
     if let (Some(previous), Some(encoded)) = (previous, delta) {
-        if !previous.chain {
+        let (previous_digest, base_digest) = if previous.chain {
+            (previous.digest.clone(), previous.base_digest.clone())
+        } else {
+            let plain_digest = digest(
+                &previous.snapshot.schema,
+                previous.snapshot.event_sequence,
+                previous.revision,
+                previous.snapshot.checkpoint_json.as_bytes(),
+            );
             connection.execute(
                 "UPDATE controller_checkpoint SET schema = ?1 WHERE singleton = 1",
                 [CHAIN_SCHEMA],
             )?;
-        }
-        let previous_digest = previous.digest.clone();
+            (plain_digest.clone(), plain_digest)
+        };
         connection.execute("INSERT INTO controller_checkpoint_deltas(revision, previous_revision, event_sequence, schema, base_digest, digest, delta_json)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![revision, previous.revision, sequence, schema, previous_digest, current_digest, encoded])?;
@@ -442,7 +445,7 @@ pub(super) fn write(
                 revision,
                 event_sequence: sequence,
                 schema: schema.into(),
-                base_digest: previous.base_digest.clone(),
+                base_digest: base_digest.clone(),
                 digest: current_digest.clone(),
             },
         )?;
@@ -450,7 +453,7 @@ pub(super) fn write(
             snapshot,
             revision,
             base_revision: previous.base_revision,
-            base_digest: previous.base_digest.clone(),
+            base_digest,
             digest: current_digest,
             base_bytes: previous.base_bytes,
             delta_rows: previous.delta_rows + 1,
