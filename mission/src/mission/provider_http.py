@@ -70,7 +70,9 @@ class _Progress:
             body_read_ms=None
             if self.body_at is None or self.headers_at is None
             else (self.body_at - self.headers_at) // 1_000_000,
-            http_status_code=self.status,
+            http_status_code=self.status
+            if self.status is not None and 100 <= self.status <= 599
+            else None,
             upstream_request_id=self.request_id,
             failure_phase=self.phase,
         )
@@ -193,6 +195,9 @@ class UrllibJsonTransport:
                     budget.remaining()
                     chunk = response.read1(min(65536, until - len(raw)))
                     if not chunk:
+                        # read1 reports EOF even when a fixed-length response still owes bytes.
+                        if isinstance(response, HTTPResponse) and response.length:
+                            raise IncompleteRead(bytes(raw), response.length)
                         break
                     raw.extend(chunk)
                 progress = replace(
