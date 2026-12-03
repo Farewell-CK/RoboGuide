@@ -1020,6 +1020,20 @@ impl SqliteEventLog {
         Ok(())
     }
 
+    /// Checks one committed idempotency identity under the application's original writer.
+    pub fn has_control_command(&self, command_id: &str) -> Result<bool, SqliteEventLogError> {
+        self.ensure_no_open_batch()?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM control_command_journal WHERE command_id=?1)",
+            [command_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Returns Control authority journal entries in authority revision order.
     pub fn control_command_journal(
         &self,

@@ -15,6 +15,8 @@ pub(super) struct AuthorizedRequestGate {
     request: ControlHttpRequest,
     /// Already selected tenant, checked again against current ownership and delegation.
     tenant: Option<String>,
+    /// Parsed owner and operation shared with dispatch.
+    object: Option<ResourceRoute>,
     /// Original Controller-local clock anchor, never another machine's timestamp.
     received_at: domain::TimestampMs,
     /// Monotonic elapsed time also fences expiry while a blocking worker waits for the writer.
@@ -30,6 +32,7 @@ impl AuthorizedRequestGate {
         request: &ControlHttpRequest,
         tenant: Option<String>,
         received_at: domain::TimestampMs,
+        object: Option<ResourceRoute>,
     ) -> Self {
         Self {
             inner,
@@ -52,6 +55,7 @@ impl AuthorizedRequestGate {
                 body: Vec::new(),
             },
             tenant,
+            object,
             received_at,
             received_instant: Instant::now(),
         }
@@ -109,7 +113,7 @@ impl AuthorizedRequestGate {
         if authorized_tenant(&self.request, principal)? != self.tenant {
             return Err("operator tenant delegation changed before transaction".into());
         }
-        authorize_tenant_path(live, self.tenant.as_deref(), path)
+        authorize_tenant_path(live, self.tenant.as_deref(), path, self.object.as_ref())
     }
 }
 

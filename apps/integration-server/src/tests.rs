@@ -28,7 +28,7 @@ mod group_recovery;
 mod memory_import;
 mod mission_isolation;
 mod runtime_contract;
-mod runtime_replay;
+pub(crate) mod runtime_replay;
 pub(crate) mod safety_stop;
 mod scheduling_disposition;
 mod semantic_verifier;
@@ -98,7 +98,8 @@ async fn unknown_execution_cancel_rolls_back_transaction() {
             .read_to_string(&mut response)
             .await
             .expect("response reads");
-        assert!(response.starts_with("HTTP/1.1 409 Conflict"));
+        assert!(response.starts_with("HTTP/1.1 404 Not Found"));
+        assert!(response.contains("execution_not_found"));
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(server, client)

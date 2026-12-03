@@ -20,25 +20,59 @@ async fn audit_unknown_cancel_serializes_with_takeover_in_both_orders() {
         assert_eq!(code, 202, "{body}");
         let stops = serde_json::to_value(&f.controller.lock().unwrap().safety_stops).unwrap();
         assert_eq!(stops.as_object().unwrap().len(), 2);
-        assert!(stops.get(&id).is_some());
+        {
+            let live = f.controller.lock().unwrap();
+            for attempt in live.bridge.attempt_history() {
+                let command = attempt.command();
+                let stop = &stops[attempt.execution_id()]["record"];
+                let identity = &stop["identity"];
+                assert_eq!(identity["execution_id"], attempt.execution_id());
+                assert_eq!(identity["group_id"], command.group_id().as_str());
+                assert_eq!(identity["role_id"], command.role_id().as_str());
+                assert_eq!(
+                    identity["task_ref"],
+                    serde_json::to_value(command.task_ref()).unwrap()
+                );
+                assert_eq!(
+                    identity["execution_generation"],
+                    live.bridge
+                        .current_attempt_generation(
+                            command.group_id(),
+                            command.task_ref(),
+                            command.role_id()
+                        )
+                        .unwrap()
+                );
+                assert_eq!(stop["deadline"], stops[&id]["record"]["deadline"]);
+                assert!(stop["deadline"].as_u64().unwrap() > 5);
+            }
+        }
         assert_eq!(
             http(&f, "recovery-admin", "POST", &id, "takeover", &request())
                 .await
                 .0,
             409
         );
-        assert_eq!(
-            http(&f, "operator", "POST", &id, "cancel", &json!({}))
-                .await
-                .0,
-            202
-        );
+        let original_checkpoint = f.events.load_checkpoint().unwrap();
+        let original_cursor = f.events.latest_sequence().unwrap();
+        let journal_count = f.events.control_command_count().unwrap();
+        let replay = http(&f, "operator", "POST", &id, "cancel", &json!({})).await;
+        assert_eq!(replay, (202, body.clone()));
+        assert_eq!(f.events.control_command_count().unwrap(), journal_count);
+        assert_eq!(f.events.latest_sequence().unwrap(), original_cursor);
+        assert_eq!(f.events.load_checkpoint().unwrap(), original_checkpoint);
         assert_eq!(
             serde_json::to_value(&f.controller.lock().unwrap().safety_stops).unwrap(),
             stops
         );
         report(&mut f, 0, &id, 3, wire::ExecutionPhase::Cancelled, 6).await;
         held(&f);
+        let terminal_checkpoint = f.events.load_checkpoint().unwrap();
+        assert_eq!(
+            http(&f, "operator", "POST", &id, "cancel", &json!({})).await,
+            (202, body)
+        );
+        assert_eq!(f.events.load_checkpoint().unwrap(), terminal_checkpoint);
         let live = f.controller.lock().unwrap();
         assert!(application::safety_stop::blocks_release(
             &live,
@@ -57,12 +91,33 @@ async fn audit_unknown_cancel_serializes_with_takeover_in_both_orders() {
 }
 
 /// Two independent request streams converge on one original intent and one replacement attempt.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audit_duplicate_takeovers_share_one_stop_and_one_standby() {
     let (mut f, id) = running(true, actor_node).await;
     let command = request();
     let send = || http(&f, "recovery-admin", "POST", &id, "takeover", &command);
-    let (first, second) = tokio::join!(send(), send());
+    let gate = f.gate.clone();
+    let (locked, ready) = std::sync::mpsc::sync_channel(0);
+    let blocker = std::thread::spawn(move || {
+        let _turn = gate.lock().unwrap();
+        locked.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while gate.queued_turns_for_test() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "two handlers must reach the actual writer"
+            );
+            std::thread::yield_now();
+        }
+    });
+    ready.recv().unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let (first, second) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| runtime.block_on(send()));
+        let b = scope.spawn(|| runtime.block_on(send()));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    blocker.join().unwrap();
     assert_eq!((first.0, second.0), (202, 202));
     assert_eq!(first.1["stop_intent"], second.1["stop_intent"]);
     held(&f);
@@ -83,20 +138,30 @@ async fn audit_duplicate_takeovers_share_one_stop_and_one_standby() {
 /// An original stop's exclusive deadline stays fixed across SQLite reopen and reconnect.
 #[tokio::test]
 async fn audit_takeover_deadline_equality_after_reconnect() {
-    let (mut f, id) = running(true, actor_node).await;
-    report(&mut f, 0, &id, 2, wire::ExecutionPhase::Unknown, 5).await;
-    let mut req = request();
-    req["timeout_ms"] = 10.into();
-    let (code, body) = http(&f, "recovery-admin", "POST", &id, "takeover", &req).await;
-    assert_eq!(code, 202);
-    let deadline = body["stop_intent"]["deadline_ms"].as_u64().unwrap();
-    let mut f = restart(f, actor_node).await;
-    report(&mut f, 0, &id, 3, wire::ExecutionPhase::Cancelled, deadline).await;
-    let (_, view) = http(&f, "viewer", "GET", &id, "recovery", &Value::Null).await;
-    assert_eq!(view["actor_takeover"]["state"], "expired");
-    assert_eq!(view["stop_intent"]["deadline_ms"], deadline);
-    assert_eq!(view["stop_intent"]["release_authorized"], false);
-    held(&f);
+    for delta in [-1, 0, 1] {
+        let (mut f, id) = running(true, actor_node).await;
+        report(&mut f, 0, &id, 2, wire::ExecutionPhase::Unknown, 5).await;
+        let mut req = request();
+        req["timeout_ms"] = 10.into();
+        let (code, body) = http(&f, "recovery-admin", "POST", &id, "takeover", &req).await;
+        assert_eq!(code, 202);
+        let deadline = body["stop_intent"]["deadline_ms"].as_u64().unwrap();
+        let mut f = restart(f, actor_node).await;
+        let at = deadline.checked_add_signed(delta).unwrap();
+        report(&mut f, 0, &id, 3, wire::ExecutionPhase::Cancelled, at).await;
+        let (status, view) = http(&f, "viewer", "GET", &id, "recovery", &Value::Null).await;
+        assert_eq!(status, 200);
+        if delta < 0 {
+            let standby = next_execute(&mut f, 1).await;
+            assert_ne!(standby, id);
+            assert_eq!(transfer_count(&f), 1);
+            continue;
+        }
+        assert_eq!(view["actor_takeover"]["state"], "expired");
+        assert_eq!(view["stop_intent"]["deadline_ms"], deadline);
+        assert_eq!(view["stop_intent"]["release_authorized"], false);
+        held(&f);
+    }
 }
 
 /// Reserve the remaining CPU for a different Mission before its activation window opens.
@@ -208,7 +273,14 @@ async fn audit_cold_stop_unknown_and_future_share_one_checkpoint() {
         )
     };
     let before = snapshot(&f);
+    let original_events = f.events.decoded_events().unwrap();
     let f = restart(f, with_stop_source).await;
     assert_eq!(before, snapshot(&f));
+    assert!(
+        f.events
+            .decoded_events()
+            .unwrap()
+            .starts_with(&original_events)
+    );
     held(&f);
 }

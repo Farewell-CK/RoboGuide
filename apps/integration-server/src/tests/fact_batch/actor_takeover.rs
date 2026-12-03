@@ -298,15 +298,16 @@ async fn restart(mut old: Fixture, registration: fn(usize) -> wire::NodeRegistra
     fresh.clock.0.store(7, Ordering::Relaxed);
     {
         let mut live = fresh.controller.lock().unwrap();
-        live.bridge = IntegrationRuntimeBridge::restore_from_checkpoint(
-            &saved.integration_json,
-            fresh.events.clone(),
+        *live = restore_application_wrapper(
+            saved,
+            &fresh.events,
             fresh.router.clone(),
             TimestampMs::new(7),
+            ports::NodeLeasePolicy::default(),
+            None,
+            None,
         )
         .unwrap();
-        live.orchestrator = MissionOrchestrator::restore_json(&saved.orchestration_json).unwrap();
-        live.safety_stops = saved.safety_stops;
         assert!(!application::safety_stop::validate_restored(&live).unwrap());
         live.bridge
             .control_mut()
@@ -612,10 +613,57 @@ async fn audit_cancel_preserves_replacement_after_original_attempt_closed() {
     let replacement = next_execute(&mut f, 1).await;
     report(&mut f, 1, &replacement, 1, wire::ExecutionPhase::Started, 7).await;
     let checkpoint = f.events.load_checkpoint().unwrap();
+    let pending = |live: &ControllerState| {
+        live.bridge
+            .attempt_history()
+            .into_iter()
+            .filter(|a| live.bridge.attempt_cancellation_pending(a.execution_id()))
+            .map(|a| a.execution_id().to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let original_pending = pending(&f.controller.lock().unwrap());
+    let cursor = f.events.latest_sequence().unwrap();
     let response = http(&f, "operator", "POST", &original, "cancel", &json!({})).await;
     assert_eq!(response.0, 409);
+    assert_eq!(response.1["code"], "execution_superseded");
+    assert_eq!(f.events.latest_sequence().unwrap(), cursor);
     assert_eq!(f.events.load_checkpoint().unwrap(), checkpoint);
     let live = f.controller.lock().unwrap();
+    assert!(live.bridge.execution_command(&original).is_some());
+    assert_eq!(pending(&live), original_pending);
     assert!(live.safety_stops.is_empty());
     assert!(!live.bridge.attempt_cancellation_pending(&replacement));
+}
+
+/// An actual SQLite save failure rolls back the cancellation receipt, stops and event suffix.
+#[tokio::test]
+async fn cancel_storage_failure_is_retryable_and_atomic() {
+    let (f, id) = running(true, actor_node).await;
+    let sql = rusqlite::Connection::open(f.directory.path().join("events.sqlite3")).unwrap();
+    let table: String = sql
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%checkpoint%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    sql.execute_batch(&format!("CREATE TRIGGER reject_cancel_save BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL,'fixture save failure'); END;")).unwrap();
+    let before = f.events.load_checkpoint().unwrap();
+    let cursor = f.events.latest_sequence().unwrap();
+    let journal = f.events.control_command_count().unwrap();
+    let (status, body) = http(&f, "operator", "POST", &id, "cancel", &json!({})).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["code"], "execution_storage_unavailable");
+    assert_eq!(before, f.events.load_checkpoint().unwrap());
+    assert_eq!(cursor, f.events.latest_sequence().unwrap());
+    assert_eq!(journal, f.events.control_command_count().unwrap());
+    assert!(f.controller.lock().unwrap().safety_stops.is_empty());
+    sql.execute_batch("DROP TRIGGER reject_cancel_save")
+        .unwrap();
+    assert_eq!(
+        http(&f, "operator", "POST", &id, "cancel", &json!({}))
+            .await
+            .0,
+        202
+    );
 }
