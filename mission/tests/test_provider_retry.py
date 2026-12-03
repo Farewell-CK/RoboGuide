@@ -50,7 +50,8 @@ def provider(replies: list[int | str]) -> Iterator[tuple[_ResponsesClient, list[
                 b"{}" if reply == "invalid-schema" else json.dumps(_response({"ok": True})).encode()
             )
             self.send_response(status)
-            self.send_header("Content-Length", str(len(raw)))
+            wire_length = len(raw) + (1 if reply == "truncated-frame" else 0)
+            self.send_header("Content-Length", str(wire_length))
             self.send_header("X-Request-Id", f"attempt-{len(posts)}")
             self.end_headers()
             if reply == "drip":
@@ -59,6 +60,8 @@ def provider(replies: list[int | str]) -> Iterator[tuple[_ResponsesClient, list[
                         break
                     self.wfile.write(bytes([byte]))
                     self.wfile.flush()
+            elif reply == "truncated-json":
+                self.wfile.write(raw[:-1])
             else:
                 self.wfile.write(raw)
 
@@ -90,7 +93,9 @@ def infer(client: _ResponsesClient, timeout: float = 2) -> JSONObject:
     )
 
 
-@pytest.mark.parametrize("initial", [429, 502, 503, 504, "disconnect"])
+@pytest.mark.parametrize(
+    "initial", [429, 502, 503, 504, "disconnect", "truncated-json", "truncated-frame"]
+)
 def test_transient_provider_recovers_with_both_attempt_timings(
     initial: int | str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -103,10 +108,11 @@ def test_transient_provider_recovers_with_both_attempt_timings(
         assert infer(client) == _response({"ok": True})
         assert len(posts) == 2 and posts[0] == posts[1]
         attempts = [json.loads(row)["http_timing"] for row in trace.calls]
-        assert [a["http_status_code"] for a in attempts] == [
-            initial if isinstance(initial, int) else None,
-            200,
-        ]
+        first_status = initial if isinstance(initial, int) else None
+        if initial in {"truncated-json", "truncated-frame"}:
+            first_status = 200
+            assert attempts[0]["failure_phase"] == "reading_body"
+        assert [a["http_status_code"] for a in attempts] == [first_status, 200]
         assert attempts[-1]["upstream_request_id"] == "attempt-2"
 
 
