@@ -320,7 +320,7 @@
                 &correlation_id,
                 &mut events,
             ),
-            Err(ControlError::InvalidProposal(reason))
+            Err(ControlError::RegistrationRejected(reason))
                 if reason.contains("shared-space")
                     && reason.contains("node-a")
                     && reason.contains("node-b")

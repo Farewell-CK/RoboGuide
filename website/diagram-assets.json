@@ -62,12 +62,12 @@
         "mission/src/roboguide_workbench/task_tools.py": "ba2829742295ed7e78f9c5dd3c2e533ead22173fa7d0cf75b372a0d3e7e5cbb5",
         "apps/integration-server/src/main.rs": "7d456365ea702482c85caca7cffd93becea1f08e4bc85b4aefa399846a1d3feb",
         "core/orchestration/src/lib.rs": "ace8d6ce61d172e8bfb11d7a8989a9ff551bb177e43f969da3f9983c99c233e8",
-        "core/control/src/lib.rs": "c64705c2f72b9dd5f64dc9ec7a6ff1137ff5e620b506ef687118bf920da98305",
+        "core/control/src/lib.rs": "12cbdc02d9f86fd0431a5ab99dc239ace89a7082e6bd5b0ce73fdcbd3a808f14",
         "core/runtime/src/lib.rs": "2e188e1188aa4d38ebbd9f29ba99ae42717d9d6183170ddbe02be8b8f6ea8dd7",
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "core/node-service/src/service/mod.rs": "f7d0d6afa92205aa8d76c5646974b4823f1388dcc96b0253bdc49a2d28a4c052",
+        "core/node-service/src/service/mod.rs": "74611a66e49c10b555749b516902e549bf9c2807b46a36d34c38d25c94b5fee8",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638"
       },
@@ -145,12 +145,12 @@
         "mission/src/roboguide_workbench/task_tools.py": "ba2829742295ed7e78f9c5dd3c2e533ead22173fa7d0cf75b372a0d3e7e5cbb5",
         "apps/integration-server/src/main.rs": "7d456365ea702482c85caca7cffd93becea1f08e4bc85b4aefa399846a1d3feb",
         "core/orchestration/src/lib.rs": "ace8d6ce61d172e8bfb11d7a8989a9ff551bb177e43f969da3f9983c99c233e8",
-        "core/control/src/lib.rs": "c64705c2f72b9dd5f64dc9ec7a6ff1137ff5e620b506ef687118bf920da98305",
+        "core/control/src/lib.rs": "12cbdc02d9f86fd0431a5ab99dc239ace89a7082e6bd5b0ce73fdcbd3a808f14",
         "core/runtime/src/lib.rs": "2e188e1188aa4d38ebbd9f29ba99ae42717d9d6183170ddbe02be8b8f6ea8dd7",
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
         "core/domain/src/memory.rs": "45d7a3a309e9a92af121e5b39762313fd9f0e960343506c9ffa629f6fc790997",
-        "core/node-service/src/service/mod.rs": "f7d0d6afa92205aa8d76c5646974b4823f1388dcc96b0253bdc49a2d28a4c052",
+        "core/node-service/src/service/mod.rs": "74611a66e49c10b555749b516902e549bf9c2807b46a36d34c38d25c94b5fee8",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638"
       },
@@ -647,7 +647,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "a93757d7ed82de320d91ff1c117443181508f98e7ae30534e34c7c1ba1bc53db",
+        "apps/integration-server/src/controller_http/server.rs": "5f18d5415622a3c6fa729d3514b2c5878d92f870a365dda35ecafd0d3e452747",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },
@@ -694,7 +694,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "a93757d7ed82de320d91ff1c117443181508f98e7ae30534e34c7c1ba1bc53db",
+        "apps/integration-server/src/controller_http/server.rs": "5f18d5415622a3c6fa729d3514b2c5878d92f870a365dda35ecafd0d3e452747",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },

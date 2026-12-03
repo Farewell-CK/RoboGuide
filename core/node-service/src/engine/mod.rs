@@ -168,6 +168,8 @@ struct EngineInner {
     events: broadcast::Sender<LocalExecutionEvent>,
     /// Process-level readiness facts emitted by Local EAIOS channel adapters.
     peer_readiness: broadcast::Sender<LocalPeerChannelReadiness>,
+    /// Latest diagnostic per configured export or observer, cleared by the next successful sample.
+    observation_failures: Mutex<BTreeMap<(&'static str, String), String>>,
     /// Optional Spatial Memory artifact stager configured independently of Node Protocol.
     artifact_stager: Option<ArtifactStager>,
     /// Node-side ledgers keyed by configured Local Memory Provider identity.

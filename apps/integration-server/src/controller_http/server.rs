@@ -299,7 +299,8 @@ fn authorize_operator_request(
                     path,
                     "/healthz" | "/readyz" | "/v1/inventory" | "/v1/state/records"
                 ) || mission_read))
-                || method == "POST" && path == "/v1/verifier-evidence")
+                || method == "POST"
+                    && matches!(path, "/v1/verifier-evidence" | "/v1/mission-goal-evidence"))
         {
             Ok(())
         } else {

@@ -8,8 +8,10 @@ use std::time::Duration;
 fn static_adoption_requires_the_exact_old_map_and_preserves_live_routes() {
     let (router, _receiver, _) = router();
     let bindings = BTreeMap::from([("node".into(), "a".repeat(64))]);
-    *router.identity_policy.lock().unwrap() =
-        NodeIdentityPolicy::RequirePeerCertificate(bindings.clone());
+    *router.identity_policy.lock().unwrap() = NodeIdentityPolicy::require_peer_certificates(
+        BTreeMap::from([("node".into(), format!("sha256:{}", "A".repeat(64)))]),
+    )
+    .unwrap();
     let command = domain::NodeIdentityAdoptionCommand {
         schema: domain::NODE_IDENTITY_ADOPTION_SCHEMA.into(),
         command_id: "adopt".into(),
@@ -352,4 +354,29 @@ fn tempfile_for_test() -> std::path::PathBuf {
     ));
     std::fs::create_dir(&path).unwrap();
     path
+}
+
+/// Only the static configuration parser accepts the optional prefix; transport matches exact DER digests.
+#[test]
+fn static_certificate_digests_normalize_only_valid_bindings() {
+    let hex = "a1".repeat(32);
+    let policy = |id: &str, digest: &str| {
+        NodeIdentityPolicy::require_peer_certificates(BTreeMap::from([(id.into(), digest.into())]))
+    };
+    for raw in [hex.clone(), hex.to_uppercase(), format!("sha256:{hex}")] {
+        let parsed = policy("node", &raw).unwrap();
+        assert!(parsed.validate_peer("node", Some(&hex)).is_ok());
+        assert!(parsed.validate_peer("other", Some(&hex)).is_err());
+        assert!(parsed.validate_peer("node", Some(&"b".repeat(64))).is_err());
+    }
+    for raw in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "g".repeat(64),
+        format!("sha256:sha256:{hex}"),
+        format!(" {hex}"),
+    ] {
+        assert!(policy("node", &raw).unwrap_err().contains("64 hex digits"));
+    }
+    assert!(policy("  ", &hex).unwrap_err().contains("empty Node ID"));
 }

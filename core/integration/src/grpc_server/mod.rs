@@ -37,18 +37,25 @@ pub enum NodeIdentityPolicy {
 impl NodeIdentityPolicy {
     /// Builds a certificate-bound identity policy after validating its exact map.
     pub fn require_peer_certificates(identities: BTreeMap<String, String>) -> Result<Self, String> {
-        if identities.is_empty()
-            || identities.iter().any(|(node, digest)| {
-                node.trim().is_empty()
-                    || digest.len() != 64
-                    || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-        {
+        if identities.is_empty() {
             return Err(
-                "Node certificate identity map must contain Node IDs and SHA-256 digests".into(),
+                "Node certificate identity map must contain at least one Node binding".into(),
             );
         }
-        Ok(Self::RequirePeerCertificate(identities))
+        let mut bindings = BTreeMap::new();
+        for (node, digest) in identities {
+            if node.trim().is_empty() {
+                return Err("Node certificate identity map contains an empty Node ID".into());
+            }
+            let hex = digest.strip_prefix("sha256:").unwrap_or(&digest);
+            if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "Node {node:?} certificate digest must contain 64 hex digits with an optional 'sha256:' prefix"
+                ));
+            }
+            bindings.insert(node, hex.to_ascii_lowercase());
+        }
+        Ok(Self::RequirePeerCertificate(bindings))
     }
 
     /// Builds a validated revisioned lifecycle identity policy.

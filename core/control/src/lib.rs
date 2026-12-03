@@ -338,6 +338,8 @@ pub enum ControlError {
         /// Physical entity occupied by the peer actor.
         physical_entity_id: PhysicalEntityId,
     },
+    /// An incoming Node declaration conflicts with current registration or resource ownership.
+    RegistrationRejected(String),
     /// A proposal or internal invariant was invalid.
     InvalidProposal(String),
     /// Control allocation authority could not be projected due to an invariant violation.
@@ -439,6 +441,9 @@ impl Display for ControlError {
                 formatter,
                 "mission actor placement {mission_id}/{actor_id} requires unavailable or ineligible node {node_id}"
             ),
+            Self::RegistrationRejected(reason) => {
+                write!(formatter, "Node registration rejected: {reason}")
+            }
             Self::InvalidProposal(reason) => write!(formatter, "invalid proposal: {reason}"),
             Self::AllocationInvariant(reason) => {
                 write!(formatter, "allocation invariant violation: {reason}")

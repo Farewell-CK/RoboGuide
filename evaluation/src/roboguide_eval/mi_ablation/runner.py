@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -83,6 +84,8 @@ def run_trial(
     delegate: JsonTransport | None = None,
 ) -> JSONObject:
     """Consume a trial once, reuse the exact first plan/review, and preserve every failure."""
+    # Each ablation sample owns exactly one provider POST, including failed observations.
+    settings = replace(settings, llm=replace(settings.llm, max_http_retries=0))
     if not 0 <= settings.prevalidation_recovery_attempts <= 2:
         raise ValueError("ablation supports at most two structural regeneration attempts")
     if not 0 <= settings.max_repair_attempts <= 2:

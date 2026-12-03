@@ -130,6 +130,7 @@ impl LocalIntegrationEngine {
                 artifact_finalizations_in_flight: Mutex::new(BTreeSet::new()),
                 events,
                 peer_readiness,
+                observation_failures: Mutex::default(),
                 artifact_stager,
                 memory_ledgers,
             }),

@@ -26,7 +26,9 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
+mod outbound;
 mod protocol_projection;
+use outbound::{SessionDelivery, spawn_outbound_pump};
 
 use protocol_projection::*;
 
@@ -95,14 +97,6 @@ impl CoalescedHeartbeatOutbox {
         self.notify.notify_one();
         Ok(())
     }
-
-    /// Reports whether the pump has a renewal to sequence.
-    fn has_pending(&self) -> bool {
-        self.pending
-            .lock()
-            .expect("heartbeat outbox lock")
-            .is_some()
-    }
 }
 
 /// Coalesces periodic State snapshots by export_id so roam congestion never queues stale telemetry.
@@ -134,7 +128,8 @@ impl CoalescedStateOutbox {
         std::mem::take(&mut *pending).into_values().collect()
     }
 
-    /// Report whether at least one State export has a queued fact.
+    /// Reports queued telemetry to the coalescing contract tests.
+    #[cfg(test)]
     fn has_pending(&self) -> bool {
         !self.pending.lock().expect("state outbox lock").is_empty()
     }
@@ -261,6 +256,7 @@ impl NodeService {
         let heartbeats = Arc::new(CoalescedHeartbeatOutbox::default());
         let state_outbox = Arc::new(CoalescedStateOutbox::default());
         let pump_session_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let delivery = Arc::new(SessionDelivery::default());
         let pump_task = spawn_outbound_pump(
             priority_rx,
             wire_tx,
@@ -268,6 +264,7 @@ impl NodeService {
             Arc::clone(&state_outbox),
             Arc::clone(&management_sequence),
             Arc::clone(&pump_session_id),
+            Arc::clone(&delivery),
         );
         outbound
             .send(NodeMessage {
@@ -369,18 +366,28 @@ impl NodeService {
         };
         let mut local_events = self.engine.subscribe();
         let mut peer_readiness_events = self.engine.subscribe_peer_channel_readiness();
-        if let Err(err) = self.replay_snapshots(&registered.session_id, &outbound) {
+        let heartbeat_task = match self
+            .spawn_heartbeat(
+                registered.clone(),
+                welcome.heartbeat_interval_ms.max(1),
+                heartbeats,
+                outbound.clone(),
+                initial_observation,
+                Arc::clone(&management_sequence),
+            )
+            .await
+        {
+            Ok(task) => task,
+            Err(err) => {
+                pump_task.abort();
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.replay_snapshots(&registered.session_id, &delivery) {
+            heartbeat_task.abort();
             pump_task.abort();
             return Err(err);
         }
-        let heartbeat_task = self.spawn_heartbeat(
-            registered.clone(),
-            welcome.heartbeat_interval_ms.max(1),
-            heartbeats,
-            outbound.clone(),
-            initial_readiness,
-            Arc::clone(&management_sequence),
-        );
         let state_task = self.spawn_state_observations(Arc::clone(&state_outbox));
         let peer_observation_task = self.spawn_peer_channel_observations(
             registered.session_id.clone(),
@@ -422,6 +429,10 @@ impl NodeService {
                             inbound_sleep
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + timeout);
+                        }
+                        if let Some(ServerPayload::Ack(ack)) = &message.message {
+                            delivery.acknowledge(ack.sequence, &self.engine)?;
+                            continue;
                         }
                         if let Some(ServerPayload::MemoryUseQuery(frame))=&message.message {
                             if frame.session_id!=registered.session_id || frame.query_json.len()>16*1024 || !integration::grpc::v0_4::supports_memory_use_query(self.engine.catalog().node_contract_version()) {return Err(NodeServiceError::Protocol("readonly use query lacks current negotiated session/bounds".into()));}
@@ -520,7 +531,7 @@ impl NodeService {
                             .map_err(|error| NodeServiceError::Protocol(format!("Memory import worker failed: {error}")))??;
                     }
                     event = local_events.recv() => self.forward_execution_event(
-                        event, &registered.session_id, &outbound,
+                        event, &registered.session_id, &outbound, &delivery,
                     )?,
                     event = peer_readiness_events.recv() => match event {
                         Ok(event) => {
@@ -552,20 +563,24 @@ impl NodeService {
     }
 
     /// Runs health observation independently so a slow local system cannot block Cancel/Execute.
-    fn spawn_heartbeat(
+    async fn spawn_heartbeat(
         &self,
         registered: Registered,
         interval_ms: u64,
         heartbeats: Arc<CoalescedHeartbeatOutbox>,
         outbound: mpsc::UnboundedSender<NodeMessage>,
-        mut previous_readiness: BTreeMap<String, bool>,
+        initial: crate::NodeObservation,
         sequence: Arc<tokio::sync::Mutex<u64>>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> Result<tokio::task::JoinHandle<()>, NodeServiceError> {
         let engine = self.engine.clone();
-        tokio::spawn(async move {
-            let mut heartbeat =
-                tokio::time::interval(std::time::Duration::from_millis(interval_ms));
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut previous_readiness = readiness_snapshot(engine.catalog(), initial.capabilities());
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        heartbeats
+            .publish(&registered, initial.status(), None, &outbound, &sequence)
+            .await?;
+        Ok(tokio::spawn(async move {
             loop {
                 heartbeat.tick().await;
                 if outbound.is_closed() {
@@ -588,7 +603,7 @@ impl NodeService {
                     return;
                 }
             }
-        })
+        }))
     }
 
     /// Periodically samples configured State channels without coupling failure to heartbeat health.
@@ -981,10 +996,16 @@ impl NodeService {
                     )?;
                     integration::grpc::v0_4::CommandReceiptStatus::CommandRejected
                 } else {
-                    let snapshot = self
-                        .execution_snapshots()?
-                        .into_iter()
-                        .find(|snapshot| snapshot.execution_id == execution_id);
+                    let mut snapshot = self.engine.execution_snapshot(&execution_id)?;
+                    if snapshot.is_none()
+                        && self
+                            .unadmitted_cancellation_observations
+                            .contains(&execution_id)
+                    {
+                        snapshot = self
+                            .engine
+                            .unadmitted_cancellation_snapshot(&execution_id)?;
+                    }
                     let snapshot = snapshot.or_else(|| {
                         (!integration::grpc::v0_4::supports_memory_preparation(
                             self.engine.catalog().node_contract_version(),
@@ -1022,7 +1043,7 @@ impl NodeService {
                 .await?;
                 Ok(())
             }
-            Some(ServerPayload::Ack(_)) | Some(ServerPayload::Error(_)) => Ok(()),
+            Some(ServerPayload::Error(_)) => Ok(()),
             _ => Err(NodeServiceError::Protocol(
                 "unexpected server message or session".to_string(),
             )),
@@ -1316,6 +1337,7 @@ impl NodeService {
         event: Result<crate::LocalExecutionEvent, broadcast::error::RecvError>,
         session_id: &str,
         outbound: &mpsc::UnboundedSender<NodeMessage>,
+        delivery: &SessionDelivery,
     ) -> Result<(), NodeServiceError> {
         match event {
             Ok(event) => outbound
@@ -1330,7 +1352,7 @@ impl NodeService {
                 })
                 .map_err(|_| NodeServiceError::Closed),
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                self.replay_snapshots(session_id, outbound)
+                self.replay_snapshots(session_id, delivery)
             }
             Err(broadcast::error::RecvError::Closed) => Err(NodeServiceError::Closed),
         }
@@ -1340,16 +1362,13 @@ impl NodeService {
     fn replay_snapshots(
         &self,
         session_id: &str,
-        outbound: &mpsc::UnboundedSender<NodeMessage>,
+        delivery: &SessionDelivery,
     ) -> Result<(), NodeServiceError> {
-        for mut snapshot in self.execution_snapshots()? {
+        let mut snapshots = self.execution_snapshots()?;
+        for snapshot in &mut snapshots {
             snapshot.session_id = session_id.to_string();
-            outbound
-                .send(NodeMessage {
-                    message: Some(NodePayload::ExecutionSnapshot(snapshot)),
-                })
-                .map_err(|_| NodeServiceError::Closed)?;
         }
+        delivery.replace_history(snapshots);
         Ok(())
     }
 }
@@ -1362,93 +1381,6 @@ fn configure_node_endpoint(endpoint: Endpoint) -> Endpoint {
         .http2_keep_alive_interval(NODE_HTTP2_KEEPALIVE_INTERVAL)
         .keep_alive_timeout(NODE_HTTP2_KEEPALIVE_TIMEOUT)
         .keep_alive_while_idle(true)
-}
-
-/// Drains reliable facts, then the latest heartbeat, then periodic State as wire capacity permits.
-fn spawn_outbound_pump(
-    mut priority_rx: mpsc::UnboundedReceiver<NodeMessage>,
-    wire_tx: mpsc::Sender<NodeMessage>,
-    heartbeats: Arc<CoalescedHeartbeatOutbox>,
-    state_outbox: Arc<CoalescedStateOutbox>,
-    management_sequence: Arc<tokio::sync::Mutex<u64>>,
-    session_id: Arc<std::sync::Mutex<Option<String>>>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut pending_state_batches: VecDeque<Vec<StateObservation>> = VecDeque::new();
-        loop {
-            let Ok(permit) = wire_tx.reserve().await else {
-                return;
-            };
-            if let Ok(message) = priority_rx.try_recv() {
-                permit.send(message);
-                continue;
-            }
-            if heartbeats.has_pending()
-                || !pending_state_batches.is_empty()
-                || state_outbox.has_pending()
-            {
-                let mut seq = management_sequence.lock().await;
-                // Number periodic frames only after all previously numbered reliable facts.
-                if let Ok(message) = priority_rx.try_recv() {
-                    permit.send(message);
-                    continue;
-                }
-                if let Some(mut beat) = heartbeats
-                    .pending
-                    .lock()
-                    .expect("heartbeat outbox lock")
-                    .take()
-                {
-                    *seq = seq.saturating_add(1);
-                    beat.sequence = *seq;
-                    permit.send(NodeMessage {
-                        message: Some(NodePayload::Heartbeat(beat)),
-                    });
-                    continue;
-                }
-                if pending_state_batches.is_empty() {
-                    let facts = state_outbox.take_all();
-                    pending_state_batches.extend(state_observation_batches(facts));
-                }
-                if let Some(observations) = pending_state_batches.pop_front()
-                    && let Some(sid) = session_id.lock().expect("session id lock").clone()
-                {
-                    *seq = seq.saturating_add(1);
-                    permit.send(NodeMessage {
-                        message: Some(NodePayload::StateObservationBatch(StateObservationBatch {
-                            session_id: sid,
-                            sequence: *seq,
-                            observations,
-                        })),
-                    });
-                    continue;
-                }
-            }
-            let heartbeat_ready = heartbeats.notify.notified();
-            let state_ready = state_outbox.notify.notified();
-            tokio::pin!(heartbeat_ready, state_ready);
-            heartbeat_ready.as_mut().enable();
-            state_ready.as_mut().enable();
-            if heartbeats.has_pending()
-                || !pending_state_batches.is_empty()
-                || state_outbox.has_pending()
-            {
-                drop(permit);
-                continue;
-            }
-            tokio::select! {
-                biased;
-                maybe = priority_rx.recv() => {
-                    let Some(message) = maybe else {
-                        return;
-                    };
-                    permit.send(message);
-                }
-                () = &mut heartbeat_ready => {},
-                () = &mut state_ready => {},
-            }
-        }
-    })
 }
 
 /// Connects a Node session with the optional certificate-bound mTLS profile.

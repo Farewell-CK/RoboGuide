@@ -182,12 +182,10 @@ impl CompiledStateExport {
             .confidence_pointer
             .as_ref()
             .map(|pointer| {
-                let confidence = response
+                let field = response
                     .pointer(pointer)
-                    .and_then(serde_json::Value::as_f64)
-                    .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                     .ok_or_else(|| MappingError::MissingSource(pointer.clone()))?;
-                Ok::<u32, MappingError>((confidence * 1_000_000.0).round() as u32)
+                confidence_millionths(pointer, field.as_f64())
             })
             .transpose()?;
         Ok(StateExportFact {
@@ -427,5 +425,30 @@ impl CompiledMemoryAvailability {
             original.push_str(&format!("\nscoped_contract: {contract:?}"));
         }
         original
+    }
+}
+
+/// Converts a normalized confidence to wire units only after checking finiteness and range.
+fn confidence_millionths(pointer: &str, value: Option<f64>) -> Result<u32, MappingError> {
+    let confidence = value
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .ok_or_else(|| MappingError::InvalidValue {
+            pointer: pointer.to_owned(),
+            detail: "confidence_pointer expects a finite number in [0.0, 1.0], not millionths",
+        })?;
+    Ok((confidence * 1_000_000.0).round() as u32)
+}
+
+#[cfg(test)]
+mod confidence_tests {
+    use super::*;
+
+    /// Non-finite floats cannot be represented as JSON numbers or promoted to valid wire evidence.
+    #[test]
+    fn nonfinite_confidence_is_invalid() {
+        assert!(matches!(
+            confidence_millionths("/confidence", Some(f64::NAN)),
+            Err(MappingError::InvalidValue { .. })
+        ));
     }
 }
