@@ -1,0 +1,4 @@
+# Thin RoboGuide adapter depends on the standalone `piper-workbench` package
+# (install via `pip install -e ../piper-workbench` or add `../piper-workbench` to PYTHONPATH).
+PyYAML>=6.0
+piper-workbench>=0.1.0
