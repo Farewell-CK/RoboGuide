@@ -156,6 +156,7 @@ def build_engine(
         capability_catalog,
         service_settings.approval_policy,
         prevalidation_recovery_attempts=planner_settings.prevalidation_recovery_attempts,
+        planning_profile=planning_profile,
         controller_preflight_enabled=service_settings.controller_preflight_enabled,
         readiness_probe=controller.readiness,
         max_deployment_recovery_attempts=service_settings.max_deployment_recovery_attempts,

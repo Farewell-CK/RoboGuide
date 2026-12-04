@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import cast
 
 from mission.models import JSONObject, JSONValue, MissionPlan, MissionPlanError, RoleRequirement
+from mission.planning_profile import DeploymentPlanningProfile
 from mission.role import CapabilityConstraint, CapabilityContractRef, OperationRef
 
 SCHEMA = "roboguide.entity-planning/v0.1"
@@ -97,7 +98,9 @@ class EntityPlanningEvidence:
         """Restore an independent copy for a model or persistence consumer."""
         return cast(JSONObject, json.loads(self.encoded))
 
-    def validate_plan(self, plan: MissionPlan) -> None:
+    def validate_plan(
+        self, plan: MissionPlan, planning_profile: DeploymentPlanningProfile | None = None
+    ) -> None:
         """Intersect per-role witnesses across tasks sharing one logical Actor."""
         from mission.plan_validation import PlanValidationError
 
@@ -107,6 +110,16 @@ class EntityPlanningEvidence:
             (ctx.context_id, r.role_id): r.actor_id for ctx in plan.contexts for r in ctx.roles
         }
         witnesses: dict[str, set[str]] = {}
+        classes: dict[str, dict[str, JSONObject]] = {}
+        if planning_profile is not None:
+            classes = {
+                cls.class_id: {
+                    _identity(fact.contract): dict(fact.attributes) for fact in cls.capabilities
+                }
+                for cls in planning_profile.capability_classes
+            }
+        class_witnesses: dict[str, set[str]] = {}
+        unknown_path = None
         for ti, task in enumerate(plan.tasks):
             for ri, role in enumerate(task.roles):
                 actor = contexts.get((task.context_id, role.context_role or ""), role.actor_id)
@@ -136,8 +149,41 @@ class EntityPlanningEvidence:
                             }
                         ]
                     )
-                if not any(entities.get(entity) is not None for entity in candidates):
-                    raise EntityPlanningUnavailable(f"{path}: entity operation support is unknown")
+                possible_classes = set(classes)
+                if bound is None and classes:
+                    if actor is not None:
+                        possible_classes = class_witnesses.setdefault(actor, possible_classes)
+                    possible_classes.intersection_update(
+                        key
+                        for key in classes
+                        if _covers_requirements(classes[key], role, allow_unknown_attributes=True)
+                    )
+                if any(entities.get(entity) is not None for entity in candidates):
+                    continue
+                if (
+                    bound is None
+                    and entities
+                    and planning_profile is not None
+                    and not possible_classes
+                ):
+                    raise PlanValidationError(
+                        [
+                            {
+                                "code": "plan.entity_profile_unsupported",
+                                "path": path,
+                                "message": (
+                                    f"{path}: no registered declaration or published class covers "
+                                    f"the accumulated requirements for Actor {actor}. "
+                                    "Revise the draft using the declared capabilities. "
+                                    "Spare entity support is unknown."
+                                ),
+                            }
+                        ]
+                    )
+                if unknown_path is None:
+                    unknown_path = path
+        if unknown_path is not None:
+            raise EntityPlanningUnavailable(f"{unknown_path}: entity operation support is unknown")
 
 
 def _supports(row: JSONObject, role: RoleRequirement) -> bool:
@@ -146,10 +192,22 @@ def _supports(row: JSONObject, role: RoleRequirement) -> bool:
     capabilities = cast(dict[str, JSONObject], row["capabilities"])
     if _identity(role.execution.operation) not in operations:
         return False
+    return _covers_requirements(capabilities, role)
+
+
+def _covers_requirements(
+    capabilities: dict[str, JSONObject],
+    role: RoleRequirement,
+    *,
+    allow_unknown_attributes: bool = False,
+) -> bool:
+    """Check the catalog-validated baseline contracts and attribute predicates together."""
     for requirement in role.capabilities:
         attributes = capabilities.get(_identity(requirement.contract))
         if attributes is None or not all(
-            _matches(attributes.get(c.attribute), c) for c in requirement.constraints
+            (allow_unknown_attributes and c.attribute not in attributes)
+            or _matches(attributes.get(c.attribute), c)
+            for c in requirement.constraints
         ):
             return False
     return True

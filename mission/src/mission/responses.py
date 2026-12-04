@@ -110,6 +110,7 @@ def _validate_plan_output(
     grounding_context: GroundingContextSnapshot,
     execution_profile: DeploymentExecutionProfile | None,
     execution_planning_evidence: ExecutionPlanningEvidence | None = None,
+    planning_profile: DeploymentPlanningProfile | None = None,
 ) -> MissionPlan:
     """Validate one generated draft against identity, implementation, and Catalog boundaries."""
     plan = MissionPlan.from_json(value)
@@ -153,7 +154,7 @@ def _validate_plan_output(
             [{"code": "plan.capability_catalog_invalid", "path": "/", "message": str(error)}]
         ) from error
     if grounding_context.entity_planning is not None:
-        grounding_context.entity_planning.validate_plan(plan)
+        grounding_context.entity_planning.validate_plan(plan, planning_profile)
     validate_satisfaction_policy(plan, satisfaction_policy, grounding_context.semantic_evidence)
     return plan
 
@@ -172,6 +173,7 @@ def _validated_provider_draft(
     plan_validator: Callable[[MissionPlan], None] | None = None,
     provider_plan_profile: str = ECHO_OBJECTIVE_PROFILE,
     compact_planner_output: bool = False,
+    planning_profile: DeploymentPlanningProfile | None = None,
 ) -> MissionPlan:
     """Normalize and admit a Planner or Repairer output with durable rejection payloads."""
     try:
@@ -203,6 +205,7 @@ def _validated_provider_draft(
             grounding_context,
             execution_profile,
             execution_planning_evidence,
+            planning_profile,
         )
         if provider_plan_profile == HOST_OBJECTIVE_PROFILE:
             record_plan_assembly(provider_output, plan.to_json(), grounded_intent.to_json())
@@ -1021,6 +1024,7 @@ class ResponsesMissionPlanner:
             self._plan_validator,
             self._settings.provider_plan_profile,
             compact_planner_output=compact,
+            planning_profile=self._planning_profile,
         )
 
 
@@ -1319,6 +1323,7 @@ class ResponsesMissionRepairer:
                     self._execution_planning_evidence,
                     self._plan_validator,
                     self._settings.provider_plan_profile,
+                    planning_profile=self._planning_profile,
                 )
             explanation = raw["explanation"]
             if not isinstance(explanation, str):
@@ -1486,6 +1491,7 @@ class ResponsesMissionRepairer:
             self._execution_planning_evidence,
             self._plan_validator,
             self._settings.provider_plan_profile,
+            planning_profile=self._planning_profile,
         )
 
 

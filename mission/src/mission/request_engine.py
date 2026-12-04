@@ -35,6 +35,7 @@ from mission.grounding_reader import EmptyMissionGroundingReader, MissionGroundi
 from mission.intent import GroundedIntent
 from mission.models import JSONObject, MissionPlan
 from mission.planners import MissionPlanner
+from mission.planning_profile import DeploymentPlanningProfile
 from mission.posture_verifier import PostureGoalVerifier
 from mission.provenance import implementation_identity, trace_deliberation
 from mission.provenance import snapshot as provenance_snapshot
@@ -146,6 +147,7 @@ class MissionRequestEngine:
         deployment_recovery_timeout_ms: int = 900_000,
         readiness_probe: Callable[[], bool] | None = None,
         posture_verifier: PostureGoalVerifier | None = None,
+        planning_profile: DeploymentPlanningProfile | None = None,
     ) -> None:
         """Retain bounded dependencies and fail interrupted transitions closed on startup."""
         if max_repair_attempts < 0:
@@ -161,6 +163,7 @@ class MissionRequestEngine:
         self._planner = planner
         self._controller = controller
         self._capability_catalog = capability_catalog
+        self._planning_profile = planning_profile
         self._approval_policy = (
             ApprovalPolicy.from_contracts(approval_policy)
             if isinstance(approval_policy, frozenset)
@@ -961,7 +964,7 @@ class MissionRequestEngine:
         self._capability_catalog.validate_plan(plan)
         context = self._require_grounding_context(record)
         if context.entity_planning is not None:
-            context.entity_planning.validate_plan(plan)
+            context.entity_planning.validate_plan(plan, self._planning_profile)
         revision = record.draft_revision + 1
         return self._update(
             record,
