@@ -1,0 +1,8 @@
+private/
+run/
+logs/
+state/
+*.pem
+*.key
+*.env
+phone-*.txt
