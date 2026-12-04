@@ -18,6 +18,10 @@ python tools/deployment/deployment_profile.py   --profile /absolute/profile.json
 
 健康、readiness、metrics 与业务满足分开。write-disabled 后按已提交视图排查，保留原 generation、预算与 ownership；恢复探针由 recovery-admin 在原 writer 中验证，不手工清除 SQL fence。
 
+库存中的 `liveness_observed_at_ms` 和 `received_at_ms` 分别记录会话存活证据和已接纳健康报告的本地接收时间。健康分类切换时，Controller 先按 FIFO 接纳新分类的首条心跳，再使用该段内最新同类心跳的实际接收时间。两者在转换排队期间可能暂时不同。
+
+每次 `GET /readyz` 都会检查当前写权限和失写栅栏，并实际执行 SQLite 写事务探针。探针和无变化的定时事务可复用已验证的同一提交。外部 SQL 提交会触发完整 checkpoint 和 journal 校验。重启后需要本进程完成一次完整提交，才能省略无变化的定时事务。
+
 Prometheus/Alertmanager 配置来自显式 endpoints/TLS/budgets。短窗口 firing/resolved 证明软件路径，不证明长期 SLO 或人工响应。依据[观测合同](reference/observability-v0.1.md)部署，并检查队列/drop coverage。
 
 各入口默认同时连接 128，显式范围 1–1024；Node 每连接 stream 默认 16，范围 1–128。

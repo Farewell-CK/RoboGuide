@@ -2,6 +2,170 @@
 
 use super::*;
 
+/// Times real steady readiness probes and unchanged timer transactions over the same committed bytes.
+#[test]
+#[ignore = "explicit SQLite checkpoint read benchmark"]
+fn steady_checkpoint_probe_benchmark() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = SqliteEventLog::open(directory.path().join("probes.sqlite3")).unwrap();
+    let raw = format!(r#"{{"original":"{}"}}"#, "x".repeat(4 * 1024 * 1024));
+    log.begin_batch().unwrap();
+    save(&log, "baseline", &raw);
+    let mut readiness = Vec::new();
+    let mut rollback = Vec::new();
+    for index in 0..68 {
+        let start = std::time::Instant::now();
+        log.readiness().unwrap();
+        let readiness_us = start.elapsed().as_micros();
+        let start = std::time::Instant::now();
+        log.begin_batch().unwrap();
+        assert!(
+            log.rollback_unchanged_internal_batch("timer-unit/v1", &raw)
+                .unwrap()
+        );
+        let rollback_us = start.elapsed().as_micros();
+        if index >= 4 {
+            readiness.push(readiness_us);
+            rollback.push(rollback_us);
+        }
+    }
+    for (stage, mut samples) in [("readiness", readiness), ("unchanged_batch", rollback)] {
+        samples.sort_unstable();
+        let n = samples.len();
+        println!(
+            "stage={stage} bytes={} n={n} p50_us={} p95_us={}",
+            raw.len(),
+            samples[n.div_ceil(2) - 1],
+            samples[(n * 95).div_ceil(100) - 1]
+        );
+    }
+    assert_eq!(log.control_command_count().unwrap(), 1);
+}
+
+/// Counts actual SQLite requests for checkpoint bytes and journal digests on this connection.
+fn observe_authority_reads(log: &SqliteEventLog) -> Arc<[std::sync::atomic::AtomicUsize; 2]> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let reads: Arc<[std::sync::atomic::AtomicUsize; 2]> = Arc::default();
+    let counts = reads.clone();
+    log.connection
+        .lock()
+        .unwrap()
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name,
+                column_name,
+            } = context.action
+            {
+                let slot = match (table_name, column_name) {
+                    ("controller_checkpoint", "checkpoint_json") => Some(0),
+                    ("control_command_journal", "resulting_state_digest") => Some(1),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    counts[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Authorization::Allow
+        }));
+    reads
+}
+
+/// Steady probes reuse one full validation and still acquire the actual SQLite write lock.
+#[test]
+fn unchanged_probes_read_authority_once_and_keep_the_write_probe() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("probe.sqlite3");
+    let log = SqliteEventLog::open(&path).unwrap();
+    let raw = format!(r#"{{"original":"{}"}}"#, "x".repeat(2 * 1024 * 1024));
+    log.begin_batch().unwrap();
+    save(&log, "baseline", &raw);
+    let reads = observe_authority_reads(&log);
+    log.readiness().unwrap();
+    let first = reads.each_ref().map(|count| count.load(Relaxed));
+    assert!(first.into_iter().all(|count| count > 0));
+    for _ in 0..16 {
+        log.record_service_access("artifact", "reader", "GET", "/bytes", "allowed")
+            .unwrap();
+        log.readiness().unwrap();
+        log.begin_batch().unwrap();
+        assert!(
+            log.rollback_unchanged_internal_batch("timer-unit/v1", &raw)
+                .unwrap()
+        );
+    }
+    assert_eq!(reads.each_ref().map(|count| count.load(Relaxed)), first);
+    let other = Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    log.connection
+        .lock()
+        .unwrap()
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    assert!(matches!(
+        log.readiness(),
+        Err(SqliteEventLogError::Sqlite(_))
+    ));
+    other.execute_batch("ROLLBACK").unwrap();
+    log.readiness().unwrap();
+    other
+        .execute(
+            "INSERT INTO event_log_metadata VALUES('foreign','unrelated')",
+            [],
+        )
+        .unwrap();
+    log.readiness().unwrap();
+    assert!(
+        reads
+            .iter()
+            .zip(first)
+            .all(|(count, before)| count.load(Relaxed) > before)
+    );
+    log.begin_batch().unwrap();
+    assert!(
+        !log.rollback_unchanged_internal_batch("timer-unit/v1", &raw)
+            .unwrap()
+    );
+    log.rollback_batch().unwrap();
+    drop(log);
+    let reopened = SqliteEventLog::open(path).unwrap();
+    let cold = observe_authority_reads(&reopened);
+    reopened.readiness().unwrap();
+    assert!(cold.iter().all(|count| count.load(Relaxed) > 0));
+    other
+        .execute(
+            "UPDATE control_command_journal SET resulting_state_digest='invalid'",
+            [],
+        )
+        .unwrap();
+    assert!(reopened.readiness().is_err());
+    reopened.begin_batch().unwrap();
+    assert!(
+        reopened
+            .rollback_unchanged_internal_batch("timer-unit/v1", &raw)
+            .is_err()
+    );
+    reopened.rollback_batch().unwrap();
+}
+
+/// Matching commit counters cannot turn a trigger-modified checkpoint into proof.
+#[test]
+fn probe_verifies_actual_bytes_after_a_triggered_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = SqliteEventLog::open(directory.path().join("probe.sqlite3")).unwrap();
+    log.connection.lock().unwrap().execute_batch("CREATE TRIGGER alter_snapshot AFTER INSERT ON controller_checkpoint BEGIN UPDATE controller_checkpoint SET checkpoint_json='{}' WHERE singleton=1; END").unwrap();
+    log.begin_batch().unwrap();
+    let raw = r#"{"original":true}"#;
+    save(&log, "baseline", raw);
+    assert!(log.readiness().is_err());
+    log.begin_batch().unwrap();
+    assert!(
+        log.rollback_unchanged_internal_batch("timer-unit/v1", raw)
+            .is_err()
+    );
+    log.rollback_batch().unwrap();
+}
+
 /// Durable audit-only requests preserve the exact authority snapshot without new authority commands.
 #[test]
 fn actual_durable_audit_does_not_force_an_unchanged_authority_commit() {

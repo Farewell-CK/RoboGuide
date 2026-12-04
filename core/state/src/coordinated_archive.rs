@@ -580,7 +580,7 @@ impl SqliteEventLog {
         *self
             .committed_sql_witness
             .lock()
-            .map_err(|_| SqliteEventLogError::LockPoisoned)? = Some(sql_witness);
+            .map_err(|_| SqliteEventLogError::LockPoisoned)? = Some(sql_witness.into());
         Ok(())
     }
 

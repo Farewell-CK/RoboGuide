@@ -16,4 +16,5 @@ libc = "0.2"
 
 [dev-dependencies]
 artifact-store = { path = "../artifact-store" }
+rusqlite = { version = "0.37", features = ["hooks"] }
 tempfile = "3"
