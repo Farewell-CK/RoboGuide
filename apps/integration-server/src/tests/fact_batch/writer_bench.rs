@@ -52,6 +52,18 @@ fn benchmark_registration(index: usize) -> wire::NodeRegistration {
 #[tokio::test]
 #[ignore = "explicit CPU and FULL/WAL I/O benchmark; run with --ignored --nocapture"]
 async fn five_node_writer_benchmark() {
+    measure_writer(false).await;
+}
+
+/// Measures five queued heartbeats with the same populated checkpoint as the mixed writer benchmark.
+#[tokio::test]
+#[ignore = "explicit five-node heartbeat writer benchmark"]
+async fn five_node_idle_heartbeat_benchmark() {
+    measure_writer(true).await;
+}
+
+/// Seeds both workloads identically, then optionally measures only unchanged health reports.
+async fn measure_writer(heartbeat_only: bool) {
     let mut fixture = Fixture::with_peers(5, benchmark_registration).await;
     let sample = Arc::new(Sample::default());
     let diagnostics = ports::DiagnosticHandle::new(sample.clone());
@@ -61,7 +73,7 @@ async fn five_node_writer_benchmark() {
         fixture.clock.0.store(now, Ordering::Relaxed);
         let mut facts = Vec::new();
         for i in 0..5 {
-            if (seq + i as u64).is_multiple_of(2) {
+            if (heartbeat_only && seq > 8) || (seq + i as u64).is_multiple_of(2) {
                 facts.push(fixture.heartbeat(i, seq, now).await);
             } else {
                 let peer = &fixture.peers[i];

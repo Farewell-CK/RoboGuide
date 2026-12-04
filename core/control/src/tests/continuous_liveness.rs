@@ -49,6 +49,7 @@ fn fixture() -> (
         first_received_at: TimestampMs::new(1_000),
         last_received_at: TimestampMs::new(21_000),
         maximum_gap_ms: 5_000,
+        reported_health_first_sequence: 1,
         reported_health: None,
     };
     (control, state, events, evidence)
@@ -103,6 +104,7 @@ fn continuous_ingress_renews_control_without_refreshing_health() {
                 evidence.lease_id.clone(),
                 NodeStatus::new(NodeHealth::Online, TimestampMs::new(999_999)),
             ),
+            1,
             TimestampMs::new(1_000),
             TimestampMs::new(22_000),
             15_000,
@@ -160,6 +162,7 @@ fn queued_decision_must_recheck_expired_health_and_lease_without_renewal() {
                 evidence.lease_id.clone(),
                 NodeStatus::new(NodeHealth::Online, TimestampMs::new(99_999)),
             ),
+            2,
             TimestampMs::new(2_000),
             TimestampMs::new(2_000),
             15_000,
@@ -281,6 +284,7 @@ fn actual_unchanged_health_ingress_is_separate_from_liveness_and_does_not_renew_
                 evidence.lease_id.clone(),
                 NodeStatus::new(NodeHealth::Online, TimestampMs::new(1000)),
             ),
+            1,
             TimestampMs::new(1000),
             TimestampMs::new(24_000),
             15_000,
@@ -305,6 +309,7 @@ fn actual_unchanged_health_ingress_is_separate_from_liveness_and_does_not_renew_
                     evidence.lease_id.clone(),
                     NodeStatus::new(NodeHealth::Offline, TimestampMs::new(1000))
                 ),
+                2,
                 TimestampMs::new(1000),
                 TimestampMs::new(24_000),
                 15_000,
@@ -313,6 +318,125 @@ fn actual_unchanged_health_ingress_is_separate_from_liveness_and_does_not_renew_
             )
             .is_err()
     );
+}
+
+/// A later Online run must wait for both FIFO transitions before covering its queued peers.
+#[test]
+fn queued_health_transitions_gate_each_subsequent_run() {
+    let (mut control, mut state, mut events, mut evidence) = fixture();
+    let at = |seq| TimestampMs::new(seq * 1000);
+    let id = evidence.node_id.clone();
+    let lease = evidence.lease_id.clone();
+    let fifo = |control: &mut ControlPlane,
+                state: &mut InMemorySharedNodeState,
+                events: &mut RecordingEvents,
+                seq,
+                health,
+                decision| {
+        control
+            .accept_received_heartbeat(
+                state,
+                NodeHeartbeat::new(id.clone(), lease.clone(), NodeStatus::new(health, at(seq))),
+                seq,
+                at(seq),
+                at(decision),
+                15_000,
+                &trace(),
+                events,
+            )
+            .unwrap();
+    };
+    for seq in 1..=3 {
+        fifo(
+            &mut control,
+            &mut state,
+            &mut events,
+            seq,
+            NodeHealth::Online,
+            seq,
+        );
+    }
+    evidence.last_sequence = 8;
+    evidence.last_received_at = at(8);
+    evidence.maximum_gap_ms = 1000;
+    evidence.reported_health_first_sequence = 5;
+    evidence.reported_health = Some(NodeStatus::new(NodeHealth::Online, at(8)));
+    assert!(
+        control
+            .accept_session_liveness(&mut state, &evidence, at(9), &trace(), &mut events)
+            .unwrap()
+    );
+    let refresh = |control: &mut ControlPlane,
+                   state: &mut InMemorySharedNodeState,
+                   events: &mut RecordingEvents| {
+        control
+            .accept_session_reported_health(state, &evidence, at(9), &trace(), events)
+            .unwrap()
+    };
+    assert!(!refresh(&mut control, &mut state, &mut events));
+    assert_eq!(
+        state.node(&id).unwrap().reported_status_received_at(),
+        at(3)
+    );
+    let before = events.records.len();
+    fifo(
+        &mut control,
+        &mut state,
+        &mut events,
+        4,
+        NodeHealth::Offline,
+        9,
+    );
+    assert_eq!(
+        state.node(&id).unwrap().reported_status().health(),
+        NodeHealth::Offline
+    );
+    assert!(!refresh(&mut control, &mut state, &mut events));
+    fifo(
+        &mut control,
+        &mut state,
+        &mut events,
+        5,
+        NodeHealth::Online,
+        9,
+    );
+    assert!(refresh(&mut control, &mut state, &mut events));
+    assert_eq!(
+        state.node(&id).unwrap().reported_status_received_at(),
+        at(8)
+    );
+    for seq in 6..=8 {
+        fifo(
+            &mut control,
+            &mut state,
+            &mut events,
+            seq,
+            NodeHealth::Online,
+            9,
+        );
+        assert_eq!(
+            state.node(&id).unwrap().reported_status_received_at(),
+            at(8)
+        );
+    }
+    assert_eq!(events.records.len(), before + 2);
+    fifo(
+        &mut control,
+        &mut state,
+        &mut events,
+        9,
+        NodeHealth::Offline,
+        9,
+    );
+    assert_eq!(
+        state.node(&id).unwrap().reported_status().health(),
+        NodeHealth::Offline
+    );
+    assert_eq!(
+        state.node(&id).unwrap().reported_status_received_at(),
+        at(9)
+    );
+    assert_eq!(events.records.len(), before + 3);
 }
 
 /// Session mismatch, future input, changed health and expiry cannot lend any health freshness.

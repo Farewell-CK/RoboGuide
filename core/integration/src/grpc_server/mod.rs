@@ -676,13 +676,13 @@ impl GrpcNodeRouter {
             evidence.maximum_gap_ms = evidence.maximum_gap_ms.max(gap);
             evidence.last_sequence = heartbeat.sequence;
             evidence.last_received_at = at;
-            if let Some(previous) = &mut evidence.reported_health {
-                if previous.health() == health {
-                    *previous = reported;
-                } else {
-                    evidence.reported_health = None;
-                }
+            if evidence
+                .reported_health
+                .is_none_or(|previous| previous.health() != health)
+            {
+                evidence.reported_health_first_sequence = heartbeat.sequence;
             }
+            evidence.reported_health = Some(reported);
         } else {
             route.liveness_evidence = Some(domain::NodeSessionLivenessEvidence {
                 node_id: domain::NodeId::new(node_id)
@@ -696,6 +696,7 @@ impl GrpcNodeRouter {
                 first_received_at: at,
                 last_received_at: at,
                 maximum_gap_ms: gap,
+                reported_health_first_sequence: heartbeat.sequence,
                 reported_health: Some(reported),
             });
         }

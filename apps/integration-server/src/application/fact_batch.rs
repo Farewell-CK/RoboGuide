@@ -194,33 +194,19 @@ impl<C: Clock> NodeFactDriver<'_, C> {
         inputs: Vec<(GrpcNodeEvent, Option<NodeFactMetadata>)>,
         input_digest: String,
     ) -> Result<Vec<Result<(), String>>, DriverError> {
-        let lock = StageObservation::start(
-            self.diagnostics,
-            DiagnosticKind::Other,
-            DiagnosticStage::ControllerLock,
-            None,
-        );
-        let live = self
-            .controller
-            .lock()
-            .map_err(|_| "controller lock is poisoned")?;
-        drop(lock);
-        let cloning = StageObservation::start(
-            self.diagnostics,
-            DiagnosticKind::Other,
-            DiagnosticStage::Clone,
-            None,
-        );
-        let mut working = live.clone();
-        drop(live);
-        drop(cloning);
+        // Until the first success, the original live state is the rollback point.
+        let mut working: Option<ControllerState> = None;
         let only_periodic = inputs.iter().all(|(event, _)| {
             matches!(event, GrpcNodeEvent::NodeMessage { message, .. }
                 if matches!(message.message, Some(
                     integration::grpc::v0_4::node_message::Message::Heartbeat(_)
                     | integration::grpc::v0_4::node_message::Message::StateObservationBatch(_))))
         });
-        let single_periodic = only_periodic && inputs.len() == 1;
+        let heartbeats_only = inputs.iter().all(|(event, _)| {
+            matches!(event,
+            GrpcNodeEvent::NodeMessage { message, .. } if matches!(message.message,
+                Some(integration::grpc::v0_4::node_message::Message::Heartbeat(_))))
+        });
         let mut dispositions = Vec::with_capacity(inputs.len());
         let mut rejected_sessions = BTreeSet::new();
         let correlation = domain::CorrelationId::new("integration-server")?;
@@ -247,18 +233,38 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                 ));
                 continue;
             }
-            // Rejection of a sole periodic input discards the entire private batch and SQL
-            // savepoint. Mixed batches keep an isolated candidate for every input.
-            let mut isolated = (!single_periodic).then(|| {
+            let bridge_only = heartbeats_only && working.is_some();
+            let mut isolated = if bridge_only {
+                None
+            } else {
                 let _cloning = StageObservation::start(
                     self.diagnostics,
                     kind,
                     DiagnosticStage::Clone,
                     identity,
                 );
-                working.clone()
-            });
-            let candidate = isolated.as_mut().unwrap_or(&mut working);
+                Some(match &working {
+                    Some(prefix) => prefix.clone(),
+                    None => {
+                        let lock = StageObservation::start(
+                            self.diagnostics,
+                            kind,
+                            DiagnosticStage::ControllerLock,
+                            identity,
+                        );
+                        let live = self
+                            .controller
+                            .lock()
+                            .map_err(|_| "controller lock is poisoned")?;
+                        drop(lock);
+                        live.clone()
+                    }
+                })
+            };
+            let candidate = isolated
+                .as_mut()
+                .or(working.as_mut())
+                .expect("private candidate or accepted prefix");
             let now = self.clock.now();
             let received = metadata.as_ref().map_or(now, |meta| meta.received_at);
             let registration = matches!(event, GrpcNodeEvent::Registered { .. });
@@ -274,6 +280,24 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                 _ => None,
             };
             let transition = self.events.with_input_savepoint(|| {
+                // A heartbeat can be rejected only during bridge ingestion. All subsequent
+                // application reductions either succeed or abort the entire private batch.
+                if bridge_only {
+                    let mut bridge = {
+                        let _cloning = StageObservation::start(
+                            self.diagnostics,
+                            kind,
+                            DiagnosticStage::Clone,
+                            identity,
+                        );
+                        candidate.bridge.clone()
+                    };
+                    bridge
+                        .consume_received(event, received, now, &correlation)
+                        .map_err(classify_fact_error)?;
+                    candidate.bridge = bridge;
+                    return self.finish_fact(candidate, false, now, &correlation);
+                }
                 if let GrpcNodeEvent::NodeMessage {
                     node_id,
                     session_id,
@@ -382,13 +406,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                         .map_err(FactFailure::Rejected)?;
                     }
                 }
-                safety_stop::tick(candidate, now).map_err(|error| {
-                    FactFailure::Fatal(Box::new(orchestration::IntegrationRuntimeError::Protocol(
-                        error,
-                    )))
-                })?;
-                self.derive(candidate, registration, now, &correlation)
-                    .map_err(FactFailure::Fatal)
+                self.finish_fact(candidate, registration, now, &correlation)
             })?;
             drop(reduction);
             if let Some(error) = self.events.take_error()? {
@@ -397,7 +415,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             match transition {
                 Ok(()) => {
                     if let Some(accepted) = isolated {
-                        working = accepted;
+                        working = Some(accepted);
                     }
                     dispositions.push(Ok(()));
                 }
@@ -410,7 +428,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                 Err(FactFailure::Fatal(error)) => return Err(error),
             }
         }
-        if dispositions.iter().all(Result::is_err) {
+        let Some(mut working) = working else {
             self.events.rollback_batch()?;
             // Keep rejected-session behavior independent of batch composition.  A batch that
             // contains no accepted input still has to fence every route whose fact was rejected;
@@ -420,7 +438,7 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                 self.router.fence_current_session(&node, &session)?;
             }
             return Ok(dispositions);
-        }
+        };
         let serialization = StageObservation::start(
             self.diagnostics,
             DiagnosticKind::Other,
@@ -502,6 +520,23 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             eprintln!("durable command outbox delivery deferred: {error}");
         }
         Ok(dispositions)
+    }
+
+    /// After ingestion and receipts, every failure aborts the entire uncommitted transaction.
+    fn finish_fact(
+        &self,
+        candidate: &mut ControllerState,
+        registration: bool,
+        now: domain::TimestampMs,
+        correlation: &domain::CorrelationId,
+    ) -> Result<(), FactFailure> {
+        safety_stop::tick(candidate, now).map_err(|error| {
+            FactFailure::Fatal(Box::new(orchestration::IntegrationRuntimeError::Protocol(
+                error,
+            )))
+        })?;
+        self.derive(candidate, registration, now, correlation)
+            .map_err(FactFailure::Fatal)
     }
 
     /// Runs the unchanged authority sequence; registration still cannot activate Ready work.

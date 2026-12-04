@@ -18,6 +18,10 @@ This inspects declarations and local files. Add `--probe` only for a profile tar
 
 Health, readiness, metrics and semantic satisfaction are separate. After write-disabled, inspect committed views and retain original generation, budget and ownership. A recovery-admin probe validates the original writer; manually clearing SQL fences is not recovery.
 
+Inventory exposes the local receipt times of session liveness evidence (`liveness_observed_at_ms`) and accepted health reports (`received_at_ms`). When health changes, the Controller first accepts the new classification's first heartbeat in FIFO order. It can then use the latest actual receive time in that run. The two timestamps can temporarily differ while a transition is queued.
+
+Each `GET /readyz` checks current write authority and the write failure fence, then probes an actual SQLite write transaction. Readiness and unchanged timer transactions can reuse verification of the same commit. An external SQL commit triggers full checkpoint and journal verification. After restart, the process must make a complete commit before it can elide an unchanged timer transaction.
+
 Prometheus/Alertmanager configuration comes from explicit endpoints/TLS/budgets. Short firing/resolved observations establish software paths, not long-term SLO or human acknowledgement. Follow the [observability contract](reference/observability-v0.1.md) and inspect queue/drop coverage.
 
 Listeners default to 128 concurrent connections, with explicit limits from 1 to 1024. Node streams

@@ -81,6 +81,45 @@ async fn readiness_waits_for_original_application_batch_without_false_503() {
     assert_eq!(log.control_command_count().unwrap(), committed_commands);
 }
 
+/// A warm and a reopened HTTP probe both reject a checkpoint detached from its journal.
+#[tokio::test]
+async fn readiness_rereads_external_checkpoint_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.sqlite3");
+    let log = state::SqliteEventLog::open(&path).unwrap();
+    let live = controller(&log);
+    let gate = Arc::new(application::ApplicationWriter::default());
+    log.begin_batch().unwrap();
+    log.save_checkpoint(
+        SERVER_CHECKPOINT_SCHEMA,
+        &server_checkpoint_json(&live.lock().unwrap()).unwrap(),
+    )
+    .unwrap();
+    log.commit_batch().unwrap();
+    for _ in 0..2 {
+        assert!(
+            probe(live.clone(), log.clone(), gate.clone())
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+    }
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute("UPDATE controller_checkpoint SET checkpoint_json='{}'", [])
+        .unwrap();
+    assert!(
+        probe(live, log, gate.clone())
+            .await
+            .starts_with("HTTP/1.1 503")
+    );
+    let reopened = state::SqliteEventLog::open(&path).unwrap();
+    assert!(
+        probe(controller(&reopened), reopened, gate)
+            .await
+            .starts_with("HTTP/1.1 503")
+    );
+}
+
 /// Waiting for an ordinary writer does not clear the original durable failure fence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readiness_still_refuses_actual_disabled_write_authority() {

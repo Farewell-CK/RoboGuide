@@ -23,7 +23,9 @@ pub struct NodeSessionLivenessEvidence {
     pub last_received_at: TimestampMs,
     /// Maximum elapsed milliseconds from activation/each heartbeat to its successor.
     pub maximum_gap_ms: u64,
-    /// Actual latest health payload only while its classification stayed unchanged in this session.
+    /// First wire heartbeat in the current uninterrupted run of the same health classification.
+    pub reported_health_first_sequence: u64,
+    /// Actual latest health payload in that run, at its original receive time.
     /// None remains liveness-only evidence and cannot refresh any reported health.
     pub reported_health: Option<NodeStatus>,
 }

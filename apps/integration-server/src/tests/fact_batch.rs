@@ -688,6 +688,109 @@ async fn single_and_multi_fact_batches_have_equivalent_durable_traces() {
     assert_eq!(trace(&one), trace(&many));
 }
 
+/// The HTTP view follows real queued transitions before its unchanged-health clock catches up.
+#[tokio::test]
+async fn inventory_recovers_health_freshness_after_fifo_transitions() {
+    let mut fixture = Fixture::new().await;
+    for seq in 1..=2 {
+        let first = fixture.heartbeat(0, seq, seq * 1000).await;
+        fixture.run(vec![first]).unwrap();
+        fixture.ack(0, seq).await;
+    }
+    let before = fixture.events.decoded_events().unwrap().len();
+    let mut queue = std::collections::VecDeque::new();
+    for seq in 3..=8 {
+        let health = if seq == 4 { "offline" } else { "online" };
+        queue.push_back(
+            fixture
+                .heartbeat_with_health(0, seq, seq * 1000, health)
+                .await,
+        );
+    }
+    fixture.clock.0.store(8500, Ordering::Relaxed);
+    for (seq, health, received) in [
+        (3, "Online", 3000),
+        (4, "Offline", 4000),
+        (5, "Online", 5000),
+        (6, "Online", 8000),
+        (7, "Online", 8000),
+        (8, "Online", 8000),
+    ] {
+        assert!(
+            tokio::time::timeout(Duration::ZERO, fixture.peers[0].incoming.message())
+                .await
+                .is_err()
+        );
+        fixture.run(vec![queue.pop_front().unwrap()]).unwrap();
+        fixture.ack(0, seq).await;
+        let (status, view) = super::admission::request(
+            &fixture.controller,
+            &fixture.events,
+            "GET",
+            "/v1/inventory",
+            b"",
+        )
+        .await;
+        assert!(status.contains("200"), "{status}");
+        let worker = view["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["node_id"] == "worker-0")
+            .unwrap();
+        assert_eq!(worker["liveness"], "Reachable");
+        assert_eq!(worker["liveness_observed_at_ms"], 8000);
+        assert_eq!(worker["reported_health"], health);
+        assert_eq!(worker["source_observed_at_ms"], received);
+        assert_eq!(worker["received_at_ms"], received);
+    }
+    let offline = fixture.heartbeat_with_health(0, 9, 9000, "offline").await;
+    fixture.run(vec![offline]).unwrap();
+    fixture.ack(0, 9).await;
+    let events = fixture.events.decoded_events().unwrap();
+    let transitions: Vec<_> = events[before..].iter()
+        .filter(|event| matches!(event.payload(), domain::EventPayload::NodeHeartbeatAccepted { node_id, lease_id }
+            if node_id.as_str() == "worker-0" && lease_id.as_str() == fixture.peers[0].lease))
+        .map(|event| event.timestamp().as_millis()).collect();
+    assert_eq!(transitions, [4000, 5000, 9000]);
+}
+
+/// A late peer's expired lease can reject a heartbeat after another peer succeeded in the same batch.
+#[tokio::test]
+async fn rejected_heartbeat_preserves_the_accepted_prefix() {
+    let mut fixture = Fixture::new().await;
+    for seq in 1..4 {
+        let fresh = fixture.heartbeat(0, seq, seq * 5000).await;
+        fixture.run(vec![fresh]).unwrap();
+        fixture.ack(0, seq).await;
+    }
+    let before = fixture.events.load_checkpoint().unwrap();
+    let fresh = fixture.heartbeat(0, 4, 20_000).await;
+    let expired = fixture.heartbeat(1, 1, 20_000).await;
+    fixture.run(vec![fresh, expired]).unwrap();
+    fixture.ack(0, 4).await;
+    let error = tokio::time::timeout(Duration::from_secs(2), fixture.peers[1].incoming.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(fixture.events.load_checkpoint().unwrap(), before);
+    let live = fixture.controller.lock().unwrap();
+    let state = live.bridge.state();
+    let accepted = state
+        .node(&domain::NodeId::new("worker-0").unwrap())
+        .unwrap();
+    assert_eq!(accepted.reported_status_received_at().as_millis(), 20_000);
+    let rejected = state
+        .node(&domain::NodeId::new("worker-1").unwrap())
+        .unwrap();
+    assert_eq!(
+        rejected.reported_status().health(),
+        domain::NodeHealth::Offline
+    );
+    assert!(rejected.reported_status_received_at().as_millis() < 5000);
+}
+
 /// Idle heartbeats advance live clocks without writing events, checkpoints or Node fact receipts.
 #[tokio::test]
 async fn idle_heartbeats_advance_live_time_without_writing_sql() {

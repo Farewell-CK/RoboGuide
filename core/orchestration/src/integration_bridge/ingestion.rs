@@ -258,7 +258,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
                 "ingress receive time exceeds decision time".into(),
             ));
         }
-        self.refresh_node_liveness(decision_at, correlation_id)?;
+        self.refresh_node_evidence(decision_at, correlation_id)?;
         self.runtime.refresh_peer_channel_deadlines(decision_at);
         match event {
             GrpcNodeEvent::Registered {
@@ -348,6 +348,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
                         self.control.accept_received_heartbeat(
                             &mut self.state,
                             NodeHeartbeat::new(node_id, lease_id, status),
+                            heartbeat.sequence,
                             received_at,
                             decision_at,
                             self.node_lease_policy.lease_duration_ms(),
