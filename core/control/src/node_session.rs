@@ -26,6 +26,10 @@ pub(crate) struct NodeSessionAnchor {
     accepted_sequence: u64,
     /// Last continuous receive timestamp admitted by Control.
     accepted_received_at: TimestampMs,
+    /// Highest wire heartbeat accepted by the ordered fact reducer for this session.
+    accepted_heartbeat_sequence: u64,
+    /// First heartbeat of the same-class run covered by early health acceptance.
+    accepted_health_first_sequence: u64,
     /// Highest actual unchanged-health source sequence already accepted under the writer.
     accepted_health_sequence: u64,
     /// Actual receive limit covered by that health input, never a timer/dequeue timestamp.
@@ -120,6 +124,8 @@ impl ControlPlane {
                 duration_ms,
                 accepted_sequence: 0,
                 accepted_received_at: lease.issued_at(),
+                accepted_heartbeat_sequence: 0,
+                accepted_health_first_sequence: 0,
                 accepted_health_sequence: 0,
                 accepted_health_received_at: lease.issued_at(),
                 fenced: false,
@@ -255,6 +261,11 @@ impl ControlPlane {
             || session.lease_id != evidence.lease_id
             || session.accepted_sequence != evidence.last_sequence
             || session.accepted_received_at != evidence.last_received_at
+            || evidence.first_sequence == 0
+            || !(evidence.first_sequence..=evidence.last_sequence)
+                .contains(&evidence.reported_health_first_sequence)
+            || (evidence.reported_health_first_sequence != evidence.first_sequence
+                && session.accepted_heartbeat_sequence < evidence.reported_health_first_sequence)
             || evidence.last_sequence <= session.accepted_health_sequence
             || evidence.last_received_at > decision_at
             || evidence.last_received_at < session.admitted_at
@@ -275,9 +286,10 @@ impl ControlPlane {
             return Ok(false);
         }
         let duration = session.duration_ms;
-        self.accept_received_heartbeat(
+        self.reduce_received_heartbeat(
             state,
             NodeHeartbeat::new(evidence.node_id.clone(), evidence.lease_id.clone(), status),
+            None,
             evidence.last_received_at,
             decision_at,
             duration,
@@ -288,12 +300,13 @@ impl ControlPlane {
             .node_sessions
             .get_mut(&evidence.node_id)
             .expect("same original session");
+        session.accepted_health_first_sequence = evidence.reported_health_first_sequence;
         session.accepted_health_sequence = evidence.last_sequence;
         session.accepted_health_received_at = evidence.last_received_at;
         Ok(true)
     }
 
-    /// Separately accepts original health and maintains non-regressing liveness-only lease authority.
+    /// Accepts one original FIFO heartbeat. Only this path advances the consumed wire sequence.
     #[allow(clippy::too_many_arguments)]
     pub fn accept_received_heartbeat<
         S: SharedNodeStateReader + SharedNodeStateWriter,
@@ -302,6 +315,37 @@ impl ControlPlane {
         &mut self,
         state: &mut S,
         heartbeat: NodeHeartbeat,
+        wire_sequence: u64,
+        received_at: TimestampMs,
+        decision_at: TimestampMs,
+        lease_duration_ms: u64,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<(), ControlError> {
+        if wire_sequence == 0 {
+            return Err(ControlError::InvalidLease(
+                "heartbeat sequence is zero".into(),
+            ));
+        }
+        self.reduce_received_heartbeat(
+            state,
+            heartbeat,
+            Some(wire_sequence),
+            received_at,
+            decision_at,
+            lease_duration_ms,
+            correlation_id,
+            events,
+        )
+    }
+
+    /// Applies the original receive time and lease checks to either source of validated health.
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_received_heartbeat<S: SharedNodeStateReader + SharedNodeStateWriter, E: EventSink>(
+        &mut self,
+        state: &mut S,
+        heartbeat: NodeHeartbeat,
+        fifo_sequence: Option<u64>,
         received_at: TimestampMs,
         decision_at: TimestampMs,
         lease_duration_ms: u64,
@@ -351,6 +395,11 @@ impl ControlPlane {
                     .get(heartbeat.node_id())
                     .is_some_and(|session| {
                         session.accepted_health_sequence > 0
+                            && fifo_sequence.is_some_and(|seq| {
+                                (session.accepted_health_first_sequence
+                                    ..=session.accepted_health_sequence)
+                                    .contains(&seq)
+                            })
                             && received_at >= session.admitted_at
                             && received_at <= session.accepted_health_received_at
                     })
@@ -381,6 +430,11 @@ impl ControlPlane {
                     lease_id: heartbeat.lease_id().clone(),
                 },
             );
+        }
+        if let Some(seq) = fifo_sequence
+            && let Some(session) = self.node_sessions.get_mut(heartbeat.node_id())
+        {
+            session.accepted_heartbeat_sequence = session.accepted_heartbeat_sequence.max(seq);
         }
         Ok(())
     }

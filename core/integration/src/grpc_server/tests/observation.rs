@@ -238,7 +238,15 @@ async fn custom_policy_and_original_ingress_survive_application_delay() {
         response(&mut inbound).await,
         wire::server_message::Message::Ack(wire::Ack { sequence: 1 })
     ));
-    for (sequence, health, at) in [(2, "degraded", 500), (3, "online", 600)] {
+    for (sequence, health, run_start, at) in [
+        (2, "online", 1, 500),
+        (3, "online", 1, 600),
+        (4, "offline", 4, 700),
+        (5, "online", 5, 800),
+        (6, "online", 5, 900),
+        (7, "online", 5, 1000),
+        (8, "online", 5, 1100),
+    ] {
         clock.now.store(at, Ordering::Relaxed);
         sender
             .send(wire::NodeMessage {
@@ -257,11 +265,26 @@ async fn custom_policy_and_original_ingress_survive_application_delay() {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            router.node_liveness_evidence().unwrap()[0]
-                .reported_health
-                .is_none(),
-            "a real health transition permanently disables early health for this session"
+        let evidence = router.node_liveness_evidence().unwrap().pop().unwrap();
+        assert_eq!(
+            (
+                evidence.first_sequence,
+                evidence.reported_health_first_sequence,
+                evidence.last_sequence
+            ),
+            (1, run_start, sequence)
+        );
+        let expected = if health == "online" {
+            domain::NodeHealth::Online
+        } else {
+            domain::NodeHealth::Offline
+        };
+        assert_eq!(
+            evidence.reported_health,
+            Some(domain::NodeStatus::new(
+                expected,
+                domain::TimestampMs::new(at)
+            ))
         );
         let (_, _, completion) = delivery.into_observed_parts();
         completion.accept();
