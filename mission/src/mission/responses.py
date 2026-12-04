@@ -20,6 +20,7 @@ from mission.deployment_recovery import (
     DeploymentRecoverySession,
     frozen_document,
 )
+from mission.entity_planning import EntityPlanningUnavailable
 from mission.execution_planning_evidence import (
     ExecutionPlanningEvidence,
     ExecutionPlanningEvidenceError,
@@ -151,6 +152,8 @@ def _validate_plan_output(
         raise PlanValidationError(
             [{"code": "plan.capability_catalog_invalid", "path": "/", "message": str(error)}]
         ) from error
+    if grounding_context.entity_planning is not None:
+        grounding_context.entity_planning.validate_plan(plan)
     validate_satisfaction_policy(plan, satisfaction_policy, grounding_context.semantic_evidence)
     return plan
 
@@ -214,6 +217,13 @@ def _validated_provider_draft(
                     generated_at_ms=generated_at_ms,
                 ) from error
         return plan
+    except EntityPlanningUnavailable as error:
+        raise DraftValidationUnavailable(
+            error,
+            provider_output=provider_output,
+            normalized_output=normalized,
+            generated_at_ms=generated_at_ms,
+        ) from error
     except MissionPlanError as error:
         raise RejectedPlanError(
             str(error),

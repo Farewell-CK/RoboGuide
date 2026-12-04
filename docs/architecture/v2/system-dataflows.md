@@ -73,3 +73,5 @@ Mission Service、Controller、Node Service 与部署侧 Provider 是不同进�
 3. Federation 保留原域、全体 Commit 回执、writer epoch、时钟与预算，实际执行仍过本域门禁。
 4. Storage v3 的 standalone 配置与复制 profile 分别协商，不能从图推断默认组合支持。
 5. Recovery Tool 对静止的显式存储/内容进行备份、校验与恢复；软件恢复不等于跨主机或物理连续性。
+
+可选的实体规划视图由 Controller 在同一读取边界内关联租户归属、物理实体路由与注册声明。MI 冻结每个实体的操作与能力属性，按逻辑 Actor 的全部任务校验声明覆盖。实时准入、资源与节点选择由 Control 负责。

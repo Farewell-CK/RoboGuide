@@ -442,3 +442,76 @@ pub(crate) fn state_record_matches(
         .get("include_stale")
         .is_none_or(|include| *include != "false" || record["stale"].as_bool() != Some(true))
 }
+
+/// Projects only declared operation and capability facts from one tenant-scoped routing snapshot.
+pub(super) fn planning_entities(
+    controller: &ControllerState,
+    tenant: &str,
+) -> (&'static str, serde_json::Value) {
+    use ports::SharedNodeStateReader;
+    let control = controller.bridge.control();
+    let (Some(routes), Some(owners)) = (
+        control.physical_entity_registry(),
+        control.node_identity_registry(),
+    ) else {
+        return (
+            "503 Service Unavailable",
+            serde_json::json!({"error":"entity planning source unavailable"}),
+        );
+    };
+    let mut entities = BTreeMap::new();
+    for entry in routes.entities() {
+        if !owners
+            .records
+            .get(entry.node_id().as_str())
+            .is_some_and(|owner| {
+                owner.tenant_id == tenant && owner.phase != domain::IdentityPhase::Revoked
+            })
+        {
+            continue;
+        }
+        let declaration = controller
+            .bridge
+            .state()
+            .node(entry.node_id())
+            .and_then(|snapshot| {
+                let registration = snapshot.registration();
+                if registration.operation_support().is_empty() {
+                    return None;
+                }
+                let operations: Vec<_> = registration
+                    .operation_support()
+                    .iter()
+                    .map(|s| s.operation().to_string())
+                    .collect();
+                let capabilities: BTreeMap<_, _> = registration
+                    .supported_contracts()
+                    .iter()
+                    .map(|contract| {
+                        let attributes: BTreeMap<_, _> = registration
+                            .capability_attributes()
+                            .get(contract)
+                            .into_iter()
+                            .flatten()
+                            .map(|(name, value)| {
+                                let scalar = match value {
+                                    domain::ExecutionValue::String(v) => serde_json::json!(v),
+                                    domain::ExecutionValue::Bool(v) => serde_json::json!(v),
+                                    domain::ExecutionValue::Integer(v) => serde_json::json!(v),
+                                    domain::ExecutionValue::Float(v) => serde_json::json!(v),
+                                };
+                                (name, scalar)
+                            })
+                            .collect();
+                        (contract.to_string(), attributes)
+                    })
+                    .collect();
+                Some(serde_json::json!({"operations":operations,"capabilities":capabilities}))
+            });
+        entities.insert(entry.entity_id().as_str(), declaration);
+    }
+    (
+        "200 OK",
+        serde_json::json!({"schema_version":"roboguide.entity-planning/v0.1","routing_revision":routes.revision(),"entities":entities}),
+    )
+}

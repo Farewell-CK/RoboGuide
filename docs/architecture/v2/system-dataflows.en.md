@@ -73,3 +73,5 @@ Mission Service, Controller, Node Service and deployment-side Providers have dis
 3. Federation retains original domains, all Commit receipts, writer epochs, clocks and budgets; execution still passes local gates.
 4. Standalone Storage v3 and replication profiles are negotiated separately, not assumed to compose by default.
 5. Recovery Tool backs up, verifies and restores explicitly quiescent storage/content; software recovery does not establish cross-host or physical continuity.
+
+The optional entity planning view joins tenant ownership, physical routing and registration declarations in one Controller read. MI freezes each entity's operations and capability attributes and checks declaration coverage across each logical Actor's tasks. Control owns live admission, resources and Node selection.

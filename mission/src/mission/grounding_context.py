@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
+from mission.entity_planning import EntityPlanningEvidence
 from mission.models import JSONObject, JSONValue
 from mission.origin_evidence import ORIGIN_SCHEMA, validate_origin
 from mission.planning_world_evidence import (
@@ -21,6 +22,7 @@ from mission.semantic_evidence import AuthoritativeSemanticEvidence, SemanticEvi
 GROUNDING_CONTEXT_SCHEMA = "roboguide.grounding-context/v0.2"
 GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA = "roboguide.grounding-context/v0.3"
 GROUNDING_CONTEXT_CONTENT_SCHEMA = "roboguide.grounding-context/v0.4"
+ENTITY_GROUNDING_SCHEMA = "roboguide.grounding-context/v0.5"
 LEGACY_GROUNDING_CONTEXT_SCHEMA = "roboguide.grounding-context/v0.1"
 GROUNDING_SELECTION_POLICY = "roboguide.mission-grounding/admitted-world-and-global-memory/v0.2"
 PHYSICAL_ENTITY_REFERENCE_SCHEMA = "roboguide.world.physical-entity-reference/v0.1"
@@ -402,6 +404,7 @@ class GroundingContextSnapshot:
     semantic_evidence: AuthoritativeSemanticEvidence | None = None
     planning_world_evidence: AuthoritativePlanningWorldEvidence | None = None
     schema_version: str = GROUNDING_CONTEXT_SCHEMA
+    entity_planning: EntityPlanningEvidence | None = None
 
     @classmethod
     def create(
@@ -415,13 +418,16 @@ class GroundingContextSnapshot:
         selection_policy_ref: str = EMPTY_GROUNDING_SELECTION_POLICY_REF,
         semantic_evidence: AuthoritativeSemanticEvidence | None = None,
         planning_world_evidence: AuthoritativePlanningWorldEvidence | None = None,
+        entity_planning: EntityPlanningEvidence | None = None,
     ) -> GroundingContextSnapshot:
         """Create a deterministic snapshot and bind its digest to all included evidence."""
         state_evidence = tuple(sorted(state_evidence, key=lambda item: item.evidence_id))
         memory_evidence = tuple(sorted(memory_evidence, key=lambda item: item.evidence_id))
         gaps = tuple(sorted(gaps, key=lambda item: (item.source, item.code, item.detail)))
         schema_version = (
-            GROUNDING_CONTEXT_CONTENT_SCHEMA
+            ENTITY_GROUNDING_SCHEMA
+            if entity_planning is not None
+            else GROUNDING_CONTEXT_CONTENT_SCHEMA
             if any(item.content is not None for item in memory_evidence)
             else GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA
             if planning_world_evidence is not None
@@ -438,6 +444,7 @@ class GroundingContextSnapshot:
             semantic_evidence,
             planning_world_evidence,
             schema_version,
+            entity_planning,
         )
         return cls(
             context_digest=_digest(payload),
@@ -450,6 +457,7 @@ class GroundingContextSnapshot:
             gaps=gaps,
             semantic_evidence=semantic_evidence,
             planning_world_evidence=planning_world_evidence,
+            entity_planning=entity_planning,
             schema_version=schema_version,
         )
 
@@ -489,6 +497,7 @@ class GroundingContextSnapshot:
             GROUNDING_CONTEXT_SCHEMA,
             GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
             GROUNDING_CONTEXT_CONTENT_SCHEMA,
+            ENTITY_GROUNDING_SCHEMA,
         }:
             raise GroundingContextError("unsupported grounding context schema")
         if self.schema_version == LEGACY_GROUNDING_CONTEXT_SCHEMA and (
@@ -497,7 +506,11 @@ class GroundingContextSnapshot:
             raise GroundingContextError("legacy grounding context cannot carry semantic evidence")
         if (
             self.schema_version
-            not in {GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA, GROUNDING_CONTEXT_CONTENT_SCHEMA}
+            not in {
+                GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
+                GROUNDING_CONTEXT_CONTENT_SCHEMA,
+                ENTITY_GROUNDING_SCHEMA,
+            }
             and self.planning_world_evidence is not None
         ):
             raise GroundingContextError("planning world evidence requires grounding context v0.3")
@@ -506,9 +519,12 @@ class GroundingContextSnapshot:
             and self.planning_world_evidence is None
         ):
             raise GroundingContextError("grounding context v0.3 requires planning world evidence")
-        if self.schema_version != GROUNDING_CONTEXT_CONTENT_SCHEMA and any(
-            item.content is not None for item in self.memory_evidence
-        ):
+        if (self.schema_version == ENTITY_GROUNDING_SCHEMA) != (self.entity_planning is not None):
+            raise GroundingContextError("entity planning evidence requires grounding context v0.5")
+        if self.schema_version not in {
+            GROUNDING_CONTEXT_CONTENT_SCHEMA,
+            ENTITY_GROUNDING_SCHEMA,
+        } and any(item.content is not None for item in self.memory_evidence):
             raise GroundingContextError("Memory content requires grounding context v0.4")
         if self.semantic_evidence is not None and self.planning_world_evidence is not None:
             _require_matching_world_identity(
@@ -527,6 +543,7 @@ class GroundingContextSnapshot:
                 self.semantic_evidence,
                 self.planning_world_evidence,
                 self.schema_version,
+                self.entity_planning,
             )
         )
         if self.context_digest != expected:
@@ -550,6 +567,7 @@ class GroundingContextSnapshot:
                 self.semantic_evidence,
                 self.planning_world_evidence,
                 self.schema_version,
+                self.entity_planning,
             ),
         }
 
@@ -586,6 +604,7 @@ class GroundingContextSnapshot:
         elif schema_version in {
             GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
             GROUNDING_CONTEXT_CONTENT_SCHEMA,
+            ENTITY_GROUNDING_SCHEMA,
         }:
             expected = {
                 "schema_version",
@@ -602,6 +621,8 @@ class GroundingContextSnapshot:
             }
         else:
             raise GroundingContextError("unsupported grounding context schema")
+        if schema_version == ENTITY_GROUNDING_SCHEMA:
+            expected.add("entity_planning")
         _require_fields(item, expected, "grounding context")
         state = _array(item, "state_evidence")
         memory = _array(item, "memory_evidence")
@@ -612,6 +633,9 @@ class GroundingContextSnapshot:
             dialogue_digest=_text(item, "dialogue_digest"),
             captured_at_ms=_integer(item, "captured_at_ms"),
             selection_policy_ref=_text(item, "selection_policy_ref"),
+            entity_planning=EntityPlanningEvidence.from_json(item["entity_planning"])
+            if schema_version == ENTITY_GROUNDING_SCHEMA
+            else None,
             state_evidence=tuple(StateGroundingEvidence.from_json(value) for value in state),
             memory_evidence=tuple(MemoryGroundingEvidence.from_json(value) for value in memory),
             gaps=tuple(GroundingGap.from_json(value) for value in gaps),
@@ -622,6 +646,7 @@ class GroundingContextSnapshot:
                     GROUNDING_CONTEXT_SCHEMA,
                     GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
                     GROUNDING_CONTEXT_CONTENT_SCHEMA,
+                    ENTITY_GROUNDING_SCHEMA,
                 }
                 and item["semantic_evidence"] is not None
                 else None
@@ -629,7 +654,11 @@ class GroundingContextSnapshot:
             planning_world_evidence=(
                 _planning_world_evidence(item["planning_world_evidence"])
                 if schema_version
-                in {GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA, GROUNDING_CONTEXT_CONTENT_SCHEMA}
+                in {
+                    GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
+                    GROUNDING_CONTEXT_CONTENT_SCHEMA,
+                    ENTITY_GROUNDING_SCHEMA,
+                }
                 and item["planning_world_evidence"] is not None
                 else None
             ),
@@ -686,6 +715,7 @@ def _snapshot_payload(
     semantic_evidence: AuthoritativeSemanticEvidence | None,
     planning_world_evidence: AuthoritativePlanningWorldEvidence | None,
     schema_version: str,
+    entity_planning: EntityPlanningEvidence | None,
 ) -> JSONObject:
     """Return the canonical digest body without its self-referential identity."""
     payload: JSONObject = {
@@ -704,6 +734,7 @@ def _snapshot_payload(
     elif schema_version in {
         GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
         GROUNDING_CONTEXT_CONTENT_SCHEMA,
+        ENTITY_GROUNDING_SCHEMA,
     }:
         payload["semantic_evidence"] = (
             semantic_evidence.to_json() if semantic_evidence is not None else None
@@ -711,6 +742,8 @@ def _snapshot_payload(
         payload["planning_world_evidence"] = (
             planning_world_evidence.to_json() if planning_world_evidence is not None else None
         )
+    if entity_planning is not None:
+        payload["entity_planning"] = entity_planning.to_json()
     return payload
 
 

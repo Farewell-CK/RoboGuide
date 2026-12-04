@@ -17,6 +17,7 @@ from email.message import Message
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from mission.entity_planning import EntityPlanningEvidence
 from mission.grounding_context import (
     GroundingContextError,
     GroundingContextSizeError,
@@ -223,6 +224,7 @@ class HttpMissionGroundingReader:
         transport: GroundingJsonTransport | None = None,
         *,
         admitted_world_payload_schemas: frozenset[str] = frozenset(),
+        entity_planning_enabled: bool = False,
         max_gaps: int = 32,
         max_acquisition_attempts: int = 2,
         semantic_evidence_path: Path | None = None,
@@ -244,6 +246,7 @@ class HttpMissionGroundingReader:
         ):
             raise GroundingReadError("grounding evidence budgets must be positive")
         self._timeout_seconds = timeout_seconds
+        self._entity_planning_enabled = entity_planning_enabled
         self._max_state_evidence = max_state_evidence
         self._max_memory_evidence = max_memory_evidence
         self._max_gaps = max_gaps
@@ -288,7 +291,18 @@ class HttpMissionGroundingReader:
         semantic_evidence = self._read_semantic_evidence(gaps)
         planning_world_evidence = self._read_planning_world_evidence(gaps)
         state = _physical_state_before_freeze(state, state_read_clock, gaps)
+        entity_planning = None
+        if self._entity_planning_enabled:
+            try:
+                entity_planning = EntityPlanningEvidence.from_json(
+                    self._get_json(f"{self._controller_endpoint}/v1/planning/entities")
+                )
+            except (ValueError, GroundingReadError) as error:
+                raise GroundingAcquisitionError(
+                    f"required entity planning evidence unavailable: {error}"
+                ) from error
         return self._bounded_snapshot(
+            entity_planning=entity_planning,
             request_id=request_id,
             dialogue_digest=dialogue_digest(tuple(turn.to_json() for turn in dialogue)),
             captured_at_ms=captured_at_ms,
@@ -502,6 +516,7 @@ class HttpMissionGroundingReader:
         gaps: tuple[GroundingGap, ...],
         semantic_evidence: AuthoritativeSemanticEvidence | None,
         planning_world_evidence: AuthoritativePlanningWorldEvidence | None,
+        entity_planning: EntityPlanningEvidence | None,
     ) -> GroundingContextSnapshot:
         """Drop deterministic stable tails until the complete snapshot fits its hard limit."""
         retained_state = list(state_evidence)
@@ -525,6 +540,7 @@ class HttpMissionGroundingReader:
                     memory_evidence=tuple(retained_memory),
                     gaps=current_gaps,
                     selection_policy_ref=self._selection_policy_ref,
+                    entity_planning=entity_planning,
                     semantic_evidence=semantic_evidence,
                     planning_world_evidence=planning_world_evidence,
                 )

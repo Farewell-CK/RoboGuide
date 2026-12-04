@@ -149,6 +149,7 @@ fn authorize_tenant_path(
             path,
             "/v1/missions"
                 | "/v1/inventory"
+                | "/v1/planning/entities"
                 | "/v1/resource-allocations"
                 | "/v1/node-identities"
                 | "/v1/verifier-evidence"
@@ -2042,6 +2043,20 @@ where
                     event_log.rollback_batch()?;
                     ("409 Conflict", serde_json::json!({"error":error}))
                 }
+            }
+        }
+        ("GET", "/v1/planning/entities") => {
+            let controller = controller
+                .lock()
+                .map_err(|_| "controller lock is poisoned")?;
+            match tenant.as_deref() {
+                Some(tenant) if principal.mtls && principal.tenants.is_some() => {
+                    super::view::planning_entities(&controller, tenant)
+                }
+                _ => (
+                    "403 Forbidden",
+                    serde_json::json!({"error":"tenant-scoped mTLS required"}),
+                ),
             }
         }
         ("GET", "/v1/inventory") => {

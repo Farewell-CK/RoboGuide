@@ -1,4 +1,6 @@
 [service]
+# Enable with tenant-scoped Controller mTLS and a physical entity registry (ADR-0261).
+entity_planning_enabled = false
 # Process-local HTTP/TLS worker bound; does not declare Nodes or device capacity.
 connection_limit = 128
 connection_timeout_seconds = 35

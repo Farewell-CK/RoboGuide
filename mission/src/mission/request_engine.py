@@ -959,6 +959,9 @@ class MissionRequestEngine:
         if plan.mission.objective != grounded_intent.objective:
             raise MissionRequestError("Planner changed the grounded mission objective")
         self._capability_catalog.validate_plan(plan)
+        context = self._require_grounding_context(record)
+        if context.entity_planning is not None:
+            context.entity_planning.validate_plan(plan)
         revision = record.draft_revision + 1
         return self._update(
             record,

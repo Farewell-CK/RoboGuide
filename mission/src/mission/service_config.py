@@ -49,6 +49,7 @@ class MissionServiceSettings:
     max_request_bytes: int
     approval_policy: ApprovalPolicy
     grounding_memory_content_schemas: frozenset[str] = frozenset()
+    entity_planning_enabled: bool = False
     controller_preflight_enabled: bool = False
     max_deployment_recovery_attempts: int = 0
     deployment_recovery_timeout_ms: int = 900_000
@@ -103,6 +104,9 @@ def load_service_settings(
     _validate_origin(artifact_endpoint, "artifact_endpoint")
     root = repository_root if repository_root is not None else path.parent.parent
     controller_tls = _client_profile(service, "controller", endpoint, root)
+    entity_planning = _optional_bool(service, "entity_planning_enabled", False)
+    if entity_planning and not all(controller_tls):
+        raise MissionServiceConfigError("entity planning requires Controller mTLS")
     artifact_tls = _client_profile(service, "artifact", artifact_endpoint, root)
     verifier_enabled = _optional_bool(service, "posture_verifier_enabled", False)
     verifier_tls = (
@@ -236,6 +240,7 @@ def load_service_settings(
         approval_policy=approval_policy,
         connection_limit=connection_limit,
         connection_timeout_seconds=connection_timeout,
+        entity_planning_enabled=entity_planning,
         controller_preflight_enabled=preflight,
         max_deployment_recovery_attempts=recovery_attempts,
         deployment_recovery_timeout_ms=recovery_timeout,

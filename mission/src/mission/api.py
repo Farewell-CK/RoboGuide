@@ -290,6 +290,7 @@ def build_engine(
             admitted_world_payload_schemas=(service_settings.grounding_world_payload_schemas),
             admitted_memory_content_schemas=(service_settings.grounding_memory_content_schemas),
             max_gaps=service_settings.max_grounding_gaps,
+            entity_planning_enabled=service_settings.entity_planning_enabled,
             max_acquisition_attempts=service_settings.grounding_acquisition_attempts,
             semantic_evidence_path=service_settings.grounding_semantic_evidence_path,
             planning_world_evidence_path=service_settings.grounding_planning_world_evidence_path,
