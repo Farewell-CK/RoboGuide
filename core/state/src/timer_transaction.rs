@@ -34,7 +34,59 @@ impl SqlWitness {
     }
 }
 
+/// The writer's original commit counters and whether the stored bytes at that point were verified.
+/// A commit alone cannot prove that a SQL trigger left the intended checkpoint and journal intact.
+pub(super) struct CommittedSqlWitness {
+    /// Observed inside the original transaction before unlocking the SQLite writer.
+    pub(super) sql: SqlWitness,
+    /// Set only by a full checkpoint reread and journal validation at these exact counters.
+    verified: bool,
+}
+
+impl From<SqlWitness> for CommittedSqlWitness {
+    fn from(sql: SqlWitness) -> Self {
+        Self {
+            sql,
+            verified: false,
+        }
+    }
+}
+
 impl SqliteEventLog {
+    /// Validates storage under an IMMEDIATE transaction. True means it matches an original
+    /// in-process commit. A cold read or foreign write cannot grant timer elision.
+    pub(super) fn verify_committed_checkpoint(
+        &self,
+        connection: &Connection,
+    ) -> Result<bool, SqliteEventLogError> {
+        let observed = SqlWitness::observe(connection)?;
+        let mut witness = self
+            .committed_sql_witness
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+        let current = witness.as_mut().filter(|w| w.sql == observed);
+        if current.as_ref().is_some_and(|w| w.verified) {
+            return Ok(true);
+        }
+        let actual = checkpoint_store::read(connection)?;
+        let snapshot = actual.as_ref().map(|stored| stored.snapshot.as_ref());
+        authority_journal::validate(connection, snapshot)?;
+        let cached = self
+            .checkpoint_cache
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+        if snapshot != cached.as_ref().map(|stored| stored.snapshot.as_ref()) {
+            return Err(SqliteEventLogError::Codec(
+                "stored checkpoint differs from committed cache".into(),
+            ));
+        }
+        if let Some(current) = current {
+            current.verified = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Rolls back only an untouched real batch with the exact original committed checkpoint.
     /// Callers retain the original application writer; external commands must keep their journals.
     /// False leaves the original transaction open for normal checkpoint/command/Commit handling.
@@ -79,18 +131,8 @@ impl SqliteEventLog {
             .connection
             .lock()
             .map_err(|_| SqliteEventLogError::LockPoisoned)?;
-        let committed = self
-            .committed_sql_witness
-            .lock()
-            .map_err(|_| SqliteEventLogError::LockPoisoned)?
-            .clone();
-        let Some(committed) = committed else {
-            return Ok(false);
-        };
         if *sequence != start
             || connection.total_changes() != original_changes
-            || original_changes != committed.changes
-            || SqlWitness::observe(&connection)? != committed
             || self
                 .pending_checkpoint_cache
                 .lock()
@@ -105,21 +147,18 @@ impl SqliteEventLog {
             .map_err(|_| SqliteEventLogError::LockPoisoned)?
             .clone();
         let Some(previous) = previous else {
+            // An events-only store must write its first complete checkpoint through normal Commit.
             return Ok(false);
         };
-        if previous.snapshot.schema != schema
+        // The caller's BEGIN IMMEDIATE still holds the writer. No private changes are visible.
+        self.require_read_authority()?;
+        if !self.verify_committed_checkpoint(&connection)?
+            || previous.snapshot.schema != schema
             || previous.snapshot.event_sequence != start
             || previous.snapshot.checkpoint_json != checkpoint_json
         {
             return Ok(false);
         }
-        let actual = checkpoint_store::read(&connection)?;
-        if actual.as_ref().map(|stored| &stored.snapshot) != Some(&previous.snapshot) {
-            return Err(SqliteEventLogError::Codec(
-                "unchanged internal actual checkpoint differs from original committed cache".into(),
-            ));
-        }
-        authority_journal::validate(&connection, Some(&previous.snapshot))?;
         connection.execute_batch("ROLLBACK")?;
         *changes = None;
         *batch = None;

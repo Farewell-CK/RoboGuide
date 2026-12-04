@@ -95,6 +95,41 @@ fn actual_sql_failure_requires_an_exact_durable_recovery_probe() {
     }
 }
 
+/// A real SQLITE_FULL from a bounded database fences readiness even after full validation.
+#[test]
+fn full_database_fences_ready_probes_with_a_warm_witness() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = original_store(&directory, CheckpointStoragePolicy::Full);
+    let original = log.load_checkpoint().unwrap();
+    log.readiness().unwrap();
+    {
+        let sql = log.connection.lock().unwrap();
+        let pages: i64 = sql
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        sql.pragma_update(None, "max_page_count", pages).unwrap();
+    }
+    log.begin_batch().unwrap();
+    let larger = format!(r#"{{"payload":"{}"}}"#, "z".repeat(2 * 1024 * 1024));
+    let Err(SqliteEventLogError::Sqlite(error)) =
+        log.save_checkpoint("test.checkpoint/v1", &larger)
+    else {
+        panic!("SQLite must refuse the oversized real checkpoint");
+    };
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    assert!(matches!(
+        log.readiness(),
+        Err(SqliteEventLogError::WriteDisabled(_))
+    ));
+    assert_eq!(
+        SqliteEventLog::read_checkpoint(directory.path().join("events.sqlite3")).unwrap(),
+        original
+    );
+}
+
 /// A historical success remains observable but cannot clear a subsequent process-local failure.
 #[test]
 fn stale_receipts_never_clear_a_new_generation_or_process() {

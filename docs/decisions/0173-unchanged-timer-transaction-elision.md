@@ -35,6 +35,12 @@ fence 和 fresh clock，不能因本轮没有新 Commit 而跳过停止、撤权
 权限、来源时钟、budget、Unknown 或接收时间。不能缓存一个当前可用/ready 布尔量来
 代替每次实际检查，也不放宽 quorum/字节多数或 ADR-0172 的显式观察预算。
 
+同一进程内，首次使用完整提交的 SQL 见证时，State 从数据库重建 checkpoint、核对
+原始字节并验证 journal。后续只在同一连接的修改计数、data_version、schema_version、
+user_version 和 journal_mode 均匹配时复用这次字节校验。每次 readiness 仍检查进程
+写入栅栏、当前 quorum，并实际执行 `BEGIN IMMEDIATE` 和 `ROLLBACK`。外部提交或
+缺少见证时重新完整验证，重启后的读取不能授予定时事务省略提交的权利。
+
 ## 验收
 
 用实际 SQL、replicator 计数与 timer 验证无变化不新增 journal/复制，独立的零事件

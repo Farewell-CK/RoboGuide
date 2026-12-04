@@ -358,7 +358,7 @@ pub struct SqliteEventLog {
     /// Same actual SQLite connection's write count immediately after the original BEGIN IMMEDIATE.
     batch_start_changes: Arc<Mutex<Option<u64>>>,
     /// Actual connection write/data-version witness from the last complete checkpoint Commit only.
-    committed_sql_witness: Arc<Mutex<Option<timer_transaction::SqlWitness>>>,
+    committed_sql_witness: Arc<Mutex<Option<timer_transaction::CommittedSqlWitness>>>,
     /// Last durable write failure observed by the EventSink boundary.
     last_error: Arc<Mutex<Option<String>>>,
 }
@@ -1123,7 +1123,8 @@ impl SqliteEventLog {
             .lock()
             .map_err(|_| SqliteEventLogError::LockPoisoned)?;
         let before = timer_transaction::SqlWitness::observe(&connection)?;
-        let original = connection.is_autocommit() && witness.as_ref() == Some(&before);
+        let original =
+            connection.is_autocommit() && witness.as_ref().is_some_and(|w| w.sql == before);
         let changed = connection.execute("INSERT INTO service_access_audit(service,principal,method,path,decision) VALUES (?1,?2,?3,?4,?5)", params![service,principal,method,path,decision])?;
         let after = timer_transaction::SqlWitness::observe(&connection)?;
         let mut expected = before.clone();
@@ -1134,7 +1135,10 @@ impl SqliteEventLog {
             && connection.is_autocommit()
             && expected == after
         {
-            *witness = Some(after);
+            witness
+                .as_mut()
+                .expect("matched original audit predecessor")
+                .sql = after;
         }
         Ok(())
     }
@@ -1143,18 +1147,16 @@ impl SqliteEventLog {
     pub fn readiness(&self) -> Result<(), SqliteEventLogError> {
         self.require_writes_enabled()?;
         self.ensure_no_open_batch()?;
-        if let Some(replicator) = &self.replicator {
-            replicator
-                .assert_write_authority()
-                .map_err(SqliteEventLogError::Replication)?;
-        }
-        self.load_checkpoint()?;
-        let connection = self
+        self.require_read_authority()?;
+        let mut connection = self
             .connection
             .lock()
             .map_err(|_| SqliteEventLogError::LockPoisoned)?;
-        connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK")?;
-        Ok(())
+        let probe =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = self.verify_committed_checkpoint(&probe);
+        probe.rollback()?;
+        result.map(|_| ())
     }
 
     /// Returns and clears the most recent append failure, if one occurred.
@@ -1316,7 +1318,7 @@ impl SqliteEventLog {
             .committed_sql_witness
             .lock()
             .map_err(|_| SqliteEventLogError::LockPoisoned)? =
-            complete_checkpoint.then_some(sql_witness);
+            complete_checkpoint.then(|| sql_witness.into());
         *batch_start = None;
         *self
             .batch_start_changes
