@@ -65,7 +65,8 @@ def request_registry() -> Registry[object]:
     prefix = "https://roboguide.local/contracts/mission/"
     resources = [f"{prefix}v0.{value}/mission-plan.schema.json" for value in range(3, 12)]
     resources.extend(
-        f"{prefix}grounding-context-v0.{value}/grounding-context.schema.json" for value in (1, 2, 4)
+        f"{prefix}grounding-context-v0.{value}/grounding-context.schema.json"
+        for value in (1, 2, 4, 5)
     )
     resources.append(
         "https://roboguide.local/contracts/memory/reported-origin-v0.1/reported-origin.schema.json"

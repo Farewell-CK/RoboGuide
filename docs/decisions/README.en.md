@@ -262,3 +262,4 @@ Original records retain their status, date and language. / 原件保留原状态
 | [0258-periodic-node-telemetry-persistence](0258-periodic-node-telemetry-persistence.md) | ADR-0258 Periodic Node telemetry persistence |
 | [0259-dependency-window-preflight](0259-dependency-window-preflight.md) | ADR-0259 · 任务依赖和截止时间前检 |
 | [0260-scoped-scheduling-costs](0260-scoped-scheduling-costs.md) | ADR-0260: Role-scoped scheduling costs |
+| [0261-entity-planning-declarations](0261-entity-planning-declarations.md) | ADR-0261 Entity-scoped planning declarations |

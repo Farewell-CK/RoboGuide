@@ -300,3 +300,89 @@ async fn online_feasibility_versions_keep_original_interpretations_and_validate_
     assert!(application::deployment_management::validate_restored(&mut cold, None).is_err());
     assert!(controller.lock().unwrap().bridge.state().nodes().is_empty());
 }
+
+/// The tenant projection joins accepted registrations to physical routing and hides private transport data.
+#[tokio::test]
+async fn planning_entities_are_tenant_scoped_and_independent_of_readiness() {
+    use ports::SharedNodeStateWriter;
+    let directory = tempfile::tempdir().unwrap();
+    let log = state::SqliteEventLog::open(directory.path().join("events.sqlite3")).unwrap();
+    let controller = identity_controller(&log);
+    let admin = principal("recovery-admin", "*");
+    let command = domain::IdentityCommand {
+        command_id: "enroll-existing".into(),
+        node_id: "existing".into(),
+        expected_revision: 0,
+        action: domain::IdentityAction::Register {
+            tenant_id: "one".into(),
+            domain_id: "domain".into(),
+            digest: "a".repeat(64),
+            expires_at_ms: 0,
+        },
+    };
+    for (path, body) in [
+        (
+            "/v1/node-identities/commands",
+            serde_json::to_vec(&command).unwrap(),
+        ),
+        (
+            "/v1/physical-entities",
+            serde_json::to_vec(&physical(1)).unwrap(),
+        ),
+    ] {
+        let response = route(
+            &controller,
+            &log,
+            &admin,
+            &request("POST", path, &body, None),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+    let get = request("GET", "/v1/planning/entities", b"", None);
+    let mut viewer = principal("operator", "one");
+    assert!(
+        route(&controller, &log, &viewer, &get)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    viewer.mtls = true;
+    let before = route(&controller, &log, &viewer, &get).await;
+    assert!(before.contains("\"entity-a\":null"), "{before}");
+    let now = domain::TimestampMs::new(1);
+    controller
+        .lock()
+        .unwrap()
+        .bridge
+        .state_mut()
+        .record_node(domain::NodeStateSnapshot::new(
+            crate::tests::recovery_driver_node("existing", "private-resource"),
+            domain::NodeStatus::new(domain::NodeHealth::Online, now),
+            now,
+            domain::NodeLivenessObservation::new(domain::NodeLiveness::Reachable, now),
+        ))
+        .unwrap();
+    let response = route(&controller, &log, &viewer, &get).await;
+    let body: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        body["entities"]["entity-a"]["operations"],
+        serde_json::json!(["compute.work@v1"])
+    );
+    for private in [
+        "existing",
+        "private-resource",
+        "fixture-runtime",
+        "liveness",
+        "health",
+        "node_id",
+    ] {
+        assert!(!response.contains(private));
+    }
+    viewer.tenants = Some(BTreeSet::from(["two".into()]));
+    assert!(
+        !route(&controller, &log, &viewer, &get)
+            .await
+            .contains("entity-a")
+    );
+}
