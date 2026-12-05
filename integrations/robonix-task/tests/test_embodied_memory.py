@@ -97,6 +97,98 @@ class EmbodiedMemoryStoreTests(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_inspect_missing_observation_fails_closed_without_writing_state_or_memory(self) -> None:
+        """Missing or invalid passage observations must fail without fabricating open state."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EmbodiedMemoryStore(Path(tmp) / "store", "dog-a", entity_id="dog-a")
+            try:
+                req = {
+                    "attempt_id": "att-missing-1",
+                    "invocation": {
+                        "mission_id": "m-miss",
+                        "task_id": "t-miss",
+                        "intent": {"parameters": {"passage_id": "east_door"}},
+                    },
+                }
+                with self.assertRaisesRegex(ValueError, "passage observation unavailable"):
+                    store.inspect_passage_workflow(req, {})
+                self.assertIsNone(store.read_passage_state("east_door"))
+                self.assertEqual(store.discover(PASSAGE_PROVIDER_ID)["manifests"], [])
+
+                with self.assertRaisesRegex(ValueError, "invalid passage observation status"):
+                    store.inspect_passage_workflow(req, {"east_door": "unknown"})
+                self.assertIsNone(store.read_passage_state("east_door"))
+                self.assertEqual(store.discover(PASSAGE_PROVIDER_ID)["manifests"], [])
+            finally:
+                store.close()
+
+    def test_idempotent_retry_preserves_original_live_state_and_clock(self) -> None:
+        """Retrying with the same attempt_id must not mutate live status or reset age clock."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EmbodiedMemoryStore(Path(tmp) / "store", "dog-a", entity_id="dog-a")
+            try:
+                req = {
+                    "attempt_id": "mission-1:task-1:attempt-1",
+                    "invocation": {
+                        "mission_id": "mission-1",
+                        "task_id": "task-1",
+                        "intent": {"parameters": {"passage_id": "east_door"}},
+                    },
+                }
+                first_receipt = store.inspect_passage_workflow(req, {"east_door": "open"})
+                self.assertEqual(first_receipt["state"], "SUCCEEDED")
+                time.sleep(0.03)
+                before_retry = store.read_passage_state("east_door")
+                assert before_retry is not None
+                self.assertEqual(before_retry["status"], "open")
+
+                replay = store.inspect_passage_workflow(req, {"east_door": "closed"})
+                self.assertEqual(replay["state"], "SUCCEEDED")
+                self.assertEqual(replay["detail"], "idempotent replay")
+                after_workflow_retry = store.read_passage_state("east_door")
+                assert after_workflow_retry is not None
+                self.assertEqual(after_workflow_retry["status"], "open")
+                self.assertGreaterEqual(
+                    after_workflow_retry["sample_age_ms"], before_retry["sample_age_ms"]
+                )
+
+                direct_replay = store.record_passage_observation(
+                    passage_id="east_door",
+                    status="closed",
+                    mission_id="mission-1",
+                    task_id="task-1",
+                    attempt_id="mission-1:task-1:attempt-1",
+                    publish_memory=True,
+                )
+                self.assertEqual(direct_replay["detail"], "idempotent replay")
+                after_direct_retry = store.read_passage_state("east_door")
+                assert after_direct_retry is not None
+                self.assertEqual(after_direct_retry["status"], "open")
+                self.assertGreaterEqual(
+                    after_direct_retry["sample_age_ms"], after_workflow_retry["sample_age_ms"]
+                )
+
+                manifests = store.discover(PASSAGE_PROVIDER_ID)["manifests"]
+                self.assertEqual(len(manifests), 1)
+                exported = store.export(PASSAGE_PROVIDER_ID, manifests[0])
+                exported_bytes = (
+                    store.root / "exports" / PASSAGE_PROVIDER_ID / exported["path"]
+                ).read_bytes()
+                self.assertIn(b'"status":"open"', exported_bytes)
+
+                other_passage_req = {
+                    "attempt_id": "mission-1:task-1:attempt-1",
+                    "invocation": {
+                        "mission_id": "mission-1",
+                        "task_id": "task-1",
+                        "intent": {"parameters": {"passage_id": "west_door"}},
+                    },
+                }
+                with self.assertRaises(Conflict):
+                    store.inspect_passage_workflow(other_passage_req, {"west_door": "closed"})
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

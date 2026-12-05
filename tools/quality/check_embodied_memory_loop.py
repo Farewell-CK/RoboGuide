@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -730,6 +729,19 @@ def _plan_operations_and_params(plan: MissionPlan) -> list[tuple[str, JSONObject
     return out
 
 
+def _prepare_output_dir(output_dir: Path) -> None:
+    """Create an owned evidence directory, refusing to reuse or delete existing contents."""
+    if output_dir.is_symlink():
+        raise RuntimeError(f"refusing symlinked output directory: {output_dir}")
+    if output_dir.exists():
+        if not output_dir.is_dir() or any(output_dir.iterdir()):
+            raise RuntimeError(
+                f"refusing to reuse existing non-empty output directory: {output_dir}"
+            )
+        return
+    output_dir.mkdir(mode=0o700, parents=True)
+
+
 def run_gate(
     mode: str,
     output_dir: Path,
@@ -739,9 +751,7 @@ def run_gate(
 ) -> dict[str, Any]:
     """Run the full isolated cluster and verify T0..T5 embodied memory scenarios."""
     _ensure_loopback_no_proxy()
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    _prepare_output_dir(output_dir)
 
     world_truth: dict[str, str] = {"east_door": "open", "west_door": "open"}
     executed_log: list[dict[str, Any]] = []
@@ -1208,7 +1218,8 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path(tempfile.gettempdir()) / "rg-embodied-memory-gate",
+        default=None,
+        help="Empty or absent evidence directory; defaults to a fresh private temp directory.",
     )
     parser.add_argument(
         "--controller-bin",
@@ -1229,7 +1240,11 @@ def main() -> None:
     args = parser.parse_args()
     summary = run_gate(
         args.mode,
-        args.output_dir.resolve(),
+        (
+            args.output_dir.resolve()
+            if args.output_dir is not None
+            else Path(tempfile.mkdtemp(prefix="rg-embodied-memory-gate-"))
+        ),
         args.controller_bin.resolve(),
         args.node_bin.resolve(),
         args.live_config.resolve() if args.live_config is not None else None,

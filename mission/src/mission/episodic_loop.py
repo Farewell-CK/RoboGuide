@@ -62,7 +62,8 @@ class EmbodiedEpisodicCoordinator:
 
     Static MissionPlan DAGs intentionally have no conditional `if/else` edges. When
     grounding priors indicate a Stale volatile shortcut or multi-robot conflict, MI
-    emits a read-only inspection Mission first. Once that Mission completes and writes
+    emits a read-only inspection Mission first. Drafts held in AwaitingApproval are
+    returned without self-approval. Once an accepted inspection completes and writes
     its fresh observation back into State/Memory, this coordinator submits a second
     request with freshly captured grounding to plan and dispatch the concrete route.
     """
@@ -73,13 +74,11 @@ class EmbodiedEpisodicCoordinator:
         *,
         await_mission_completed: Callable[[str], JSONObject],
         inspection_operations: frozenset[str] = DEFAULT_INSPECTION_OPERATIONS,
-        auto_approve_readonly_inspection: bool = True,
     ) -> None:
         """Bind the request engine and external Mission completion observer."""
         self._engine = engine
         self._await_mission_completed = await_mission_completed
         self._inspection_operations = inspection_operations
-        self._auto_approve_readonly = auto_approve_readonly_inspection
 
     def run_goal(
         self,
@@ -98,14 +97,8 @@ class EmbodiedEpisodicCoordinator:
                 final_record=ep1,
             )
 
-        if (
-            ep1.lifecycle is MissionRequestLifecycle.AWAITING_APPROVAL
-            and self._auto_approve_readonly
-            and ep1.draft_digest is not None
-        ):
-            ep1 = self._engine.approve(ep1.request_id, ep1.draft_revision, ep1.draft_digest)
-
-        if ep1.lifecycle is not MissionRequestLifecycle.ACCEPTED:
+        # AwaitingApproval drafts are returned unchanged: approval belongs to the operator.
+        if ep1.lifecycle is not MissionRequestLifecycle.ACCEPTED or ep1.mission_id is None:
             return EpisodicRunResult(
                 episodes=(ep1,),
                 exploration_triggered=False,

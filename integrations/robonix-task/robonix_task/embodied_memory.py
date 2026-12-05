@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,15 @@ def _attempt_text(value: object) -> str:
     if not isinstance(value, str) or not 1 <= len(value) <= 1024 or not value.strip():
         raise ValueError("bounded non-empty execution attempt identity required")
     return value
+
+
+def _safe_handle(raw_handle: str) -> str:
+    """Map an external execution or observation handle to a path-safe receipt stem."""
+    return (
+        raw_handle
+        if _ID.fullmatch(raw_handle) is not None
+        else hashlib.sha256(raw_handle.encode("utf-8")).hexdigest()
+    )
 
 
 def _iso_utc(millis: int) -> str:
@@ -192,11 +202,7 @@ class EmbodiedMemoryStore:
         content: dict[str, Any],
     ) -> dict[str, Any]:
         """Persist one immutable receipt and exportable payload under `self.lock`."""
-        safe_handle = (
-            handle
-            if _ID.fullmatch(handle) is not None
-            else hashlib.sha256(handle.encode("utf-8")).hexdigest()
-        )
+        safe_handle = _safe_handle(handle)
         handle = safe_handle
         rec_path = self.root / f"record-{safe_handle}.json"
         if rec_path.exists():
@@ -290,16 +296,28 @@ class EmbodiedMemoryStore:
                 "localization_verified": False,
                 "motion_authorized": False,
             }
-            self._live_passages[pid] = (mono_anchor_ns, dict(base_doc))
             if not publish_memory:
+                self._live_passages[pid] = (mono_anchor_ns, dict(base_doc))
                 return {
                     "handle": f"state-{pid}-{now_ms}",
                     "state": "SUCCEEDED",
                     "detail": "state updated",
                 }
+            if attempt_id is not None:
+                safe_h = _safe_handle(_attempt_text(attempt_id))
+                existing_path = self.root / f"record-{safe_h}.json"
+                if existing_path.exists():
+                    existing = self._read(existing_path)
+                    self._verify_record(existing)
+                    if (
+                        existing["provider_id"] != PASSAGE_PROVIDER_ID
+                        or existing["content"].get("passage_id") != pid
+                    ):
+                        raise Conflict("attempt_id already bound to a different embodied record")
+                    return {"handle": safe_h, "state": "SUCCEEDED", "detail": "idempotent replay"}
             rev = self._next_revision(memory_id)
             handle = attempt_id or f"obs-{pid}-{rev}-{now_ms}"
-            return self._store_manifest_and_content(
+            receipt = self._store_manifest_and_content(
                 handle=handle,
                 provider_id=PASSAGE_PROVIDER_ID,
                 kind="experience",
@@ -312,11 +330,13 @@ class EmbodiedMemoryStore:
                 created_at_ms=now_ms,
                 content=base_doc,
             )
+            self._live_passages[pid] = (mono_anchor_ns, dict(base_doc))
+            return receipt
 
     def inspect_passage_workflow(
         self,
         request: dict[str, Any],
-        observed_status_lookup: dict[str, str],
+        observed_status_lookup: Mapping[str, str],
         *,
         max_age_ms: int = 900_000,
     ) -> dict[str, Any]:
@@ -331,7 +351,22 @@ class EmbodiedMemoryStore:
             if not isinstance(params, dict):
                 raise ValueError("workflow parameters object required")
             pid = _identifier(params.get("passage_id"), "passage_id")
-            status = observed_status_lookup.get(pid, "open")
+            safe_h = _safe_handle(attempt_id)
+            existing_path = self.root / f"record-{safe_h}.json"
+            if existing_path.exists():
+                existing = self._read(existing_path)
+                self._verify_record(existing)
+                if (
+                    existing["provider_id"] != PASSAGE_PROVIDER_ID
+                    or existing["content"].get("passage_id") != pid
+                ):
+                    raise Conflict("attempt_id already bound to a different embodied record")
+                return {"handle": safe_h, "state": "SUCCEEDED", "detail": "idempotent replay"}
+            if not isinstance(observed_status_lookup, Mapping) or pid not in observed_status_lookup:
+                raise ValueError(f"passage observation unavailable for {pid}")
+            status = observed_status_lookup[pid]
+            if status not in {"open", "closed", "blocked"}:
+                raise ValueError(f"invalid passage observation status for {pid}")
             return self.record_passage_observation(
                 passage_id=pid,
                 status=status,

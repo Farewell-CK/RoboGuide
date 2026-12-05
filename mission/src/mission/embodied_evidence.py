@@ -194,16 +194,28 @@ def qualify_passage_state_for_world(
     doc = validate_passage_state(payload.get("value"), expected_passage_id=object_id)
     if not isinstance(stale, bool):
         raise EmbodiedEvidenceError("passage state World record requires boolean stale flag")
-    elapsed = max(0, local_read_elapsed_ms or 0)
-    sample_age_ms = cast(int, doc["sample_age_ms"]) + elapsed
-    max_age_ms = cast(int, doc["max_age_ms"])
-    observed_at_ms = cast(int, doc["observed_at_ms"])
-    if type(controller_observed_at_ms) is int and controller_observed_at_ms >= observed_at_ms:
-        sample_age_ms = max(
-            sample_age_ms,
-            (controller_observed_at_ms - observed_at_ms) + elapsed,
+    received_at_ms = payload.get("received_at_ms")
+    valid_for_ms = payload.get("valid_for_ms")
+    if (
+        type(received_at_ms) is not int
+        or received_at_ms < 0
+        or type(valid_for_ms) is not int
+        or valid_for_ms <= 0
+    ):
+        raise EmbodiedEvidenceError(
+            "passage state World envelope requires nonnegative received_at_ms "
+            "and positive valid_for_ms"
         )
-    return bool(stale) or sample_age_ms >= max_age_ms
+    elapsed = max(0, local_read_elapsed_ms or 0)
+    if controller_observed_at_ms is not None:
+        if type(controller_observed_at_ms) is not int or controller_observed_at_ms < received_at_ms:
+            raise EmbodiedEvidenceError("passage state Controller clock unavailable or rollback")
+        retained_ms = (controller_observed_at_ms - received_at_ms) + elapsed
+    else:
+        retained_ms = elapsed
+    sample_age_ms = cast(int, doc["sample_age_ms"]) + retained_ms
+    max_age_ms = cast(int, doc["max_age_ms"])
+    return bool(stale) or retained_ms >= valid_for_ms or sample_age_ms >= max_age_ms
 
 
 def validate_object_sighting(value: object, *, memory_id: str) -> JSONObject:

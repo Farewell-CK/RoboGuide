@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import cast
 
@@ -310,25 +311,54 @@ def build_memory_briefing(
             f"{omitted_gaps} acquisition diagnostics omitted from briefing."
         )
 
-    # Enforce hard character bound deterministically
-    retained_lines = list(lines)
-    while len(retained_lines) > 1:
+    # Enforce the hard bound over lines, structured summaries and short references together.
+    total = len(lines)
+    retained_count = total
+    while True:
+        kept = _drop_orphan_headers(lines[:retained_count])
+        if retained_count < total:
+            kept.append(
+                f"[Truncated] {total - retained_count} briefing lines omitted to respect "
+                f"the {max_chars}-character bound."
+            )
+        text = "\n".join(kept)
+        kept_refs: dict[str, JSONValue] = {
+            key: value
+            for key, value in ref_map.items()
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])", text)
+        }
+        kept_passages: dict[str, JSONValue] = {
+            pid: summary
+            for pid, summary in passage_summaries.items()
+            if any(line.startswith(f"  {pid}: ") for line in kept)
+        }
         candidate = MemoryBriefingPayload(
-            summary_lines=tuple(retained_lines),
-            short_ref_map=ref_map,
-            passage_summaries=passage_summaries,
+            summary_lines=tuple(kept),
+            short_ref_map=kept_refs,
+            passage_summaries=kept_passages,
             omitted_metadata_count=omitted_metadata,
             omitted_gap_count=omitted_gaps,
         )
         encoded = json.dumps(candidate.to_json(), ensure_ascii=False, sort_keys=True)
         if len(encoded) <= max_chars:
             return candidate
-        retained_lines.pop(-1)
+        if retained_count == 0:
+            return MemoryBriefingPayload(
+                summary_lines=(),
+                short_ref_map={},
+                passage_summaries={},
+                omitted_metadata_count=omitted_metadata,
+                omitted_gap_count=omitted_gaps,
+            )
+        retained_count -= 1
 
-    return MemoryBriefingPayload(
-        summary_lines=tuple(retained_lines),
-        short_ref_map=ref_map,
-        passage_summaries=passage_summaries,
-        omitted_metadata_count=omitted_metadata,
-        omitted_gap_count=omitted_gaps,
-    )
+
+def _drop_orphan_headers(lines: list[str]) -> list[str]:
+    """Remove section headers whose entries were all truncated away."""
+    kept: list[str] = []
+    for index, line in enumerate(lines):
+        is_header = line.startswith("[") and not line.startswith(("[Omitted]", "[Truncated]"))
+        if is_header and not (index + 1 < len(lines) and lines[index + 1].startswith("  ")):
+            continue
+        kept.append(line)
+    return kept

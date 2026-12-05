@@ -309,7 +309,6 @@ class HttpMissionGroundingReader:
         memory = self._read_memory(gaps, dialogue=dialogue, scene_topology=scene_topology)
         semantic_evidence = self._read_semantic_evidence(gaps)
         planning_world_evidence = self._read_planning_world_evidence(gaps)
-        state = _physical_state_before_freeze(state, state_read_clock, gaps)
         entity_planning = None
         if self._entity_planning_enabled:
             try:
@@ -320,6 +319,7 @@ class HttpMissionGroundingReader:
                 raise GroundingAcquisitionError(
                     f"required entity planning evidence unavailable: {error}"
                 ) from error
+        state = _physical_state_before_freeze(state, state_read_clock, gaps)
         return self._bounded_snapshot(
             entity_planning=entity_planning,
             scene_topology=scene_topology,
@@ -807,13 +807,47 @@ def _physical_state_before_freeze(
     """
     retained: list[StateGroundingEvidence] = []
     for item in evidence:
-        if item.payload_schema not in {PHYSICAL_REPORT_SCHEMA, SCENE_TARGETS_SCHEMA}:
+        if item.payload_schema not in {
+            PHYSICAL_REPORT_SCHEMA,
+            SCENE_TARGETS_SCHEMA,
+            PASSAGE_STATE_SCHEMA,
+        }:
             retained.append(item)
             continue
         try:
             if read_clock is None:
                 raise GroundingContextError("physical_profile_original_read_clock_missing")
             observed_at_ms, started_ns = read_clock
+            if item.payload_schema == PASSAGE_STATE_SCHEMA:
+                try:
+                    now_stale = qualify_passage_state_for_world(
+                        {
+                            "class": "world",
+                            "object_type": item.object_type,
+                            "object_id": item.object_id,
+                        },
+                        {
+                            "value": item.value,
+                            "received_at_ms": item.received_at_ms,
+                            "valid_for_ms": item.valid_for_ms,
+                        },
+                        stale=item.freshness is GroundingFreshness.STALE,
+                        controller_observed_at_ms=observed_at_ms,
+                        local_read_elapsed_ms=math.ceil(
+                            (time.monotonic_ns() - started_ns) / 1_000_000
+                        ),
+                    )
+                except EmbodiedEvidenceError as error:
+                    raise GroundingContextError(str(error)) from error
+                if now_stale and item.freshness is not GroundingFreshness.STALE:
+                    expired = item.to_json()
+                    expired.pop("evidence_id")
+                    expired["freshness"] = GroundingFreshness.STALE.value
+                    item = StateGroundingEvidence.from_json(
+                        {"evidence_id": evidence_id("state", expired), **expired}
+                    )
+                retained.append(item)
+                continue
             if item.payload_schema == SCENE_TARGETS_SCHEMA:
                 qualify_scene_targets(
                     {
@@ -853,6 +887,7 @@ def _physical_state_before_freeze(
             )
             continue
         retained.append(item)
+    retained.sort(key=lambda item: item.evidence_id)
     return tuple(retained)
 
 

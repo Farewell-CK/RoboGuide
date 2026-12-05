@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
 from typing import cast
 
@@ -594,3 +595,306 @@ def test_approval_guard_blocks_flipped_passage_and_episodic_loop_replans(tmp_pat
     ep2_intent = res.episodes[1].plan.tasks[0].roles[0].execution  # type: ignore[union-attr]
     assert f"{ep1_op.namespace}.{ep1_op.name}@{ep1_op.version}" == "passage.inspect@v1"
     assert dict(ep2_intent.parameters)["destination"] == "meeting_room"
+
+
+class _DelayedMemoryTransport(_StaticTransport):
+    """Inject a controllable delay on Memory catalog reads to exercise freeze-time rechecks."""
+
+    def __init__(
+        self,
+        json_map: dict[str, JSONObject],
+        bytes_map: dict[str, bytes],
+        *,
+        memory_delay_seconds: float = 0.0,
+    ) -> None:
+        """Initialize mapped responses and optional Memory read latency."""
+        super().__init__(json_map, bytes_map)
+        self.memory_delay_seconds = memory_delay_seconds
+
+    def get_json(self, url: str, timeout_seconds: float) -> JSONObject:
+        """Sleep before serving Memory catalog responses when delay is configured."""
+        if "/v1/memories" in url and self.memory_delay_seconds > 0:
+            time.sleep(self.memory_delay_seconds)
+        return super().get_json(url, timeout_seconds)
+
+
+def _passage_world_record(
+    passage_id: str,
+    *,
+    status: str = "open",
+    now_ms: int = 2_000_000,
+    valid_for_ms: int = 100,
+    max_age_ms: int = 900_000,
+    sample_age_ms: int = 0,
+    node_id: str = "dog-a",
+) -> JSONObject:
+    """Build one Controller World State passage record with explicit TTL and physical age."""
+    return {
+        "object": {"class": "world", "object_type": "passage", "object_id": passage_id},
+        "semantic": "observed",
+        "source": f"node:{node_id}",
+        "channel_id": f"passage-{passage_id}",
+        "stale": False,
+        "value": {
+            "payload_schema": PASSAGE_STATE_SCHEMA,
+            "value": {
+                "schema_version": PASSAGE_STATE_SCHEMA,
+                "passage_id": passage_id,
+                "status": status,
+                "observer_entity_id": node_id,
+                "source_node_id": node_id,
+                "observed_at_ms": now_ms - sample_age_ms,
+                "sample_age_ms": sample_age_ms,
+                "max_age_ms": max_age_ms,
+                "localization_verified": False,
+                "motion_authorized": False,
+            },
+            "source_observed_at_ms": now_ms - sample_age_ms,
+            "received_at_ms": now_ms,
+            "valid_for_ms": valid_for_ms,
+            "confidence_millionths": 900_000,
+            "source_epoch": "boot-1",
+            "sequence": 1,
+        },
+    }
+
+
+def test_slow_memory_read_expires_short_ttl_passages_before_freeze_and_blocks_approval(
+    tmp_path: Path,
+) -> None:
+    """Short-TTL passages must turn Stale after slow Memory reads and block approval."""
+    topo_path = Path("scenarios/embodied-memory-loop-v0.1/scene-topology.json")
+    now_ms = 2_000_000
+    forty_valid_for_ttl: list[JSONValue] = [
+        _passage_world_record(
+            f"passage_{idx:02d}",
+            now_ms=now_ms,
+            valid_for_ms=100,
+            max_age_ms=900_000,
+        )
+        for idx in range(40)
+    ]
+    transport = _DelayedMemoryTransport(
+        {
+            "http://controller.test/v1/state/records?object_class=world": {
+                "schema": "roboguide.state-query/v0.1",
+                "observed_at_ms": now_ms,
+                "records": forty_valid_for_ttl,
+            },
+            "http://artifact.test/v1/memories?limit=64": {
+                "schema": "roboguide.memory-catalog/v0.1",
+                "memories": [],
+            },
+        },
+        {},
+        memory_delay_seconds=0.25,
+    )
+    reader = HttpMissionGroundingReader(
+        "http://controller.test",
+        "http://artifact.test",
+        5.0,
+        64,
+        16,
+        transport=transport,
+        content_transport=transport,
+        admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
+        scene_topology_path=topo_path,
+        memory_query_limit=64,
+    )
+    turn = DialogueTurn(
+        "t1",
+        DialogueSpeaker.USER,
+        DialogueTurnKind.INSTRUCTION,
+        "Navigate to meeting_room",
+        now_ms,
+    )
+    snap = reader.capture("req-slow-ttl", (turn,), now_ms)
+    assert len(snap.state_evidence) == 40
+    assert all(item.freshness is GroundingFreshness.STALE for item in snap.state_evidence)
+    assert GroundingContextSnapshot.from_json(snap.to_json()) == snap
+
+    # Also verify physical max_age_ms expiry during slow Memory read
+    transport.json_map["http://controller.test/v1/state/records?object_class=world"] = {
+        "schema": "roboguide.state-query/v0.1",
+        "observed_at_ms": now_ms,
+        "records": [
+            _passage_world_record(
+                f"passage_{idx:02d}",
+                now_ms=now_ms,
+                valid_for_ms=10_000,
+                max_age_ms=100,
+            )
+            for idx in range(40)
+        ],
+    }
+    snap_max_age = reader.capture("req-slow-max-age", (turn,), now_ms)
+    assert len(snap_max_age.state_evidence) == 40
+    assert all(item.freshness is GroundingFreshness.STALE for item in snap_max_age.state_evidence)
+
+    # Approval recheck path uses the same HttpMissionGroundingReader and must reject expiry
+    catalog = CanonicalCapabilityCatalog.from_json(
+        json.loads(
+            Path("scenarios/embodied-memory-loop-v0.1/capability-catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+    )
+    approval_transport = _DelayedMemoryTransport(
+        {
+            "http://controller.test/v1/state/records?object_class=world": {
+                "schema": "roboguide.state-query/v0.1",
+                "observed_at_ms": now_ms,
+                "records": [
+                    _passage_world_record(
+                        "east_door",
+                        status="open",
+                        now_ms=now_ms,
+                        valid_for_ms=100,
+                        max_age_ms=900_000,
+                    )
+                ],
+            },
+            "http://artifact.test/v1/memories?limit=64": {
+                "schema": "roboguide.memory-catalog/v0.1",
+                "memories": [],
+            },
+        },
+        {},
+        memory_delay_seconds=0.0,
+    )
+    approval_reader = HttpMissionGroundingReader(
+        "http://controller.test",
+        "http://artifact.test",
+        5.0,
+        16,
+        16,
+        transport=approval_transport,
+        content_transport=approval_transport,
+        admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
+        scene_topology_path=topo_path,
+        memory_query_limit=64,
+    )
+    submitter = _NoopSubmitter()
+    engine = MissionRequestEngine(
+        store=MissionRequestStore(tmp_path / "approval-ttl.sqlite3"),
+        interpreter=_StubInterpreter(),
+        planner=_AdaptiveStubPlanner(),
+        controller=submitter,
+        capability_catalog=catalog,
+        approval_policy=ApprovalPolicy(rules=(ApprovalRule("nav", "mobility.navigate@v1"),)),
+        grounding_reader=approval_reader,
+        verify_grounding_freshness_on_approval=True,
+    )
+    rec = engine.create("Go to meeting_room")
+    assert rec.lifecycle is MissionRequestLifecycle.AWAITING_APPROVAL
+    assert rec.draft_digest is not None
+    approval_transport.memory_delay_seconds = 0.25
+    with pytest.raises(MissionRequestError, match="expired before approval"):
+        engine.approve(rec.request_id, rec.draft_revision, rec.draft_digest)
+    assert submitter.submitted == []
+
+
+def test_coordinator_respects_approval_policy_for_inspection_drafts(tmp_path: Path) -> None:
+    """Coordinator must never self-approve policy-gated AwaitingApproval inspection drafts."""
+    catalog = CanonicalCapabilityCatalog.from_json(
+        json.loads(
+            Path("scenarios/embodied-memory-loop-v0.1/capability-catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+    )
+    reader = _MutableGroundingReader(initial_status="closed", initial_fresh=False)
+    submitter = _NoopSubmitter()
+    engine = MissionRequestEngine(
+        store=MissionRequestStore(tmp_path / "inspect-policy.sqlite3"),
+        interpreter=_StubInterpreter(),
+        planner=_AdaptiveStubPlanner(),
+        controller=submitter,
+        capability_catalog=catalog,
+        approval_policy=ApprovalPolicy(rules=(ApprovalRule("inspect-gate", "passage.inspect@v1"),)),
+        grounding_reader=reader,
+        verify_grounding_freshness_on_approval=True,
+    )
+    awaited: list[str] = []
+
+    def _unexpected_await(mission_id: str) -> JSONObject:
+        """Fail if an unapproved inspection mission is ever awaited."""
+        awaited.append(mission_id)
+        return {"mission_id": mission_id, "status": "Completed"}
+
+    coord = EmbodiedEpisodicCoordinator(engine, await_mission_completed=_unexpected_await)
+    res = coord.run_goal("Go to meeting_room")
+    assert res.exploration_triggered is False
+    assert len(res.episodes) == 1
+    assert res.final_record.lifecycle is MissionRequestLifecycle.AWAITING_APPROVAL
+    assert submitter.submitted == []
+    assert awaited == []
+
+
+def test_briefing_40_passages_respects_6000_char_cap_and_prunes_structured_fields() -> None:
+    """Forty passage observations must stay within 6,000 serialized chars with consistent maps."""
+    topo_path = Path("scenarios/embodied-memory-loop-v0.1/scene-topology.json")
+    now_ms = 2_000_000
+    transport = _StaticTransport(
+        {
+            "http://controller.test/v1/state/records?object_class=world": {
+                "schema": "roboguide.state-query/v0.1",
+                "observed_at_ms": now_ms,
+                "records": [
+                    _passage_world_record(
+                        f"passage_{idx:02d}",
+                        status="open" if idx % 2 == 0 else "closed",
+                        now_ms=now_ms,
+                        valid_for_ms=60_000,
+                        max_age_ms=900_000,
+                    )
+                    for idx in range(40)
+                ],
+            },
+            "http://artifact.test/v1/memories?limit=64": {
+                "schema": "roboguide.memory-catalog/v0.1",
+                "memories": [],
+            },
+        },
+        {},
+    )
+    reader = HttpMissionGroundingReader(
+        "http://controller.test",
+        "http://artifact.test",
+        5.0,
+        64,
+        16,
+        transport=transport,
+        content_transport=transport,
+        admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
+        scene_topology_path=topo_path,
+        memory_query_limit=64,
+    )
+    snap = reader.capture(
+        "req-40-brief",
+        (
+            DialogueTurn(
+                "t1",
+                DialogueSpeaker.USER,
+                DialogueTurnKind.INSTRUCTION,
+                "Navigate to meeting_room",
+                now_ms,
+            ),
+        ),
+        now_ms,
+    )
+    assert len(snap.state_evidence) == 40
+    briefing = build_memory_briefing(snap)
+    encoded = json.dumps(briefing.to_json(), ensure_ascii=False, sort_keys=True)
+    assert len(encoded) <= 6000
+    assert 0 < len(briefing.passage_summaries) < 40
+    assert any(line.startswith("[Truncated]") for line in briefing.summary_lines)
+    brief_text = "\n".join(briefing.summary_lines)
+    for pid in briefing.passage_summaries:
+        assert any(line.startswith(f"  {pid}: ") for line in briefing.summary_lines)
+    for short_ref in briefing.short_ref_map:
+        assert short_ref in brief_text
+
+    tight = build_memory_briefing(snap, max_chars=260)
+    tight_encoded = json.dumps(tight.to_json(), ensure_ascii=False, sort_keys=True)
+    assert len(tight_encoded) <= 260
