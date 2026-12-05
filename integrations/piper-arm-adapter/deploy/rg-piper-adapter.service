@@ -1,0 +1,52 @@
+# Systemd service template for AgileX PiPER Thin HTTP Adapter on edge host
+# (Jetson aarch64 or Moore Threads Linux box).
+#
+# IMPORTANT: DO NOT enable or start automatically before completing Stage 0–2
+# physical hardware verification!
+#
+# Install manually AFTER Stage 2 passes:
+#   sudo cp deploy/rg-piper-adapter.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl start rg-piper-adapter.service   # test manually first
+#   # Optional after verified: sudo systemctl enable rg-piper-adapter.service
+
+[Unit]
+Description=RoboGuide AgileX PiPER Thin HTTP Adapter (Local EAIOS)
+After=network-online.target sys-subsystem-net-devices-can0.device
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=roboguide
+Group=roboguide
+WorkingDirectory=/opt/roboguide/integrations/piper-arm-adapter
+Environment=PYTHONUNBUFFERED=1
+# Optional override file (e.g., PIPER_MAX_SPEED=20, PIPER_Z_MIN=0.04)
+EnvironmentFile=-/etc/roboguide/piper-adapter.env
+ExecStart=/usr/bin/python3 -m piper_arm_adapter \
+  --backend piper_sdk \
+  --can-channel can0 \
+  --host 127.0.0.1 \
+  --port 18210 \
+  --node-id piper-arm-01 \
+  --poses /etc/roboguide/piper-poses.yaml \
+  --max-speed-percent 15 \
+  --default-speed-percent 10 \
+  --z-min 0.020 \
+  --drop-zone-z-min=-0.22 \
+  --drop-zone-bounds=-0.30,0.36,0.35,0.66 \
+  --gripper-max-m 0.095
+# Requires `piper-workbench` installed in the active Python environment.
+# Once Gemini 336L is mounted and hand-eye calibrated, append:
+#   --camera gemini336l --camera-width 1280 --camera-height 720 --camera-fps 30 \
+#   --detector vlm_http --vlm-url http://<vlm-host>/v1 --vlm-model <model> \
+#   --vlm-api-key-env VLM_API_KEY --hand-eye /etc/roboguide/hand_eye.yaml \
+#   --preview-host 0.0.0.0 --preview-port 8088
+# On SIGTERM, adapter disconnects cleanly (active HOLD, never DisableArm) before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
