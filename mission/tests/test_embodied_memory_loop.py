@@ -749,7 +749,7 @@ def test_slow_memory_read_expires_short_ttl_passages_before_freeze_and_blocks_ap
                         "east_door",
                         status="open",
                         now_ms=now_ms,
-                        valid_for_ms=100,
+                        valid_for_ms=300,
                         max_age_ms=900_000,
                     )
                 ],
@@ -788,7 +788,7 @@ def test_slow_memory_read_expires_short_ttl_passages_before_freeze_and_blocks_ap
     rec = engine.create("Go to meeting_room")
     assert rec.lifecycle is MissionRequestLifecycle.AWAITING_APPROVAL
     assert rec.draft_digest is not None
-    approval_transport.memory_delay_seconds = 0.25
+    approval_transport.memory_delay_seconds = 0.6
     with pytest.raises(MissionRequestError, match="expired before approval"):
         engine.approve(rec.request_id, rec.draft_revision, rec.draft_digest)
     assert submitter.submitted == []
@@ -835,6 +835,30 @@ def test_briefing_40_passages_respects_6000_char_cap_and_prunes_structured_field
     """Forty passage observations must stay within 6,000 serialized chars with consistent maps."""
     topo_path = Path("scenarios/embodied-memory-loop-v0.1/scene-topology.json")
     now_ms = 2_000_000
+    failure_doc: JSONObject = {
+        "schema_version": FAILURE_EPISODE_SCHEMA,
+        "memory_id": "failure-north_ramp-wheeled",
+        "episode_id": "ep1",
+        "region_id": "north_ramp",
+        "passage_id": "north_ramp_passage",
+        "operation_contract": "mobility.navigate@v1",
+        "executor_entity_id": "rover-b",
+        "robot_kind": "wheeled",
+        "failure_category": "terrain_slip",
+        "summary": "slip on incline",
+        "source_mission_id": "m-prev",
+        "source_task_id": "t-prev",
+        "recorded_at_ms": now_ms - 300_000,
+    }
+    raw_f = canonical_embodied_bytes(failure_doc)
+    m_f, hd_f = _manifest_for(
+        "failure-north_ramp-wheeled",
+        "r1",
+        "experience",
+        FAILURE_EPISODE_SCHEMA,
+        raw_f,
+        now_ms - 300_000,
+    )
     transport = _StaticTransport(
         {
             "http://controller.test/v1/state/records?object_class=world": {
@@ -853,10 +877,10 @@ def test_briefing_40_passages_respects_6000_char_cap_and_prunes_structured_field
             },
             "http://artifact.test/v1/memories?limit=64": {
                 "schema": "roboguide.memory-catalog/v0.1",
-                "memories": [],
+                "memories": [m_f],
             },
         },
-        {},
+        {f"http://artifact.test/v1/artifacts/{hd_f}": raw_f},
     )
     reader = HttpMissionGroundingReader(
         "http://controller.test",
@@ -867,6 +891,7 @@ def test_briefing_40_passages_respects_6000_char_cap_and_prunes_structured_field
         transport=transport,
         content_transport=transport,
         admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
+        admitted_memory_content_schemas=frozenset({FAILURE_EPISODE_SCHEMA}),
         scene_topology_path=topo_path,
         memory_query_limit=64,
     )
@@ -890,6 +915,8 @@ def test_briefing_40_passages_respects_6000_char_cap_and_prunes_structured_field
     assert 0 < len(briefing.passage_summaries) < 40
     assert any(line.startswith("[Truncated]") for line in briefing.summary_lines)
     brief_text = "\n".join(briefing.summary_lines)
+    assert "[FailureEpisodes]" in brief_text and "terrain_slip" in brief_text
+    assert any(line.startswith("  route ") for line in briefing.summary_lines)
     for pid in briefing.passage_summaries:
         assert any(line.startswith(f"  {pid}: ") for line in briefing.summary_lines)
     for short_ref in briefing.short_ref_map:
@@ -898,3 +925,42 @@ def test_briefing_40_passages_respects_6000_char_cap_and_prunes_structured_field
     tight = build_memory_briefing(snap, max_chars=260)
     tight_encoded = json.dumps(tight.to_json(), ensure_ascii=False, sort_keys=True)
     assert len(tight_encoded) <= 260
+
+
+def test_passage_without_controller_clock_is_stale() -> None:
+    """A State response without Controller observed_at_ms cannot certify passage freshness."""
+    now_ms = 2_000_000
+    transport = _StaticTransport(
+        {
+            "http://controller.test/v1/state/records?object_class=world": {
+                "schema": "roboguide.state-query/v0.1",
+                "records": [
+                    _passage_world_record(
+                        "east_door", now_ms=now_ms, valid_for_ms=60_000, max_age_ms=900_000
+                    )
+                ],
+            },
+            "http://artifact.test/v1/memories?limit=64": {
+                "schema": "roboguide.memory-catalog/v0.1",
+                "memories": [],
+            },
+        },
+        {},
+    )
+    reader = HttpMissionGroundingReader(
+        "http://controller.test",
+        "http://artifact.test",
+        5.0,
+        16,
+        16,
+        transport=transport,
+        content_transport=transport,
+        admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
+        memory_query_limit=64,
+    )
+    turn = DialogueTurn(
+        "t1", DialogueSpeaker.USER, DialogueTurnKind.INSTRUCTION, "Go to meeting_room", now_ms
+    )
+    snap = reader.capture("req-no-clock", (turn,), now_ms)
+    assert len(snap.state_evidence) == 1
+    assert snap.state_evidence[0].freshness is GroundingFreshness.STALE

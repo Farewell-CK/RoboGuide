@@ -208,6 +208,11 @@ class EmbodiedMemoryStore:
         if rec_path.exists():
             existing = self._read(rec_path)
             self._verify_record(existing)
+            if (
+                existing["provider_id"] != provider_id
+                or existing["manifest"]["selector"]["memory_id"] != memory_id
+            ):
+                raise Conflict("attempt_id already bound to a different embodied record")
             return {"handle": handle, "state": "SUCCEEDED", "detail": "idempotent replay"}
         if len(list(self.root.glob("record-*.json"))) >= self.max_records:
             raise Conflict("embodied memory record capacity exhausted")

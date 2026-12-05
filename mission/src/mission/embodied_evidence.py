@@ -207,12 +207,12 @@ def qualify_passage_state_for_world(
             "and positive valid_for_ms"
         )
     elapsed = max(0, local_read_elapsed_ms or 0)
-    if controller_observed_at_ms is not None:
-        if type(controller_observed_at_ms) is not int or controller_observed_at_ms < received_at_ms:
-            raise EmbodiedEvidenceError("passage state Controller clock unavailable or rollback")
-        retained_ms = (controller_observed_at_ms - received_at_ms) + elapsed
-    else:
-        retained_ms = elapsed
+    if controller_observed_at_ms is None:
+        # Without the Controller query clock, retention since receipt is unknown: fail closed.
+        return True
+    if type(controller_observed_at_ms) is not int or controller_observed_at_ms < received_at_ms:
+        raise EmbodiedEvidenceError("passage state Controller clock unavailable or rollback")
+    retained_ms = (controller_observed_at_ms - received_at_ms) + elapsed
     sample_age_ms = cast(int, doc["sample_age_ms"]) + retained_ms
     max_age_ms = cast(int, doc["max_age_ms"])
     return bool(stale) or retained_ms >= valid_for_ms or sample_age_ms >= max_age_ms

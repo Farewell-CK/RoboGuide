@@ -312,13 +312,23 @@ def build_memory_briefing(
         )
 
     # Enforce the hard bound over lines, structured summaries and short references together.
-    total = len(lines)
-    retained_count = total
+    # The largest section loses its last entry first, so long passage lists cannot erase
+    # failure episodes, sightings or route options; emptied headers are dropped with them.
+    sections, trailer = _split_sections(lines)
+    original_sizes = [len(entries) for _header, entries in sections]
+    dropped = 0
+    keep_trailer = True
     while True:
-        kept = _drop_orphan_headers(lines[:retained_count])
-        if retained_count < total:
+        kept: list[str] = []
+        for index, (header, entries) in enumerate(sections):
+            if entries or original_sizes[index] == 0:
+                kept.append(header)
+                kept.extend(entries)
+        if keep_trailer:
+            kept.extend(trailer)
+        if dropped:
             kept.append(
-                f"[Truncated] {total - retained_count} briefing lines omitted to respect "
+                f"[Truncated] {dropped} briefing entries omitted to respect "
                 f"the {max_chars}-character bound."
             )
         text = "\n".join(kept)
@@ -342,7 +352,14 @@ def build_memory_briefing(
         encoded = json.dumps(candidate.to_json(), ensure_ascii=False, sort_keys=True)
         if len(encoded) <= max_chars:
             return candidate
-        if retained_count == 0:
+        nonempty = [index for index, (_header, entries) in enumerate(sections) if entries]
+        if nonempty:
+            largest = max(nonempty, key=lambda index: (len(sections[index][1]), index))
+            sections[largest][1].pop()
+            dropped += 1
+        elif keep_trailer and trailer:
+            keep_trailer = False
+        else:
             return MemoryBriefingPayload(
                 summary_lines=(),
                 short_ref_map={},
@@ -350,15 +367,17 @@ def build_memory_briefing(
                 omitted_metadata_count=omitted_metadata,
                 omitted_gap_count=omitted_gaps,
             )
-        retained_count -= 1
 
 
-def _drop_orphan_headers(lines: list[str]) -> list[str]:
-    """Remove section headers whose entries were all truncated away."""
-    kept: list[str] = []
-    for index, line in enumerate(lines):
-        is_header = line.startswith("[") and not line.startswith(("[Omitted]", "[Truncated]"))
-        if is_header and not (index + 1 < len(lines) and lines[index + 1].startswith("  ")):
-            continue
-        kept.append(line)
-    return kept
+def _split_sections(lines: list[str]) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    """Group briefing lines into `[Header]` sections with indented entries plus trailer lines."""
+    sections: list[tuple[str, list[str]]] = []
+    trailer: list[str] = []
+    for line in lines:
+        if line.startswith("  ") and sections:
+            sections[-1][1].append(line)
+        elif line.startswith("[") and not line.startswith(("[Omitted]", "[Truncated]")):
+            sections.append((line, []))
+        else:
+            trailer.append(line)
+    return sections, trailer

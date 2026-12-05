@@ -752,6 +752,7 @@ def run_gate(
     """Run the full isolated cluster and verify T0..T5 embodied memory scenarios."""
     _ensure_loopback_no_proxy()
     _prepare_output_dir(output_dir)
+    print(f"[{mode}] evidence directory: {output_dir}", file=sys.stderr, flush=True)
 
     world_truth: dict[str, str] = {"east_door": "open", "west_door": "open"}
     executed_log: list[dict[str, Any]] = []
@@ -1241,7 +1242,7 @@ def main() -> None:
     summary = run_gate(
         args.mode,
         (
-            args.output_dir.resolve()
+            args.output_dir.absolute()
             if args.output_dir is not None
             else Path(tempfile.mkdtemp(prefix="rg-embodied-memory-gate-"))
         ),

@@ -189,6 +189,27 @@ class EmbodiedMemoryStoreTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_attempt_id_cannot_rebind_sighting_to_another_object(self) -> None:
+        """Same attempt_id with a different object must conflict instead of silent replay."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EmbodiedMemoryStore(Path(tmp) / "store", "dog-a", entity_id="dog-a")
+            try:
+                kwargs = {
+                    "object_category": "tool_container",
+                    "region_id": "lab_b",
+                    "mission_id": "m1",
+                    "task_id": "t1",
+                    "attempt_id": "m1:t1:a1",
+                }
+                store.record_object_sighting(object_id="red_toolbox", **kwargs)
+                replay = store.record_object_sighting(object_id="red_toolbox", **kwargs)
+                self.assertEqual(replay["detail"], "idempotent replay")
+                with self.assertRaises(Conflict):
+                    store.record_object_sighting(object_id="blue_crate", **kwargs)
+                self.assertEqual(len(store.discover(SIGHTING_PROVIDER_ID)["manifests"]), 1)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

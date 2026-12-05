@@ -45,12 +45,19 @@ embodied operation, three practical gaps block closed-loop memory utilization:
    - When `enable_memory_briefing = true`, MI renders a bounded (`<= 6000` chars) `memory_briefing`
      projection with physical relative ages, multi-source conflict flags, recent open/closed
      volatility patterns, collapsed `MetadataOnly` counts, and deterministic short references
-     (`S1`, `M1`) mapped back to canonical `evidence_id` digests.
+     (`S1`, `M1`) mapped back to canonical `evidence_id` digests. The bound covers the whole
+     serialized briefing; truncation trims the largest section first and prunes structured
+     passage summaries and short references that no longer appear in retained lines.
+   - Passage freshness is rechecked against `valid_for_ms` and physical `max_age_ms` immediately
+     before the snapshot freezes; a State response without the Controller query clock is `Stale`.
 5. **Approval Freshness Guard & Two-Step Episodic Exploration**:
    - Opt-in `verify_grounding_freshness_on_approval` re-captures grounding before `approve()`
      dispatches a held draft and rejects drafts whose cited passage states expired or flipped.
    - `EmbodiedEpisodicCoordinator` bounds active exploration to at most two episodes: an initial
      read-only inspection Mission when a high-saving passage is `Stale`/volatile or in conflict,
      followed by observation write-back and a fresh second Mission using explicit route waypoints.
+     It never approves drafts: an inspection held in `AwaitingApproval` is returned unchanged.
+   - Inspection fails closed when no observation is available, and a retried `attempt_id`
+     replays its original receipt without changing live State or its sample clock.
    - All observations remain planning priors (`motion_authorized = false`,
      `localization_verified = false`); local navigation and safety retain physical authority.
