@@ -496,7 +496,9 @@ class HttpMissionGroundingReader:
                     content,
                     memory_id=item.memory_id,
                 )
-                if raw != canonical_embodied_bytes(content):
+                if raw != canonical_embodied_bytes(content) and raw != canonical_embodied_bytes(
+                    content, ensure_ascii=False
+                ):
                     raise GroundingReadError("embodied Memory bytes are not canonical")
                 target_status = MemoryContentStatus.VERIFIED_CONTENT
             updated = item.to_json()

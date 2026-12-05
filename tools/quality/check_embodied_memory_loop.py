@@ -1107,7 +1107,7 @@ def run_gate(
         # --- Case T4: Object Sighting Memory recall (`red_toolbox` in `lab_b`) ---
         store_a.record_object_sighting(
             object_id="red_toolbox",
-            object_category="tool_container",
+            object_category="工具箱",
             region_id="lab_b",
             mission_id="patrol-obj",
             task_id="sight-1",
@@ -1129,6 +1129,11 @@ def run_gate(
         assert t4_res.final_record.mission_id is not None
         assert t4_res.final_record.plan is not None
         _wait_mission_done(t4_res.final_record.mission_id)
+        snapshot = t4_res.final_record.grounding_context
+        assert snapshot is not None and any(
+            item.content is not None and item.content.get("object_category") == "工具箱"
+            for item in snapshot.memory_evidence
+        ), "T4 must preserve the exported Unicode sighting in verified MI content"
         t4_ops = _plan_operations_and_params(t4_res.final_record.plan)
         assert any(op == "object.check@v1" and p.get("region_id") == "lab_b" for op, p in t4_ops), (
             f"T4 expected object.check@v1 in lab_b, got {t4_ops}"

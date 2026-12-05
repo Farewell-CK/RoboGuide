@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from robonix_task.embodied_memory import (
     FAILURE_PROVIDER_ID,
@@ -207,6 +209,47 @@ class EmbodiedMemoryStoreTests(unittest.TestCase):
                 with self.assertRaises(Conflict):
                     store.record_object_sighting(object_id="blue_crate", **kwargs)
                 self.assertEqual(len(store.discover(SIGHTING_PROVIDER_ID)["manifests"]), 1)
+            finally:
+                store.close()
+
+    def test_interrupted_receipt_preserves_orphan_and_retries_exportably(self) -> None:
+        """An uncommitted export survives a failed receipt without binding a later observation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = EmbodiedMemoryStore(root, "dog-a")
+            publish = store._publish
+
+            def fail_receipt(path: Path, raw: bytes) -> None:
+                """Interrupt only the durable receipt after the export bytes were linked."""
+                if path.name.startswith("record-"):
+                    raise OSError("receipt write interrupted")
+                publish(path, raw)
+
+            try:
+                with patch.object(store, "_publish", side_effect=fail_receipt):
+                    with self.assertRaisesRegex(OSError, "interrupted"):
+                        store.record_passage_observation(
+                            passage_id="door", status="open", attempt_id="a"
+                        )
+                self.assertIsNone(store.read_passage_state("door"))
+            finally:
+                store.close()
+            directory = root / "exports" / PASSAGE_PROVIDER_ID
+            (orphan,) = directory.iterdir()
+            original = orphan.read_bytes()
+            store = EmbodiedMemoryStore(root, "dog-a")
+            try:
+                self.assertEqual(store.discover(PASSAGE_PROVIDER_ID)["manifests"], [])
+                result = store.record_passage_observation(
+                    passage_id="door", status="closed", attempt_id="a"
+                )
+                self.assertEqual(result["state"], "SUCCEEDED")
+                (manifest,) = store.discover(PASSAGE_PROVIDER_ID)["manifests"]
+                exported = store.export(PASSAGE_PROVIDER_ID, manifest)
+                self.assertEqual(
+                    json.loads((directory / exported["path"]).read_bytes())["status"], "closed"
+                )
+                self.assertEqual(orphan.read_bytes(), original)
             finally:
                 store.close()
 

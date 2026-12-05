@@ -170,7 +170,8 @@ def test_passage_physical_age_overrides_false_controller_freshness(tmp_path: Pat
     assert restored == snap
 
 
-def test_briefing_compression_conflict_volatility_and_priors() -> None:
+@pytest.mark.parametrize("ensure_ascii", [True, False])
+def test_briefing_compression_conflict_volatility_and_priors(ensure_ascii: bool) -> None:
     """Briefing collapses metadata noise (>35x smaller), flags conflicts, and maps short refs."""
     topo_path = Path("scenarios/embodied-memory-loop-v0.1/scene-topology.json")
     now_ms = 2_000_000
@@ -247,7 +248,7 @@ def test_briefing_compression_conflict_volatility_and_priors() -> None:
         "memory_id": "sighting-red_toolbox",
         "sighting_id": "s1",
         "object_id": "red_toolbox",
-        "object_category": "tool_container",
+        "object_category": "工具箱",
         "region_id": "lab_b",
         "observer_entity_id": "dog-a",
         "source_node_id": "dog-a",
@@ -257,7 +258,9 @@ def test_briefing_compression_conflict_volatility_and_priors() -> None:
         "confidence_label": "high",
         "motion_authorized": False,
     }
-    raw_s = canonical_embodied_bytes(sighting_doc)
+    raw_s = json.dumps(
+        sighting_doc, sort_keys=True, ensure_ascii=ensure_ascii, separators=(",", ":")
+    ).encode("utf-8")
     m_s, hd_s = _manifest_for(
         "sighting-red_toolbox", "r1", "semantic", OBJECT_SIGHTING_SCHEMA, raw_s, now_ms - 600_000
     )
@@ -363,7 +366,7 @@ def test_briefing_compression_conflict_volatility_and_priors() -> None:
     assert east_summary["conflict"] is True
     assert east_summary["history_pattern"] == "volatile"
     assert "CONFLICT (Fresh)" in brief_text
-    assert "red_toolbox" in brief_text and "lab_b" in brief_text
+    assert "red_toolbox" in brief_text and "lab_b" in brief_text and "工具箱" in brief_text
     assert "terrain_slip" in brief_text
     for short_ref, full_id in briefing.short_ref_map.items():
         assert short_ref.startswith(("S", "M"))
@@ -964,3 +967,79 @@ def test_passage_without_controller_clock_is_stale() -> None:
     snap = reader.capture("req-no-clock", (turn,), now_ms)
     assert len(snap.state_evidence) == 1
     assert snap.state_evidence[0].freshness is GroundingFreshness.STALE
+
+
+def test_newly_fresh_conflict_blocks_approval_and_preserves_both_sources(tmp_path: Path) -> None:
+    """A skewed inspection clock must not hide a newly fresh opposing observation at approval."""
+    now = 2_000_000
+    opened = _passage_world_record(
+        "east_door",
+        status="open",
+        node_id="dog-a",
+        sample_age_ms=15_000,
+        valid_for_ms=90_000,
+    )
+    envelope = cast(JSONObject, opened["value"])
+    value = cast(JSONObject, envelope["value"])
+    value.update(reason="active_inspection", observed_at_ms=now + 45_000)
+    envelope["source_observed_at_ms"] = value["observed_at_ms"]
+    closed = _passage_world_record(
+        "east_door",
+        status="closed",
+        node_id="dog-b",
+        sample_age_ms=100,
+        valid_for_ms=90_000,
+    )
+    closed["stale"] = True
+    response: JSONObject = {
+        "schema": "roboguide.state-query/v0.1",
+        "observed_at_ms": now,
+        "records": [opened, closed],
+    }
+    transport = _StaticTransport(
+        {
+            "http://controller.test/v1/state/records?object_class=world": response,
+            "http://artifact.test/v1/memories": {
+                "schema": "roboguide.memory-catalog/v0.1",
+                "memories": [],
+            },
+        },
+        {},
+    )
+    reader = HttpMissionGroundingReader(
+        "http://controller.test",
+        "http://artifact.test",
+        5,
+        16,
+        16,
+        transport=transport,
+        admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
+    )
+    catalog = CanonicalCapabilityCatalog.from_json(
+        json.loads(Path("scenarios/embodied-memory-loop-v0.1/capability-catalog.json").read_text())
+    )
+    submitter = _NoopSubmitter()
+    engine = MissionRequestEngine(
+        store=MissionRequestStore(tmp_path / "requests.sqlite3"),
+        interpreter=_StubInterpreter(),
+        planner=_AdaptiveStubPlanner(),
+        controller=submitter,
+        capability_catalog=catalog,
+        approval_policy=ApprovalPolicy(rules=(ApprovalRule("nav", "mobility.navigate@v1"),)),
+        grounding_reader=reader,
+        verify_grounding_freshness_on_approval=True,
+    )
+    draft = engine.create("Go to meeting_room")
+    assert draft.lifecycle is MissionRequestLifecycle.AWAITING_APPROVAL
+    assert draft.draft_digest is not None
+    closed["stale"] = False
+    cast(JSONObject, closed["value"])["sequence"] = 2
+    with pytest.raises(MissionRequestError):
+        engine.approve(draft.request_id, draft.draft_revision, draft.draft_digest)
+    assert submitter.submitted == []
+    assert engine.get(draft.request_id).lifecycle is MissionRequestLifecycle.AWAITING_APPROVAL
+    briefing = build_memory_briefing(reader.capture(draft.request_id, draft.dialogue, now))
+    summary = cast(JSONObject, briefing.passage_summaries["east_door"])
+    assert summary["conflict"] is True
+    assert len(cast(list[JSONValue], summary["refs"])) == 2
+    assert "15s" in " ".join(briefing.summary_lines)

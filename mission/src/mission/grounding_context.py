@@ -12,6 +12,7 @@ from typing import cast
 
 from mission.embodied_evidence import (
     EMBODIED_MEMORY_CONTENT_SCHEMAS,
+    PASSAGE_STATE_SCHEMA,
     EmbodiedEvidenceError,
     SceneTopologyEvidence,
     validate_embodied_memory_content,
@@ -192,6 +193,20 @@ class StateGroundingEvidence:
             source_epoch=_optional_text(item, "source_epoch"),
             sequence=_integer(item, "sequence"),
         )
+
+
+def fresh_passage_statuses(evidence: tuple[StateGroundingEvidence, ...]) -> dict[str, set[str]]:
+    """Collect every currently supported status per passage across attributed World channels."""
+    statuses: dict[str, set[str]] = {}
+    for item in evidence:
+        if (
+            item.payload_schema == PASSAGE_STATE_SCHEMA
+            and item.freshness is GroundingFreshness.FRESH
+        ):
+            value = item.value
+            if isinstance(value, dict) and isinstance(value.get("status"), str):
+                statuses.setdefault(item.object_id, set()).add(cast(str, value["status"]))
+    return statuses
 
 
 @dataclass(frozen=True, slots=True)

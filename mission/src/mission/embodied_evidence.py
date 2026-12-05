@@ -105,11 +105,11 @@ def _finite_number(value: JSONValue, label: str) -> float:
     return float(cast(int | float, value))
 
 
-def canonical_embodied_bytes(content: JSONObject) -> bytes:
-    """Encode an embodied JSON document into canonical sorted-key UTF-8 bytes."""
+def canonical_embodied_bytes(content: JSONObject, *, ensure_ascii: bool = True) -> bytes:
+    """Encode the Connector wire form or the legacy literal UTF-8 form."""
     return json.dumps(
         content,
-        ensure_ascii=False,
+        ensure_ascii=ensure_ascii,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,

@@ -32,6 +32,7 @@ from mission.grounding_context import (
     GroundingFreshness,
     admitted_physical_entity_ids,
     dialogue_digest,
+    fresh_passage_statuses,
 )
 from mission.grounding_reader import EmptyMissionGroundingReader, MissionGroundingReader
 from mission.intent import GroundedIntent
@@ -552,7 +553,7 @@ class MissionRequestEngine:
         if curr_state_outage and not orig_state_outage:
             raise MissionRequestError("World State unavailable before approval; regenerate plan")
         orig_passages = {
-            (st.object_id, st.source): (
+            (st.object_id, st.source, st.channel_id): (
                 st.freshness,
                 st.value.get("status") if isinstance(st.value, dict) else None,
             )
@@ -560,7 +561,7 @@ class MissionRequestEngine:
             if st.payload_schema == PASSAGE_STATE_SCHEMA
         }
         curr_passages = {
-            (st.object_id, st.source): (
+            (st.object_id, st.source, st.channel_id): (
                 st.freshness,
                 st.value.get("status") if isinstance(st.value, dict) else None,
             )
@@ -582,9 +583,15 @@ class MissionRequestEngine:
                 raise MissionRequestError(
                     "grounding evidence changed before approval; regenerate plan"
                 )
+        original_statuses = fresh_passage_statuses(original.state_evidence)
+        for passage, statuses in fresh_passage_statuses(current.state_evidence).items():
+            if len(statuses) > 1 and statuses != original_statuses.get(passage):
+                raise MissionRequestError(
+                    "conflicting fresh passage observations before approval; regenerate plan"
+                )
         for key, (curr_fresh, curr_status) in curr_passages.items():
             if (
-                key not in orig_passages
+                (key not in orig_passages or orig_passages[key][0] is GroundingFreshness.STALE)
                 and curr_fresh is GroundingFreshness.FRESH
                 and curr_status in {"closed", "blocked"}
             ):

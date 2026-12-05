@@ -151,11 +151,16 @@ class EmbodiedMemoryStore:
                 os.fsync(out.fileno())
             os.link(temporary, path)
             if sys.platform != "win32":
-                descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                directory = path.parent
+                while True:
+                    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(descriptor)
+                    finally:
+                        os.close(descriptor)
+                    if directory == self.root:
+                        break
+                    directory = directory.parent
         finally:
             if temporary is not None:
                 Path(temporary).unlink(missing_ok=True)
@@ -167,7 +172,17 @@ class EmbodiedMemoryStore:
             raise Conflict("embodied memory record bound exceeded")
         return [self._read(p) for p in paths]
 
-    def _verify_record(self, record: dict[str, Any]) -> None:
+    def _export_file(self, provider_id: str, memory_id: str, revision_id: str) -> Path:
+        """Locate an immutable provider export from its local selector components."""
+        if provider_id not in {PASSAGE_PROVIDER_ID, SIGHTING_PROVIDER_ID, FAILURE_PROVIDER_ID}:
+            raise Conflict("unknown embodied provider")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", memory_id) or not re.fullmatch(
+            r"r[1-9][0-9]*", revision_id
+        ):
+            raise Conflict("invalid embodied export selector")
+        return self.root / "exports" / provider_id / f"{memory_id}--{revision_id}.json"
+
+    def _verify_record(self, record: dict[str, Any]) -> Path:
         """Verify content digest and manifest integrity on startup and export."""
         if set(record) != {"schema", "handle", "provider_id", "manifest", "content"}:
             raise Conflict("invalid embodied receipt fields")
@@ -179,12 +194,32 @@ class EmbodiedMemoryStore:
         if manifest.get("artifact") != {"content_digest": digest, "byte_size": len(raw)}:
             raise Conflict("embodied receipt content digest mismatch")
 
-    def _next_revision(self, memory_id: str) -> str:
+        selector = manifest["selector"]
+        path = self._export_file(
+            record["provider_id"], selector["memory_id"], selector["revision_id"]
+        )
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or path.stat().st_size != len(raw)
+            or path.read_bytes() != raw
+        ):
+            raise Conflict("exported embodied bytes corrupted or missing")
+        return path
+
+    def _next_revision(self, memory_id: str, provider_id: str) -> str:
         """Allocate the next monotonic revision rN for a given memory_id."""
-        existing = [
-            rec for rec in self._records() if rec["manifest"]["selector"]["memory_id"] == memory_id
-        ]
-        return f"r{len(existing) + 1}"
+        selectors = (rec["manifest"]["selector"] for rec in self._records())
+        revisions = (
+            int(selector["revision_id"][1:])
+            for selector in selectors
+            if selector["memory_id"] == memory_id
+        )
+        number = max(revisions, default=0) + 1
+        # A crash between the export and receipt leaves this revision occupied.
+        while os.path.lexists(self._export_file(provider_id, memory_id, f"r{number}")):
+            number += 1
+        return f"r{number}"
 
     def _store_manifest_and_content(
         self,
@@ -240,12 +275,9 @@ class EmbodiedMemoryStore:
             ),
             "created_at": created_at_ms,
         }
-        export_dir = self.root / "exports" / provider_id
-        export_dir.mkdir(parents=True, exist_ok=True)
-        rel_export = f"{memory_id}--{revision_id}.json"
-        export_file = export_dir / rel_export
-        if not export_file.exists():
-            self._publish(export_file, raw)
+        export_file = self._export_file(provider_id, memory_id, revision_id)
+        export_file.parent.mkdir(parents=True, exist_ok=True)
+        self._publish(export_file, raw)
         receipt = {
             "schema": "roboguide.embodied-receipt/v0.1",
             "handle": handle,
@@ -320,7 +352,7 @@ class EmbodiedMemoryStore:
                     ):
                         raise Conflict("attempt_id already bound to a different embodied record")
                     return {"handle": safe_h, "state": "SUCCEEDED", "detail": "idempotent replay"}
-            rev = self._next_revision(memory_id)
+            rev = self._next_revision(memory_id, PASSAGE_PROVIDER_ID)
             handle = attempt_id or f"obs-{pid}-{rev}-{now_ms}"
             receipt = self._store_manifest_and_content(
                 handle=handle,
@@ -413,7 +445,7 @@ class EmbodiedMemoryStore:
             rid = _identifier(region_id, "region_id")
             now_ms = observed_at_ms if observed_at_ms is not None else (time.time_ns() // 1_000_000)
             memory_id = f"sighting-{oid}-{self.entity_id}"
-            rev = self._next_revision(memory_id)
+            rev = self._next_revision(memory_id, SIGHTING_PROVIDER_ID)
             sighting_id = f"{memory_id}-{rev}"
             content: dict[str, Any] = {
                 "schema_version": OBJECT_SIGHTING_SCHEMA,
@@ -468,7 +500,7 @@ class EmbodiedMemoryStore:
             pid = _identifier(passage_id, "passage_id") if passage_id is not None else None
             now_ms = recorded_at_ms if recorded_at_ms is not None else (time.time_ns() // 1_000_000)
             memory_id = f"failure-{rid}-{robot_kind}-{self.entity_id}"
-            rev = self._next_revision(memory_id)
+            rev = self._next_revision(memory_id, FAILURE_PROVIDER_ID)
             episode_id = f"{memory_id}-{rev}"
             content: dict[str, Any] = {
                 "schema_version": FAILURE_EPISODE_SCHEMA,
@@ -529,17 +561,6 @@ class EmbodiedMemoryStore:
         """Verify bytes against `manifest` and return relative handoff file path."""
         with self.lock:
             for rec in self._records():
-                self._verify_record(rec)
                 if rec["provider_id"] == provider_id and rec["manifest"] == manifest:
-                    sel = manifest["selector"]
-                    rel = f"{sel['memory_id']}--{sel['revision_id']}.json"
-                    export_file = self.root / "exports" / provider_id / rel
-                    raw = export_file.read_bytes()
-                    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-                    if manifest["artifact"] != {
-                        "content_digest": digest,
-                        "byte_size": len(raw),
-                    }:
-                        raise Conflict("exported embodied bytes corrupted")
-                    return {"path": rel}
+                    return {"path": self._verify_record(rec).name}
             raise Conflict("requested manifest is not owned by this embodied provider")

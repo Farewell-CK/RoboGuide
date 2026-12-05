@@ -59,5 +59,14 @@ embodied operation, three practical gaps block closed-loop memory utilization:
      It never approves drafts: an inspection held in `AwaitingApproval` is returned unchanged.
    - Inspection fails closed when no observation is available, and a retried `attempt_id`
      replays its original receipt without changing live State or its sample clock.
+   - Opposing fresh passage reports remain in conflict until the sources agree or the
+     conflicting evidence expires. The briefing shows publisher sample age at publication.
+     A newly conflicting set of fresh statuses requires a new draft before approval.
+   - A receipt commits only after its exact export bytes are durable. An interrupted write
+     reserves its export revision, and a retry uses a free revision. Recovery and replay
+     verify the original receipt and its file together.
+   - Embodied JSON uses the Connector's sorted, compact, ASCII-escaped wire encoding.
+     MI also accepts the original sorted, compact literal UTF-8 form after checking the
+     exact Artifact digest and size.
    - All observations remain planning priors (`motion_authorized = false`,
      `localization_verified = false`); local navigation and safety retain physical authority.

@@ -18,6 +18,7 @@ from mission.grounding_context import (
     MemoryContentStatus,
     MemoryGroundingEvidence,
     StateGroundingEvidence,
+    fresh_passage_statuses,
 )
 from mission.models import JSONObject, JSONValue
 
@@ -64,14 +65,9 @@ class MemoryBriefingPayload:
         }
 
 
-def _observed_ms(state_item: StateGroundingEvidence) -> int:
-    """Extract the physical measurement timestamp from a passage state record."""
-    val = state_item.value
-    if isinstance(val, dict) and type(val.get("observed_at_ms")) is int:
-        return cast(int, val["observed_at_ms"])
-    if state_item.source_observed_at_ms is not None:
-        return state_item.source_observed_at_ms
-    return state_item.received_at_ms
+def _passage_age_at_publication(item: StateGroundingEvidence) -> int:
+    """Read the publisher's monotonic age frozen with this observation."""
+    return cast(int, cast(JSONObject, item.value)["sample_age_ms"])
 
 
 def _passage_history_by_id(
@@ -145,13 +141,18 @@ def build_memory_briefing(
             by_passage.setdefault(st.object_id, []).append(st)
             known_passages.add(st.object_id)
 
+    current_statuses = fresh_passage_statuses(snapshot.state_evidence)
     hist_by_passage = _passage_history_by_id(snapshot.memory_evidence)
     known_passages.update(hist_by_passage.keys())
 
     if known_passages:
         lines.append("[Passages]")
         for pid in sorted(known_passages):
-            recs = sorted(by_passage.get(pid, []), key=_observed_ms, reverse=True)
+            recs = sorted(
+                by_passage.get(pid, []),
+                key=lambda item: item.received_at_ms - _passage_age_at_publication(item),
+                reverse=True,
+            )
             hist_pairs = hist_by_passage.get(pid, [])
             hist_statuses = [status for _ts, status in hist_pairs]
             pattern = _classify_history_pattern(hist_statuses)
@@ -184,19 +185,7 @@ def build_memory_briefing(
                 continue
 
             fresh_recs = [r for r in recs if r.freshness is GroundingFreshness.FRESH]
-            fresh_statuses = {
-                cast(str, r.value["status"])
-                for r in fresh_recs
-                if isinstance(r.value, dict) and isinstance(r.value.get("status"), str)
-            }
-            newest_is_resolving_inspection = (
-                len(fresh_recs) > 1
-                and isinstance(fresh_recs[0].value, dict)
-                and fresh_recs[0].value.get("reason") == "active_inspection"
-                and _observed_ms(fresh_recs[0]) > max(_observed_ms(r) for r in fresh_recs[1:])
-            )
-            conflict = len(fresh_statuses) > 1 and not newest_is_resolving_inspection
-            if conflict:
+            if len(current_statuses.get(pid, set())) > 1:
                 parts: list[str] = []
                 refs_for_pid: list[str] = []
                 for r in fresh_recs:
@@ -205,8 +194,11 @@ def build_memory_briefing(
                     ref_map[s_ref] = r.evidence_id
                     refs_for_pid.append(s_ref)
                     val = cast(JSONObject, r.value)
-                    age_txt = format_relative_age_ms(now_ms - _observed_ms(r))
-                    parts.append(f"{val['observer_entity_id']}({age_txt})={val['status']}[{s_ref}]")
+                    age_txt = format_relative_age_ms(_passage_age_at_publication(r))
+                    parts.append(
+                        f"{val['observer_entity_id']}(at publication: {age_txt})"
+                        f"={val['status']}[{s_ref}]"
+                    )
                 lines.append(f"  {pid}: CONFLICT (Fresh) — {' vs '.join(parts)}")
                 passage_summaries[pid] = {
                     "status": "conflict",
@@ -217,22 +209,22 @@ def build_memory_briefing(
                     "refs": cast(list[JSONValue], refs_for_pid),
                 }
             else:
-                latest = recs[0]
+                latest = (fresh_recs or recs)[0]
                 s_counter += 1
                 s_ref = f"S{s_counter}"
                 ref_map[s_ref] = latest.evidence_id
                 val = cast(JSONObject, latest.value)
                 status_str = cast(str, val["status"])
                 observer = cast(str, val["observer_entity_id"])
-                age_txt = format_relative_age_ms(now_ms - _observed_ms(latest))
+                age_txt = format_relative_age_ms(_passage_age_at_publication(latest))
                 lines.append(
-                    f"  {pid}: status={status_str} by {observer} ({age_txt}, "
+                    f"  {pid}: status={status_str} by {observer} (at publication: {age_txt}, "
                     f"{latest.freshness.value}) history={recent_seq} ({pattern}) [ref {s_ref}]"
                 )
                 passage_summaries[pid] = {
                     "status": status_str,
                     "freshness": latest.freshness.value,
-                    "physical_age": age_txt,
+                    "physical_age": f"{age_txt} at publication",
                     "observer": observer,
                     "conflict": False,
                     "history_pattern": pattern,
