@@ -375,6 +375,11 @@ where
         catalog,
         import_id: import_id.as_deref(),
     };
+    if head.query.is_some() && (method.as_str(), path.as_str()) != ("GET", "/v1/memories") {
+        return Err(HttpError::bad_request(
+            "query parameters are unsupported for this Artifact route",
+        ));
+    }
     let response = match (method.as_str(), path.as_str()) {
         ("GET", "/healthz") => {
             catalog.ensure_available()?;
@@ -460,7 +465,10 @@ where
             ))
         })?,
         ("GET", "/v1/memories") => {
-            run_blocking(|| list_authorized_memories(catalog, memory_admission, &principal))?
+            let query = head.query.clone();
+            run_blocking(move || {
+                list_authorized_memories(catalog, memory_admission, &principal, query.as_deref())
+            })?
         }
         ("GET", path) if path.starts_with("/v1/artifacts/") => {
             let digest =

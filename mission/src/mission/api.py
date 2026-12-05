@@ -298,6 +298,11 @@ def build_engine(
             planning_world_evidence_required=(
                 service_settings.grounding_planning_world_evidence_required
             ),
+            scene_topology_path=service_settings.grounding_scene_topology_path,
+            memory_query_limit=service_settings.grounding_memory_query_limit,
+        ),
+        verify_grounding_freshness_on_approval=(
+            service_settings.verify_grounding_freshness_on_approval
         ),
     )
     return engine, service_settings

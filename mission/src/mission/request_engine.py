@@ -26,8 +26,10 @@ from mission.deployment_recovery import (
     DeploymentRecoverySession,
     frozen_document,
 )
+from mission.embodied_evidence import PASSAGE_STATE_SCHEMA
 from mission.grounding_context import (
     GroundingContextSnapshot,
+    GroundingFreshness,
     admitted_physical_entity_ids,
     dialogue_digest,
 )
@@ -147,6 +149,7 @@ class MissionRequestEngine:
         deployment_recovery_timeout_ms: int = 900_000,
         readiness_probe: Callable[[], bool] | None = None,
         posture_verifier: PostureGoalVerifier | None = None,
+        verify_grounding_freshness_on_approval: bool = False,
         planning_profile: DeploymentPlanningProfile | None = None,
     ) -> None:
         """Retain bounded dependencies and fail interrupted transitions closed on startup."""
@@ -214,6 +217,9 @@ class MissionRequestEngine:
             )
         self._max_deployment_recovery_attempts = max_deployment_recovery_attempts
         self._deployment_recovery_timeout_ms = deployment_recovery_timeout_ms
+        if not isinstance(verify_grounding_freshness_on_approval, bool):
+            raise MissionRequestError("verify_grounding_freshness_on_approval must be a Boolean")
+        self._verify_grounding_freshness_on_approval = verify_grounding_freshness_on_approval
         self._grounding_reader = grounding_reader or EmptyMissionGroundingReader()
         self._identity_lock = threading.Lock()
         self._request_locks_guard = threading.Lock()
@@ -528,7 +534,63 @@ class MissionRequestEngine:
                 or record.plan is None
             ):
                 raise MissionRequestError("approval references a stale MissionPlan draft")
+            if (
+                self._verify_grounding_freshness_on_approval
+                and record.grounding_context is not None
+            ):
+                self._verify_approval_grounding_unchanged(record)
             return self._submit(record)
+
+    def _verify_approval_grounding_unchanged(self, record: MissionRequestRecord) -> None:
+        """Reject approval when passage observations used at planning time expired or flipped."""
+        original = record.grounding_context
+        if original is None:
+            return
+        current = self._grounding_reader.capture(record.request_id, record.dialogue, self._clock())
+        orig_state_outage = any(g.source == "controller-state" for g in original.gaps)
+        curr_state_outage = any(g.source == "controller-state" for g in current.gaps)
+        if curr_state_outage and not orig_state_outage:
+            raise MissionRequestError("World State unavailable before approval; regenerate plan")
+        orig_passages = {
+            (st.object_id, st.source): (
+                st.freshness,
+                st.value.get("status") if isinstance(st.value, dict) else None,
+            )
+            for st in original.state_evidence
+            if st.payload_schema == PASSAGE_STATE_SCHEMA
+        }
+        curr_passages = {
+            (st.object_id, st.source): (
+                st.freshness,
+                st.value.get("status") if isinstance(st.value, dict) else None,
+            )
+            for st in current.state_evidence
+            if st.payload_schema == PASSAGE_STATE_SCHEMA
+        }
+        for key, (orig_fresh, orig_status) in orig_passages.items():
+            curr_entry = curr_passages.get(key)
+            if curr_entry is None:
+                raise MissionRequestError(
+                    "grounding evidence disappeared before approval; regenerate plan"
+                )
+            curr_fresh, curr_status = curr_entry
+            if orig_fresh is GroundingFreshness.FRESH and curr_fresh is GroundingFreshness.STALE:
+                raise MissionRequestError(
+                    "grounding evidence expired before approval; regenerate plan"
+                )
+            if orig_status != curr_status:
+                raise MissionRequestError(
+                    "grounding evidence changed before approval; regenerate plan"
+                )
+        for key, (curr_fresh, curr_status) in curr_passages.items():
+            if (
+                key not in orig_passages
+                and curr_fresh is GroundingFreshness.FRESH
+                and curr_status in {"closed", "blocked"}
+            ):
+                raise MissionRequestError(
+                    "new blocking passage observation arrived before approval; regenerate plan"
+                )
 
     def retry(self, request_id: str) -> MissionRequestRecord:
         """Route an explicit retry from typed evidence without replaying an ambiguous POST."""

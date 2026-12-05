@@ -14,6 +14,7 @@ from camera_adapter import handler_type as camera_handler
 from robonix_task.adapter import Adapter, Server
 from robonix_task.adapter import Handler as PilotHandler
 from robonix_task.chassis_state import ChassisStateObserver
+from robonix_task.embodied_memory import EmbodiedMemoryStore
 from robonix_task.host import inspect_host
 from robonix_task.observation_workers import ObservationWorkers
 from robonix_task.origin import OriginStore
@@ -33,6 +34,7 @@ def combined_handler(
     chassis=None,
     physical_entity=None,
     scene_targets=None,
+    embodied=None,
 ):
     """Keep the existing route implementations and disambiguate readiness paths."""
     camera = camera_handler(captures)
@@ -68,6 +70,30 @@ def combined_handler(
                 else:
                     value = annotate_mapping_age(snapshot(), time.time_ns())
                     self.reply(200, physical_observation(value, physical_entity))
+            elif self.path.startswith("/v1/world/passages/"):
+                if embodied is None:
+                    self.reply(404, {"error": "embodied memory profile disabled"})
+                else:
+                    pid = self.path.removeprefix("/v1/world/passages/")
+                    doc = embodied.read_passage_state(pid)
+                    if doc is None:
+                        self.reply(404, {"error": "passage observation absent"})
+                    else:
+                        self.reply(200, doc)
+            elif self.path.startswith("/v1/embodied/discover/"):
+                if embodied is None:
+                    self.reply(404, {"error": "embodied memory profile disabled"})
+                else:
+                    prov = self.path.removeprefix("/v1/embodied/discover/")
+                    try:
+                        self.reply(200, embodied.discover(prov))
+                    except (ValueError, OSError):
+                        self.reply(503, {"error": "embodied discovery unavailable"})
+            elif self.path == "/v1/embodied/readiness":
+                if embodied is None:
+                    self.reply(404, {"error": "embodied memory profile disabled"})
+                else:
+                    self.reply(200, {"state": "READY", "detail": "embodied memory store open"})
             elif self.path.startswith("/v1/world/"):
                 self.reply(404, {"error": "unknown World route"})
             elif self.path == "/v1/host/status":
@@ -126,7 +152,32 @@ def combined_handler(
 
         def do_POST(self):
             """Send capture and execution requests to their original owners."""
-            if self.path.startswith("/v1/origins/"):
+            if self.path.startswith("/v1/embodied/"):
+                if embodied is None:
+                    self.reply(404, {"error": "embodied memory profile disabled"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if self.headers.get("Transfer-Encoding") or not 0 < length <= 65536:
+                        raise ValueError("bounded Content-Length required")
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        raise ValueError("incomplete request")
+                    body = json.loads(raw)
+                    if not isinstance(body, dict):
+                        raise ValueError("object required")
+                    if self.path in ("/v1/embodied/status", "/v1/embodied/cancel"):
+                        value = embodied.status(body["handle"])
+                    elif self.path.startswith("/v1/embodied/export/"):
+                        prov = self.path.removeprefix("/v1/embodied/export/")
+                        value = embodied.export(prov, body["manifest"])
+                    else:
+                        self.reply(404, {"error": "route not found"})
+                        return
+                    self.reply(200, value)
+                except (ValueError, KeyError, TypeError, OSError):
+                    self.reply(409, {"error": "embodied request refused"})
+            elif self.path.startswith("/v1/origins/"):
                 if origins is None:
                     self.reply(404, {"error": "origin profile disabled"})
                     return
@@ -191,6 +242,7 @@ def main():
     parser.add_argument("--node-id")
     parser.add_argument("--chassis-state", action="store_true")
     parser.add_argument("--physical-entity")
+    parser.add_argument("--embodied-memory-root", type=Path)
     args = parser.parse_args()
     if args.physical_entity is not None:
         entity_reference(args.physical_entity)
@@ -248,6 +300,17 @@ def main():
             )
             if origins is not None:
                 cleanup.callback(origins.close)
+            embodied = (
+                EmbodiedMemoryStore(
+                    args.embodied_memory_root,
+                    args.node_id or "embodied-node",
+                    entity_id=args.physical_entity,
+                )
+                if args.embodied_memory_root is not None
+                else None
+            )
+            if embodied is not None:
+                cleanup.callback(embodied.close)
             server.RequestHandlerClass = combined_handler(
                 captures,
                 observer,
@@ -256,6 +319,7 @@ def main():
                 chassis,
                 args.physical_entity,
                 scene_targets,
+                embodied,
             )
             server.timeout = 0.5
 

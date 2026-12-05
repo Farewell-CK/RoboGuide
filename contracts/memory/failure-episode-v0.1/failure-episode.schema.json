@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roboguide.local/contracts/memory/failure-episode-v0.1/failure-episode.schema.json",
+  "title": "RoboGuide Embodied Failure Episode Memory v0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "memory_id",
+    "episode_id",
+    "region_id",
+    "operation_contract",
+    "executor_entity_id",
+    "robot_kind",
+    "failure_category",
+    "summary",
+    "source_mission_id",
+    "source_task_id",
+    "recorded_at_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "roboguide.memory.failure-episode/v0.1"
+    },
+    "memory_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "episode_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "region_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "passage_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "operation_contract": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "executor_entity_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "robot_kind": {
+      "enum": [
+        "quadruped",
+        "wheeled",
+        "drone",
+        "manipulator",
+        "other"
+      ]
+    },
+    "failure_category": {
+      "enum": [
+        "passage_blocked",
+        "localization_lost",
+        "terrain_slip",
+        "clearance_insufficient",
+        "timeout"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "source_mission_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "recorded_at_ms": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

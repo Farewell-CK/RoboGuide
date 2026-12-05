@@ -110,6 +110,8 @@ pub(super) struct RequestHead {
     pub(super) method: String,
     /// Raw path without query parameters.
     pub(super) path: String,
+    /// Optional bounded raw query string excluding the leading `?`.
+    pub(super) query: Option<String>,
     /// Declared request body length.
     pub(super) content_length: u64,
     /// Optional Node/session identity used by Node-authored typed evidence and Memory mutations.
@@ -269,7 +271,22 @@ pub(super) fn parse_request_head(
     if !target.starts_with('/') {
         return Err(HttpError::bad_request("HTTP target must be origin-form"));
     }
-    let path = target.split('?').next().unwrap_or(target).to_string();
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((path_part, query_part)) => (path_part, Some(query_part)),
+        None => (target, None),
+    };
+    let path = raw_path.to_string();
+    let query = match raw_query {
+        Some(q) => {
+            if q.len() > 1024 || q.chars().any(char::is_control) {
+                return Err(HttpError::bad_request(
+                    "HTTP query string exceeds limit or contains control characters",
+                ));
+            }
+            Some(q.to_string())
+        }
+        None => None,
+    };
     let mut content_length = None;
     let mut has_transfer_encoding = false;
     let mut memory_node_id = None;
@@ -363,6 +380,7 @@ pub(super) fn parse_request_head(
     Ok(RequestHead {
         method,
         path,
+        query,
         content_length,
         memory_publisher,
         memory_import_id,

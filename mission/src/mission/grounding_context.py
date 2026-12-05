@@ -10,6 +10,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
+from mission.embodied_evidence import (
+    EMBODIED_MEMORY_CONTENT_SCHEMAS,
+    EmbodiedEvidenceError,
+    SceneTopologyEvidence,
+    validate_embodied_memory_content,
+)
 from mission.entity_planning import EntityPlanningEvidence
 from mission.models import JSONObject, JSONValue
 from mission.origin_evidence import ORIGIN_SCHEMA, validate_origin
@@ -23,6 +29,7 @@ GROUNDING_CONTEXT_SCHEMA = "roboguide.grounding-context/v0.2"
 GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA = "roboguide.grounding-context/v0.3"
 GROUNDING_CONTEXT_CONTENT_SCHEMA = "roboguide.grounding-context/v0.4"
 ENTITY_GROUNDING_SCHEMA = "roboguide.grounding-context/v0.5"
+EMBODIED_GROUNDING_SCHEMA = "roboguide.grounding-context/v0.6"
 LEGACY_GROUNDING_CONTEXT_SCHEMA = "roboguide.grounding-context/v0.1"
 GROUNDING_SELECTION_POLICY = "roboguide.mission-grounding/admitted-world-and-global-memory/v0.2"
 PHYSICAL_ENTITY_REFERENCE_SCHEMA = "roboguide.world.physical-entity-reference/v0.1"
@@ -54,6 +61,7 @@ class MemoryContentStatus(StrEnum):
 
     METADATA_ONLY = "MetadataOnly"
     VERIFIED_ORIGIN = "VerifiedReportedOrigin"
+    VERIFIED_CONTENT = "VerifiedMemoryContent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +238,7 @@ class MemoryGroundingEvidence:
         if self.content_status == MemoryContentStatus.METADATA_ONLY:
             if self.content is not None:
                 raise GroundingContextError("metadata-only Memory cannot embed content")
-        else:
+        elif self.content_status == MemoryContentStatus.VERIFIED_ORIGIN:
             if (
                 self.payload_schema != ORIGIN_SCHEMA
                 or self.kind != "experience"
@@ -253,6 +261,26 @@ class MemoryGroundingEvidence:
             except (ValueError, OverflowError) as error:
                 raise GroundingContextError(str(error)) from error
             object.__setattr__(self, "content", _clone_object(self.content, "origin content"))
+        else:
+            if (
+                self.payload_schema not in EMBODIED_MEMORY_CONTENT_SCHEMAS
+                or self.media_type != "application/json"
+                or self.visibility != "exchangeable"
+                or self.content is None
+            ):
+                raise GroundingContextError(
+                    "only admitted exchangeable JSON schemas qualify for VerifiedMemoryContent"
+                )
+            try:
+                validate_embodied_memory_content(
+                    self.payload_schema,
+                    self.kind,
+                    self.content,
+                    memory_id=self.memory_id,
+                )
+            except (EmbodiedEvidenceError, ValueError, OverflowError) as error:
+                raise GroundingContextError(str(error)) from error
+            object.__setattr__(self, "content", _clone_object(self.content, "memory content"))
         _require_nonnegative(self.created_at_ms, "created_at_ms")
         if self.source_mission_id is not None:
             _require_text(self.source_mission_id, "source_mission_id")
@@ -327,7 +355,10 @@ class MemoryGroundingEvidence:
             "created_at_ms",
             "content_status",
         }
-        if item.get("content_status") == MemoryContentStatus.VERIFIED_ORIGIN.value:
+        if item.get("content_status") in {
+            MemoryContentStatus.VERIFIED_ORIGIN.value,
+            MemoryContentStatus.VERIFIED_CONTENT.value,
+        }:
             expected.add("content")
         _require_fields(item, expected, "memory evidence")
         selector = _object(item["selector"], "memory evidence.selector")
@@ -405,6 +436,7 @@ class GroundingContextSnapshot:
     planning_world_evidence: AuthoritativePlanningWorldEvidence | None = None
     schema_version: str = GROUNDING_CONTEXT_SCHEMA
     entity_planning: EntityPlanningEvidence | None = None
+    scene_topology: SceneTopologyEvidence | None = None
 
     @classmethod
     def create(
@@ -419,13 +451,19 @@ class GroundingContextSnapshot:
         semantic_evidence: AuthoritativeSemanticEvidence | None = None,
         planning_world_evidence: AuthoritativePlanningWorldEvidence | None = None,
         entity_planning: EntityPlanningEvidence | None = None,
+        scene_topology: SceneTopologyEvidence | None = None,
     ) -> GroundingContextSnapshot:
         """Create a deterministic snapshot and bind its digest to all included evidence."""
         state_evidence = tuple(sorted(state_evidence, key=lambda item: item.evidence_id))
         memory_evidence = tuple(sorted(memory_evidence, key=lambda item: item.evidence_id))
         gaps = tuple(sorted(gaps, key=lambda item: (item.source, item.code, item.detail)))
+        has_embodied_v06 = scene_topology is not None or any(
+            item.content_status == MemoryContentStatus.VERIFIED_CONTENT for item in memory_evidence
+        )
         schema_version = (
-            ENTITY_GROUNDING_SCHEMA
+            EMBODIED_GROUNDING_SCHEMA
+            if has_embodied_v06
+            else ENTITY_GROUNDING_SCHEMA
             if entity_planning is not None
             else GROUNDING_CONTEXT_CONTENT_SCHEMA
             if any(item.content is not None for item in memory_evidence)
@@ -445,6 +483,7 @@ class GroundingContextSnapshot:
             planning_world_evidence,
             schema_version,
             entity_planning,
+            scene_topology,
         )
         return cls(
             context_digest=_digest(payload),
@@ -458,6 +497,7 @@ class GroundingContextSnapshot:
             semantic_evidence=semantic_evidence,
             planning_world_evidence=planning_world_evidence,
             entity_planning=entity_planning,
+            scene_topology=scene_topology,
             schema_version=schema_version,
         )
 
@@ -498,6 +538,7 @@ class GroundingContextSnapshot:
             GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
             GROUNDING_CONTEXT_CONTENT_SCHEMA,
             ENTITY_GROUNDING_SCHEMA,
+            EMBODIED_GROUNDING_SCHEMA,
         }:
             raise GroundingContextError("unsupported grounding context schema")
         if self.schema_version == LEGACY_GROUNDING_CONTEXT_SCHEMA and (
@@ -510,6 +551,7 @@ class GroundingContextSnapshot:
                 GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
                 GROUNDING_CONTEXT_CONTENT_SCHEMA,
                 ENTITY_GROUNDING_SCHEMA,
+                EMBODIED_GROUNDING_SCHEMA,
             }
             and self.planning_world_evidence is not None
         ):
@@ -519,11 +561,27 @@ class GroundingContextSnapshot:
             and self.planning_world_evidence is None
         ):
             raise GroundingContextError("grounding context v0.3 requires planning world evidence")
-        if (self.schema_version == ENTITY_GROUNDING_SCHEMA) != (self.entity_planning is not None):
+        if self.schema_version == ENTITY_GROUNDING_SCHEMA and self.entity_planning is None:
             raise GroundingContextError("entity planning evidence requires grounding context v0.5")
+        if self.entity_planning is not None and self.schema_version not in {
+            ENTITY_GROUNDING_SCHEMA,
+            EMBODIED_GROUNDING_SCHEMA,
+        }:
+            raise GroundingContextError("entity planning evidence requires grounding context v0.5")
+        if self.scene_topology is not None and self.schema_version != EMBODIED_GROUNDING_SCHEMA:
+            raise GroundingContextError("scene topology evidence requires grounding context v0.6")
+        if (
+            any(
+                item.content_status == MemoryContentStatus.VERIFIED_CONTENT
+                for item in self.memory_evidence
+            )
+            and self.schema_version != EMBODIED_GROUNDING_SCHEMA
+        ):
+            raise GroundingContextError("VerifiedMemoryContent requires grounding context v0.6")
         if self.schema_version not in {
             GROUNDING_CONTEXT_CONTENT_SCHEMA,
             ENTITY_GROUNDING_SCHEMA,
+            EMBODIED_GROUNDING_SCHEMA,
         } and any(item.content is not None for item in self.memory_evidence):
             raise GroundingContextError("Memory content requires grounding context v0.4")
         if self.semantic_evidence is not None and self.planning_world_evidence is not None:
@@ -544,6 +602,7 @@ class GroundingContextSnapshot:
                 self.planning_world_evidence,
                 self.schema_version,
                 self.entity_planning,
+                self.scene_topology,
             )
         )
         if self.context_digest != expected:
@@ -568,6 +627,7 @@ class GroundingContextSnapshot:
                 self.planning_world_evidence,
                 self.schema_version,
                 self.entity_planning,
+                self.scene_topology,
             ),
         }
 
@@ -605,6 +665,7 @@ class GroundingContextSnapshot:
             GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
             GROUNDING_CONTEXT_CONTENT_SCHEMA,
             ENTITY_GROUNDING_SCHEMA,
+            EMBODIED_GROUNDING_SCHEMA,
         }:
             expected = {
                 "schema_version",
@@ -623,6 +684,8 @@ class GroundingContextSnapshot:
             raise GroundingContextError("unsupported grounding context schema")
         if schema_version == ENTITY_GROUNDING_SCHEMA:
             expected.add("entity_planning")
+        elif schema_version == EMBODIED_GROUNDING_SCHEMA:
+            expected.update({"entity_planning", "scene_topology"})
         _require_fields(item, expected, "grounding context")
         state = _array(item, "state_evidence")
         memory = _array(item, "memory_evidence")
@@ -633,9 +696,18 @@ class GroundingContextSnapshot:
             dialogue_digest=_text(item, "dialogue_digest"),
             captured_at_ms=_integer(item, "captured_at_ms"),
             selection_policy_ref=_text(item, "selection_policy_ref"),
-            entity_planning=EntityPlanningEvidence.from_json(item["entity_planning"])
-            if schema_version == ENTITY_GROUNDING_SCHEMA
-            else None,
+            entity_planning=(
+                EntityPlanningEvidence.from_json(item["entity_planning"])
+                if schema_version in {ENTITY_GROUNDING_SCHEMA, EMBODIED_GROUNDING_SCHEMA}
+                and item["entity_planning"] is not None
+                else None
+            ),
+            scene_topology=(
+                _scene_topology_evidence(item["scene_topology"])
+                if schema_version == EMBODIED_GROUNDING_SCHEMA
+                and item["scene_topology"] is not None
+                else None
+            ),
             state_evidence=tuple(StateGroundingEvidence.from_json(value) for value in state),
             memory_evidence=tuple(MemoryGroundingEvidence.from_json(value) for value in memory),
             gaps=tuple(GroundingGap.from_json(value) for value in gaps),
@@ -647,6 +719,7 @@ class GroundingContextSnapshot:
                     GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
                     GROUNDING_CONTEXT_CONTENT_SCHEMA,
                     ENTITY_GROUNDING_SCHEMA,
+                    EMBODIED_GROUNDING_SCHEMA,
                 }
                 and item["semantic_evidence"] is not None
                 else None
@@ -658,6 +731,7 @@ class GroundingContextSnapshot:
                     GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
                     GROUNDING_CONTEXT_CONTENT_SCHEMA,
                     ENTITY_GROUNDING_SCHEMA,
+                    EMBODIED_GROUNDING_SCHEMA,
                 }
                 and item["planning_world_evidence"] is not None
                 else None
@@ -716,6 +790,7 @@ def _snapshot_payload(
     planning_world_evidence: AuthoritativePlanningWorldEvidence | None,
     schema_version: str,
     entity_planning: EntityPlanningEvidence | None,
+    scene_topology: SceneTopologyEvidence | None = None,
 ) -> JSONObject:
     """Return the canonical digest body without its self-referential identity."""
     payload: JSONObject = {
@@ -735,6 +810,7 @@ def _snapshot_payload(
         GROUNDING_CONTEXT_PLANNING_WORLD_SCHEMA,
         GROUNDING_CONTEXT_CONTENT_SCHEMA,
         ENTITY_GROUNDING_SCHEMA,
+        EMBODIED_GROUNDING_SCHEMA,
     }:
         payload["semantic_evidence"] = (
             semantic_evidence.to_json() if semantic_evidence is not None else None
@@ -742,9 +818,22 @@ def _snapshot_payload(
         payload["planning_world_evidence"] = (
             planning_world_evidence.to_json() if planning_world_evidence is not None else None
         )
-    if entity_planning is not None:
+    if schema_version == EMBODIED_GROUNDING_SCHEMA:
+        payload["entity_planning"] = (
+            entity_planning.to_json() if entity_planning is not None else None
+        )
+        payload["scene_topology"] = scene_topology.to_json() if scene_topology is not None else None
+    elif entity_planning is not None:
         payload["entity_planning"] = entity_planning.to_json()
     return payload
+
+
+def _scene_topology_evidence(value: object) -> SceneTopologyEvidence:
+    """Restore scene topology evidence and surface a grounding-domain error."""
+    try:
+        return SceneTopologyEvidence.from_json(value)
+    except EmbodiedEvidenceError as error:
+        raise GroundingContextError(str(error)) from error
 
 
 def _semantic_evidence(value: object) -> AuthoritativeSemanticEvidence:

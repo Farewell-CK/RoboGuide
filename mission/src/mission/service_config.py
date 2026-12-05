@@ -72,6 +72,9 @@ class MissionServiceSettings:
     verifier_client_cert: Path | None = None
     verifier_client_key: Path | None = None
     verifier_client_ca: Path | None = None
+    grounding_scene_topology_path: Path | None = None
+    grounding_memory_query_limit: int | None = None
+    verify_grounding_freshness_on_approval: bool = False
 
     @property
     def approval_required_contracts(self) -> frozenset[str]:
@@ -261,6 +264,17 @@ def load_service_settings(
         verifier_client_cert=verifier_tls[0],
         verifier_client_key=verifier_tls[1],
         verifier_client_ca=verifier_tls[2],
+        grounding_scene_topology_path=_optional_path(
+            service, "grounding_scene_topology_path", root
+        ),
+        grounding_memory_query_limit=(
+            _positive_integer(service, "grounding_memory_query_limit")
+            if "grounding_memory_query_limit" in service
+            else None
+        ),
+        verify_grounding_freshness_on_approval=_optional_bool(
+            service, "verify_grounding_freshness_on_approval", False
+        ),
     )
 
 

@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roboguide.local/contracts/world/passage-state-v0.1/passage-state.schema.json",
+  "title": "RoboGuide Embodied Passage State Observation v0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "passage_id",
+    "status",
+    "observer_entity_id",
+    "source_node_id",
+    "observed_at_ms",
+    "sample_age_ms",
+    "max_age_ms",
+    "localization_verified",
+    "motion_authorized"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "roboguide.world.passage-state/v0.1"
+    },
+    "memory_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "passage_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "status": {
+      "enum": [
+        "open",
+        "closed",
+        "blocked"
+      ]
+    },
+    "observer_entity_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "source_node_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "source_mission_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_task_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "observed_at_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sample_age_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "max_age_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256
+    },
+    "artifact_digest": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "localization_verified": {
+      "const": false
+    },
+    "motion_authorized": {
+      "const": false
+    }
+  }
+}

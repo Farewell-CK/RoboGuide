@@ -17,6 +17,17 @@ from email.message import Message
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from mission.embodied_evidence import (
+    EMBODIED_MEMORY_CONTENT_SCHEMAS,
+    MAX_EMBODIED_MEMORY_BYTES,
+    MAX_SCENE_TOPOLOGY_BYTES,
+    PASSAGE_STATE_SCHEMA,
+    EmbodiedEvidenceError,
+    SceneTopologyEvidence,
+    canonical_embodied_bytes,
+    qualify_passage_state_for_world,
+    validate_embodied_memory_content,
+)
 from mission.entity_planning import EntityPlanningEvidence
 from mission.grounding_context import (
     GroundingContextError,
@@ -232,6 +243,8 @@ class HttpMissionGroundingReader:
         planning_world_evidence_required: bool = False,
         admitted_memory_content_schemas: frozenset[str] = frozenset(),
         content_transport: GroundingContentTransport | None = None,
+        scene_topology_path: Path | None = None,
+        memory_query_limit: int | None = None,
     ) -> None:
         """Bind fixed origins and positive evidence budgets without accepting query injection."""
         self._controller_endpoint = _endpoint(controller_endpoint, "Controller")
@@ -252,9 +265,14 @@ class HttpMissionGroundingReader:
         self._max_gaps = max_gaps
         self._max_acquisition_attempts = max_acquisition_attempts
         self._transport = transport or UrllibGroundingJsonTransport()
-        if admitted_memory_content_schemas - {ORIGIN_SCHEMA}:
+        supported_content_schemas = {ORIGIN_SCHEMA} | EMBODIED_MEMORY_CONTENT_SCHEMAS
+        if admitted_memory_content_schemas - supported_content_schemas:
             raise GroundingReadError("unsupported Memory content schema admission")
+        if memory_query_limit is not None and not 1 <= memory_query_limit <= 512:
+            raise GroundingReadError("grounding memory_query_limit must be between 1 and 512")
         self._admitted_memory_content_schemas = admitted_memory_content_schemas
+        self._scene_topology_path = scene_topology_path
+        self._memory_query_limit = memory_query_limit
         self._content_transport = content_transport or (
             self._transport if isinstance(self._transport, UrllibGroundingJsonTransport) else None
         )
@@ -286,8 +304,9 @@ class HttpMissionGroundingReader:
     ) -> GroundingContextSnapshot:
         """Capture independent State and Memory reads while retaining partial-failure gaps."""
         gaps = _GroundingGapCollector(self._max_gaps)
+        scene_topology = self._read_scene_topology(gaps)
         state, state_read_clock = self._read_state(gaps)
-        memory = self._read_memory(gaps)
+        memory = self._read_memory(gaps, dialogue=dialogue, scene_topology=scene_topology)
         semantic_evidence = self._read_semantic_evidence(gaps)
         planning_world_evidence = self._read_planning_world_evidence(gaps)
         state = _physical_state_before_freeze(state, state_read_clock, gaps)
@@ -303,6 +322,7 @@ class HttpMissionGroundingReader:
                 ) from error
         return self._bounded_snapshot(
             entity_planning=entity_planning,
+            scene_topology=scene_topology,
             request_id=request_id,
             dialogue_digest=dialogue_digest(tuple(turn.to_json() for turn in dialogue)),
             captured_at_ms=captured_at_ms,
@@ -312,6 +332,26 @@ class HttpMissionGroundingReader:
             semantic_evidence=semantic_evidence,
             planning_world_evidence=planning_world_evidence,
         )
+
+    def _read_scene_topology(self, gaps: _GroundingGapCollector) -> SceneTopologyEvidence | None:
+        """Read optional deployment scene topology without allowing query-time path overrides."""
+        if self._scene_topology_path is None:
+            return None
+        try:
+            raw = self._scene_topology_path.read_bytes()
+            if len(raw) > MAX_SCENE_TOPOLOGY_BYTES:
+                raise GroundingReadError("scene topology exceeds local limit")
+            document = json.loads(raw.decode("utf-8"))
+            return SceneTopologyEvidence.from_json(document)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            GroundingReadError,
+            EmbodiedEvidenceError,
+        ) as error:
+            gaps.add("scene_topology_unavailable", "scene-topology", str(error))
+            return None
 
     def _read_semantic_evidence(
         self, gaps: _GroundingGapCollector
@@ -410,20 +450,24 @@ class HttpMissionGroundingReader:
     def _read_memory_content(
         self, item: MemoryGroundingEvidence, gaps: _GroundingGapCollector
     ) -> MemoryGroundingEvidence:
-        """Read only admitted Global origin bytes and retain metadata on any failed verification."""
+        """Read admitted JSON content bytes, verify SHA-256, and retain metadata on failure."""
         if item.payload_schema not in self._admitted_memory_content_schemas:
             return item
         try:
             artifact = item.artifact
+            is_origin = item.payload_schema == ORIGIN_SCHEMA
+            max_bytes = MAX_ORIGIN_BYTES if is_origin else MAX_EMBODIED_MEMORY_BYTES
             if (
                 item.visibility != "exchangeable"
                 or item.media_type != "application/json"
-                or item.kind != "experience"
-                or item.provider_id != "reported-origins"
                 or artifact is None
                 or self._content_transport is None
+                or (
+                    is_origin
+                    and (item.kind != "experience" or item.provider_id != "reported-origins")
+                )
             ):
-                raise GroundingReadError("origin manifest is not qualified for content reading")
+                raise GroundingReadError("Memory manifest is not qualified for content reading")
             digest, size = artifact.get("content_digest"), artifact.get("byte_size")
             if (
                 not isinstance(digest, str)
@@ -431,37 +475,63 @@ class HttpMissionGroundingReader:
                 or not digest.startswith("sha256:")
                 or any(char not in "0123456789abcdef" for char in digest[7:])
                 or type(size) is not int
-                or not 0 < size <= MAX_ORIGIN_BYTES
+                or not 0 < size <= max_bytes
             ):
-                raise GroundingReadError("origin Artifact identity or byte bound is invalid")
+                raise GroundingReadError("Memory Artifact identity or byte bound is invalid")
             raw = self._content_transport.get_bytes(
                 self._artifact_endpoint + "/v1/artifacts/" + digest[7:], self._timeout_seconds
             )
             if len(raw) != size or "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
-                raise GroundingReadError("origin Artifact bytes differ from manifest")
-            decoded: object = json.loads(raw)
-            content = _object(decoded, "origin content")
-            if raw != canonical_origin(content):
-                raise GroundingReadError("origin bytes are not canonical")
+                raise GroundingReadError("Memory Artifact bytes differ from manifest")
+            decoded: object = json.loads(raw.decode("utf-8"))
+            content = _object(decoded, "Memory content")
+            if is_origin:
+                if raw != canonical_origin(content):
+                    raise GroundingReadError("origin bytes are not canonical")
+                target_status = MemoryContentStatus.VERIFIED_ORIGIN
+            else:
+                validate_embodied_memory_content(
+                    item.payload_schema,
+                    item.kind,
+                    content,
+                    memory_id=item.memory_id,
+                )
+                if raw != canonical_embodied_bytes(content):
+                    raise GroundingReadError("embodied Memory bytes are not canonical")
+                target_status = MemoryContentStatus.VERIFIED_CONTENT
             updated = item.to_json()
             updated.pop("evidence_id")
-            updated.update(
-                content=content, content_status=MemoryContentStatus.VERIFIED_ORIGIN.value
-            )
+            updated.update(content=content, content_status=target_status.value)
             return replace(
                 item,
                 content=content,
-                content_status=MemoryContentStatus.VERIFIED_ORIGIN,
+                content_status=target_status,
                 evidence_id=evidence_id("memory", updated),
             )
-        except (GroundingReadError, GroundingContextError, ValueError, OverflowError) as error:
+        except (
+            GroundingReadError,
+            GroundingContextError,
+            EmbodiedEvidenceError,
+            UnicodeDecodeError,
+            ValueError,
+            OverflowError,
+        ) as error:
             gaps.add("memory_content_rejected", item.evidence_id, str(error))
             return item
 
-    def _read_memory(self, gaps: _GroundingGapCollector) -> tuple[MemoryGroundingEvidence, ...]:
-        """Select Global metadata, then fetch only explicitly admitted and bounded origin bytes."""
+    def _read_memory(
+        self,
+        gaps: _GroundingGapCollector,
+        *,
+        dialogue: tuple[DialogueTurn, ...] = (),
+        scene_topology: SceneTopologyEvidence | None = None,
+    ) -> tuple[MemoryGroundingEvidence, ...]:
+        """Select authorized manifests, rank embodied priors, and verify bytes."""
+        url = f"{self._artifact_endpoint}/v1/memories"
+        if self._memory_query_limit is not None:
+            url += "?" + urllib.parse.urlencode({"limit": self._memory_query_limit})
         try:
-            response = self._get_json(f"{self._artifact_endpoint}/v1/memories")
+            response = self._get_json(url)
             if response.get("schema") != "roboguide.memory-catalog/v0.1":
                 raise GroundingReadError("unsupported Memory catalog schema")
             manifests = _array(response, "memories")
@@ -481,7 +551,27 @@ class HttpMissionGroundingReader:
                 continue
             if item is not None:
                 evidence.append(item)
-        evidence.sort(key=lambda item: item.evidence_id)
+        prioritize_embodied = bool(
+            (self._admitted_memory_content_schemas & EMBODIED_MEMORY_CONTENT_SCHEMAS)
+            or scene_topology is not None
+        )
+        if prioritize_embodied:
+            dialogue_text = " ".join(turn.content.lower() for turn in dialogue)
+            topo_tokens = (
+                {tok.lower() for tok in scene_topology.known_identifiers()}
+                if scene_topology is not None
+                else set()
+            )
+            evidence.sort(
+                key=lambda item: _memory_relevance_sort_key(
+                    item,
+                    admitted_schemas=self._admitted_memory_content_schemas,
+                    dialogue_text=dialogue_text,
+                    topology_tokens=topo_tokens,
+                )
+            )
+        else:
+            evidence.sort(key=lambda item: item.evidence_id)
         if len(evidence) > self._max_memory_evidence:
             evidence = evidence[: self._max_memory_evidence]
             gaps.add(
@@ -489,7 +579,9 @@ class HttpMissionGroundingReader:
                 "memory-catalog",
                 f"retained at most {self._max_memory_evidence} Global Memory manifests",
             )
-        return tuple(self._read_memory_content(item, gaps) for item in evidence)
+        resolved = [self._read_memory_content(item, gaps) for item in evidence]
+        resolved.sort(key=lambda item: item.evidence_id)
+        return tuple(resolved)
 
     def _get_json(self, url: str) -> JSONObject:
         """Retry only transient acquisition failures before preserving one final source gap."""
@@ -517,6 +609,7 @@ class HttpMissionGroundingReader:
         semantic_evidence: AuthoritativeSemanticEvidence | None,
         planning_world_evidence: AuthoritativePlanningWorldEvidence | None,
         entity_planning: EntityPlanningEvidence | None,
+        scene_topology: SceneTopologyEvidence | None = None,
     ) -> GroundingContextSnapshot:
         """Drop deterministic stable tails until the complete snapshot fits its hard limit."""
         retained_state = list(state_evidence)
@@ -541,6 +634,7 @@ class HttpMissionGroundingReader:
                     gaps=current_gaps,
                     selection_policy_ref=self._selection_policy_ref,
                     entity_planning=entity_planning,
+                    scene_topology=scene_topology,
                     semantic_evidence=semantic_evidence,
                     planning_world_evidence=planning_world_evidence,
                 )
@@ -657,6 +751,17 @@ def _state_evidence(
     stale = item.get("stale")
     if not isinstance(stale, bool):
         raise GroundingContextError("World State record must carry a freshness assessment")
+    if payload_schema == PASSAGE_STATE_SCHEMA:
+        try:
+            stale = qualify_passage_state_for_world(
+                object_ref,
+                payload,
+                stale=stale,
+                controller_observed_at_ms=controller_observed_at_ms,
+                local_read_elapsed_ms=local_read_elapsed_ms,
+            )
+        except EmbodiedEvidenceError as error:
+            raise GroundingContextError(str(error)) from error
     sanitized: JSONObject = {
         "object": {
             "class": "world",
@@ -1021,3 +1126,20 @@ def _require_fields(value: Mapping[str, JSONValue], expected: set[str], path: st
     """Reject missing or additional fields in one versioned grounding source object."""
     if set(value) != expected:
         raise GroundingContextError(f"{path} fields do not match its declared schema")
+
+
+def _memory_relevance_sort_key(
+    item: MemoryGroundingEvidence,
+    *,
+    admitted_schemas: frozenset[str],
+    dialogue_text: str,
+    topology_tokens: set[str],
+) -> tuple[int, int, int, str]:
+    """Prioritize admitted content schemas, entity/region matches, and newest creation times."""
+    admitted_rank = 0 if item.payload_schema in admitted_schemas else 1
+    mem_lower = item.memory_id.lower()
+    hit = any(tok in mem_lower or mem_lower in dialogue_text for tok in topology_tokens) or (
+        mem_lower in dialogue_text
+    )
+    hit_rank = 0 if hit else 1
+    return (admitted_rank, hit_rank, -item.created_at_ms, item.evidence_id)
