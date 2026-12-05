@@ -895,3 +895,161 @@ async fn generic_memory_publication_requires_current_owner_session() {
         1
     );
 }
+
+/// Parameterized `GET /v1/memories` filters after authorization, orders newest first, and rejects unknown keys.
+#[tokio::test]
+async fn memory_listing_query_filters_orders_newest_and_rejects_unknown_keys() {
+    let directory = tempfile::tempdir().expect("temporary directory exists");
+    let store =
+        FileSystemArtifactStore::new(directory.path().join("artifacts")).expect("CAS initializes");
+    let bytes = br#"{"schema_version":"roboguide.world.passage-state/v0.1"}"#;
+    let digest = digest_bytes(bytes);
+    let mut upload = store.begin_upload("filter-fixture").expect("upload begins");
+    upload.write_chunk(bytes).expect("artifact bytes write");
+    upload
+        .finalize(&digest, bytes.len() as u64)
+        .expect("artifact finalizes");
+    let event_log =
+        SqliteEventLog::open(directory.path().join("events.sqlite3")).expect("event log opens");
+    seed_controller_checkpoint(&event_log);
+    let catalog = ArtifactCatalog::replay_with_gate(
+        &event_log,
+        Arc::new(crate::application::ApplicationWriter::default()),
+    )
+    .expect("catalog replays");
+
+    for (mem_id, kind, schema, ts) in [
+        (
+            "passage-east",
+            MemoryKind::Experience,
+            "roboguide.world.passage-state/v0.1",
+            1_000_u64,
+        ),
+        (
+            "passage-west",
+            MemoryKind::Experience,
+            "roboguide.world.passage-state/v0.1",
+            3_000_u64,
+        ),
+        (
+            "sighting-box",
+            MemoryKind::Semantic,
+            "roboguide.memory.object-sighting/v0.1",
+            2_000_u64,
+        ),
+    ] {
+        let manifest = MemoryArtifactManifest::new(
+            MemorySelector::new(
+                MemoryId::new(mem_id).expect("valid memory id"),
+                MemoryRevisionId::new("r1").expect("valid revision id"),
+            ),
+            kind,
+            "file-store".to_string(),
+            domain::MemoryOwner::Node {
+                node_id: NodeId::new("dog-a").expect("valid node id"),
+                local_system_id: domain::LocalSystemId::new("robonix-a")
+                    .expect("valid local system id"),
+            },
+            MemoryScope::Global,
+            MemoryVisibility::Exchangeable,
+            schema.to_string(),
+            "application/json".to_string(),
+            Some(domain::MemoryArtifactRef::new(
+                domain::ContentDigest::new(&digest).expect("valid content digest"),
+                bytes.len() as u64,
+            )),
+            None,
+            None,
+            None,
+            TimestampMs::new(ts),
+        )
+        .expect("manifest constructs");
+        let body = serde_json::to_vec(&manifest).expect("manifest serializes");
+        response_body(
+            &request_once(
+                &store,
+                &catalog,
+                &test_uploads(),
+                raw_request(
+                    "POST",
+                    &format!("/v1/memories/{mem_id}/revisions/r1"),
+                    &body,
+                    true,
+                ),
+            )
+            .await,
+            "201 Created",
+        );
+    }
+
+    // 1. Unparameterized call keeps legacy ascending selector order.
+    let legacy_bytes = response_body(
+        &request_once(
+            &store,
+            &catalog,
+            &test_uploads(),
+            raw_request("GET", "/v1/memories", &[], false),
+        )
+        .await,
+        "200 OK",
+    );
+    let legacy: serde_json::Value = serde_json::from_slice(&legacy_bytes).expect("json decodes");
+    let legacy_ids: Vec<&str> = legacy["memories"]
+        .as_array()
+        .expect("memories array")
+        .iter()
+        .map(|item| item["selector"]["memory_id"].as_str().expect("memory_id"))
+        .collect();
+    assert_eq!(
+        legacy_ids,
+        vec!["passage-east", "passage-west", "sighting-box"]
+    );
+
+    // 2. Percent-encoded payload_schema + limit=1 returns newest matching manifest (`passage-west` at 3000ms).
+    let filtered_bytes = response_body(
+        &request_once(
+            &store,
+            &catalog,
+            &test_uploads(),
+            raw_request(
+                "GET",
+                "/v1/memories?kind=experience&payload_schema=roboguide.world.passage-state%2Fv0.1&since_ms=1500&limit=1",
+                &[],
+                false,
+            ),
+            )
+        .await,
+        "200 OK",
+    );
+    let filtered: serde_json::Value =
+        serde_json::from_slice(&filtered_bytes).expect("json decodes");
+    let filtered_ids: Vec<&str> = filtered["memories"]
+        .as_array()
+        .expect("memories array")
+        .iter()
+        .map(|item| item["selector"]["memory_id"].as_str().expect("memory_id"))
+        .collect();
+    assert_eq!(filtered_ids, vec!["passage-west"]);
+
+    // 3. Unknown query keys and queries on unsupported routes fail closed with 400 Bad Request.
+    response_body(
+        &request_once(
+            &store,
+            &catalog,
+            &test_uploads(),
+            raw_request("GET", "/v1/memories?unknown=1", &[], false),
+        )
+        .await,
+        "400 Bad Request",
+    );
+    response_body(
+        &request_once(
+            &store,
+            &catalog,
+            &test_uploads(),
+            raw_request("GET", "/v1/maps?limit=1", &[], false),
+        )
+        .await,
+        "400 Bad Request",
+    );
+}

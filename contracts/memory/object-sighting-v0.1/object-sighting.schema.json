@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roboguide.local/contracts/memory/object-sighting-v0.1/object-sighting.schema.json",
+  "title": "RoboGuide Embodied Object Sighting Memory v0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "memory_id",
+    "sighting_id",
+    "object_id",
+    "object_category",
+    "region_id",
+    "observer_entity_id",
+    "source_node_id",
+    "source_mission_id",
+    "source_task_id",
+    "observed_at_ms",
+    "confidence_label",
+    "motion_authorized"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "roboguide.memory.object-sighting/v0.1"
+    },
+    "memory_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "sighting_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "object_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "object_category": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "region_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "map_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "position_xy_m": {
+      "oneOf": [
+        {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "observer_entity_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "source_node_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "source_mission_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "observed_at_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "confidence_label": {
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "artifact_digest": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "motion_authorized": {
+      "const": false
+    }
+  }
+}

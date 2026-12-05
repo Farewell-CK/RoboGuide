@@ -82,6 +82,7 @@ class LlmSettings:
     repair_static_prefix_cache: bool = False
     planner_service_tier: str | None = None
     compact_grounding_for_llm: bool = False
+    enable_memory_briefing: bool = False
     static_provider_schema: bool = False
     planner_compact_output: bool = False
     max_http_retries: int = 2
@@ -287,6 +288,7 @@ def load_settings(
             compact_grounding_for_llm=_optional_boolean(
                 llm, "compact_grounding_for_llm", "mission.llm"
             ),
+            enable_memory_briefing=_optional_boolean(llm, "enable_memory_briefing", "mission.llm"),
             static_provider_schema=_optional_boolean(llm, "static_provider_schema", "mission.llm"),
             planner_compact_output=_optional_boolean(llm, "planner_compact_output", "mission.llm"),
         ),

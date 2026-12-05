@@ -1,0 +1,111 @@
+{
+  "schema_version": "roboguide.world.scene-topology/v0.1",
+  "scene_id": "office-floor1",
+  "regions": [
+    {
+      "region_id": "lobby",
+      "label": "Main Lobby"
+    },
+    {
+      "region_id": "meeting_room",
+      "label": "Conference Room A"
+    },
+    {
+      "region_id": "west_corridor_wp",
+      "label": "West Corridor Waypoint"
+    },
+    {
+      "region_id": "lab_b",
+      "label": "Robotics Lab B"
+    },
+    {
+      "region_id": "north_ramp",
+      "label": "North Service Ramp"
+    },
+    {
+      "region_id": "south_lift_wp",
+      "label": "South Flat Lift Access"
+    },
+    {
+      "region_id": "inspection_deck",
+      "label": "Upper Inspection Deck"
+    }
+  ],
+  "passages": [
+    {
+      "passage_id": "east_door",
+      "connects": [
+        "lobby",
+        "meeting_room"
+      ],
+      "inspect_target": "east_door"
+    },
+    {
+      "passage_id": "west_door",
+      "connects": [
+        "lobby",
+        "west_corridor_wp"
+      ],
+      "inspect_target": "west_door"
+    },
+    {
+      "passage_id": "north_ramp_passage",
+      "connects": [
+        "lobby",
+        "inspection_deck"
+      ],
+      "inspect_target": "north_ramp_passage"
+    }
+  ],
+  "routes": [
+    {
+      "route_id": "route_east_short",
+      "from_region": "lobby",
+      "to_region": "meeting_room",
+      "via_passages": [
+        "east_door"
+      ],
+      "waypoints": [
+        "meeting_room"
+      ],
+      "distance_m": 18.0
+    },
+    {
+      "route_id": "route_west_detour",
+      "from_region": "lobby",
+      "to_region": "meeting_room",
+      "via_passages": [
+        "west_door"
+      ],
+      "waypoints": [
+        "west_corridor_wp",
+        "meeting_room"
+      ],
+      "distance_m": 42.0
+    },
+    {
+      "route_id": "route_north_ramp",
+      "from_region": "lobby",
+      "to_region": "inspection_deck",
+      "via_passages": [
+        "north_ramp_passage"
+      ],
+      "waypoints": [
+        "north_ramp",
+        "inspection_deck"
+      ],
+      "distance_m": 22.0
+    },
+    {
+      "route_id": "route_south_flat",
+      "from_region": "lobby",
+      "to_region": "inspection_deck",
+      "via_passages": [],
+      "waypoints": [
+        "south_lift_wp",
+        "inspection_deck"
+      ],
+      "distance_m": 38.0
+    }
+  ]
+}
