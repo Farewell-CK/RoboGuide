@@ -293,11 +293,27 @@ class ConditionalFailureTests(unittest.TestCase):
                     ("crate_welded", False),
                     ("robot_speed_mps", float("nan")),
                     ("stop_span_seconds", 1),
+                    ("refusal", "UNCLASSIFIED_REFUSAL"),
                 ]:
                     with self.assertRaises(ValueError):
                         store.distill_attempt_failure(
                             request, {**receipt, field: invalid}, **profile
                         )
+                    terminal = {
+                        "handle": request["attempt_id"],
+                        "state": "FAILED",
+                        "detail": "local delivery refused",
+                        "refusal_receipt": {**receipt, field: invalid},
+                    }
+                    self.assertIs(
+                        store.settle_delivery_workflow(request, terminal, **profile), terminal
+                    )
+                with self.assertRaises(Conflict):
+                    store.settle_delivery_workflow(
+                        request,
+                        {"state": "FAILED", "refusal_receipt": {**receipt, "attempt_id": "other"}},
+                        **profile,
+                    )
                 self.assertEqual(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"], [])
                 result = store.settle_delivery_workflow(
                     request, {"state": "FAILED", "refusal_receipt": receipt}, **profile

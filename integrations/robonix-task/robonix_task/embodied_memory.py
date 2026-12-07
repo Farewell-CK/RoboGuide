@@ -32,6 +32,10 @@ OWNER_ID = "robot-observer"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
+class UnqualifiedRefusal(ValueError):
+    """The bound physical report supplies insufficient evidence for a failure prior."""
+
+
 def _identifier(value: object, label: str = "identifier") -> str:
     """Require a bounded path-safe identifier before touching local storage."""
     if not isinstance(value, str) or _ID.fullmatch(value) is None:
@@ -634,8 +638,6 @@ class EmbodiedMemoryStore:
                     "detail": "idempotent replay",
                     "refusal_receipt": record["refusal_receipt"],
                 }
-            if len(canonical(receipt).encode()) > 16384:
-                raise ValueError("original refusal exceeds local receipt bound")
             code = receipt.get("refusal", receipt.get("refusal_code"))
             categories = {
                 "LOADED_CRATE_REFUSED": "payload_constraint",
@@ -644,29 +646,36 @@ class EmbodiedMemoryStore:
             }
             loaded = receipt.get("crate_welded", receipt.get("cargo_loaded"))
             if (
-                code not in categories
+                not isinstance(code, str)
+                or code not in categories
                 or type(loaded) is not bool
                 or (code == "LOADED_CRATE_REFUSED" and not loaded)
             ):
-                raise ValueError("unqualified physical refusal")
+                raise UnqualifiedRefusal("unqualified physical refusal")
             for key in ("stop_span_seconds", "stop_displacement_m", "robot_speed_mps"):
                 v = receipt.get(key)
                 if (
                     isinstance(v, bool)
                     or not isinstance(v, (float, int))
-                    or not math.isfinite(v)
+                    or (isinstance(v, float) and not math.isfinite(v))
                     or v < 0
                 ):
-                    raise ValueError("invalid stop observation")
+                    raise UnqualifiedRefusal("invalid stop observation")
             if (
                 receipt["stop_span_seconds"] < 4
                 or receipt["stop_displacement_m"] > 0.01
                 or receipt["robot_speed_mps"] > 0.01
             ):
-                raise ValueError("stop observation outside declared bounds")
+                raise UnqualifiedRefusal("stop observation outside declared bounds")
             timestamp = receipt.get("unix_ns")
             if type(timestamp) is not int or timestamp < 1_000_000:
-                raise ValueError("missing original observation time")
+                raise UnqualifiedRefusal("missing original observation time")
+            try:
+                refusal_bytes = canonical(receipt).encode()
+            except (ValueError, TypeError) as error:
+                raise UnqualifiedRefusal("refusal has no finite JSON representation") from error
+            if len(refusal_bytes) > 16384:
+                raise UnqualifiedRefusal("original refusal exceeds local receipt bound")
             recorded = timestamp // 1_000_000
             content = dict(
                 schema_version=SCOPED_FAILURE_SCHEMA,
@@ -726,14 +735,18 @@ class EmbodiedMemoryStore:
     ) -> dict[str, Any]:
         """Consume the local executor's terminal result without initiating another execution."""
         if terminal.get("state") == "FAILED" and isinstance(terminal.get("refusal_receipt"), dict):
-            return self.distill_attempt_failure(
-                request,
-                terminal["refusal_receipt"],
-                scene_id=scene_id,
-                world_digest=world_digest,
-                robot_kind=robot_kind,
-                region_id=region_id,
-            )
+            try:
+                return self.distill_attempt_failure(
+                    request,
+                    terminal["refusal_receipt"],
+                    scene_id=scene_id,
+                    world_digest=world_digest,
+                    robot_kind=robot_kind,
+                    region_id=region_id,
+                )
+            except UnqualifiedRefusal:
+                # The local terminal and the eligibility of its Memory prior are independent.
+                return terminal
         return terminal
 
     def status(self, handle: str) -> dict[str, Any]:
