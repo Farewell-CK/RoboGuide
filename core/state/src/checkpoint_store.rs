@@ -577,8 +577,7 @@ fn common_suffix_len(left: &[u8], right: &[u8]) -> usize {
     let mut n = 0;
     let max = left.len().min(right.len());
     while n + 64 <= max
-        && left[left.len() - n - 64..left.len() - n]
-            == right[right.len() - n - 64..right.len() - n]
+        && left[left.len() - n - 64..left.len() - n] == right[right.len() - n - 64..right.len() - n]
     {
         n += 64;
     }

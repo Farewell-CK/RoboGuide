@@ -438,6 +438,10 @@ impl SqliteEventLog {
                 .pending_checkpoint_cache
                 .lock()
                 .map_err(|_| SqliteEventLogError::LockPoisoned)? = pending_checkpoint;
+            *self
+                .batch_clean_state
+                .lock()
+                .map_err(|_| SqliteEventLogError::LockPoisoned)? = None;
         } else {
             self.connection
                 .lock()
@@ -802,12 +806,13 @@ impl SqliteEventLog {
         connection: &Connection,
     ) -> Result<Option<Arc<PersistedCheckpoint>>, SqliteEventLogError> {
         let observed = timer_transaction::SqlWitness::observe(connection)?;
-        let verified_match = self
-            .committed_sql_witness
-            .lock()
-            .map_err(|_| SqliteEventLogError::LockPoisoned)?
-            .as_ref()
-            .is_some_and(|w| w.is_verified() && w.sql == observed);
+        let verified_match = connection.is_autocommit()
+            && self
+                .committed_sql_witness
+                .lock()
+                .map_err(|_| SqliteEventLogError::LockPoisoned)?
+                .as_ref()
+                .is_some_and(|w| w.is_verified() && w.sql == observed);
         if verified_match {
             return Ok(self
                 .checkpoint_cache
@@ -1027,6 +1032,11 @@ impl SqliteEventLog {
             .and_then(|port| port.controller_epoch())
             .or_else(|| Some("standalone".into()));
         if derive_state_digest {
+            if !command.resulting_state_digest.is_empty() {
+                return Err(SqliteEventLogError::Codec(
+                    "binding state digest requires an empty resulting_state_digest".into(),
+                ));
+            }
             command.resulting_state_digest =
                 ControlCommandJournalEntry::state_digest_for_bytes(checkpoint_json.as_bytes());
         } else {
@@ -1083,7 +1093,7 @@ impl SqliteEventLog {
                 .map_err(|_| SqliteEventLogError::LockPoisoned)?;
             if let Some(state) = clean.as_mut() {
                 state.expected_changes = connection.total_changes();
-                state.delta_only &= is_chain_delta;
+                state.delta_only &= is_chain_delta && !existed;
                 state.wrote_checkpoint = true;
             }
         }
@@ -1897,10 +1907,9 @@ impl SqliteEventLog {
                     .batch_clean_state
                     .lock()
                     .map_err(|_| "batch clean lock is poisoned".to_string())?;
-                if clean
-                    .as_ref()
-                    .is_some_and(|state| state.expected_changes != connection.total_changes())
-                {
+                if clean.as_ref().is_some_and(|state| {
+                    state.wrote_checkpoint || state.expected_changes != connection.total_changes()
+                }) {
                     *clean = None;
                 }
                 clean.is_some()

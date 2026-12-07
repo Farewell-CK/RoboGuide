@@ -105,8 +105,7 @@ impl RuntimeExecutionManager {
         self.dispatch_outbox.values().any(|intent| {
             !intent.delivered
                 && !self.cancellation_intents.contains(&intent.execution_id)
-                && self.execution_status(&intent.execution_id)
-                    == Some(ExecutionStatus::Dispatched)
+                && self.execution_status(&intent.execution_id) == Some(ExecutionStatus::Dispatched)
         })
     }
 

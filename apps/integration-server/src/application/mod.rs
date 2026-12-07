@@ -1,7 +1,5 @@
 //! Durable application transitions split by orchestration responsibility.
 
-use sha2::{Digest as _, Sha256};
-
 mod actor_placement;
 pub(crate) mod archive_content;
 pub(crate) mod attestation;
@@ -260,7 +258,7 @@ pub(crate) fn save_controller_checkpoint(
     checkpoint: &str,
 ) -> Result<(), state::SqliteEventLogError> {
     let sequence = log.current_batch_event_sequence()?;
-    let digest = format!("sha256:{:x}", Sha256::digest(checkpoint.as_bytes()));
+    let digest = sha256_prefixed(checkpoint.as_bytes());
     let command = control_command_journal_entry_with_digest(
         format!("controller:{sequence}:{digest}"),
         None,
@@ -271,10 +269,10 @@ pub(crate) fn save_controller_checkpoint(
     log.save_checkpoint_with_command(crate::SERVER_CHECKPOINT_SCHEMA, checkpoint, command)
 }
 
-
 #[cfg(test)]
 mod journal_digest_tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
 
     #[test]
     fn fast_control_journal_digests_match_full_dom_extraction() {
@@ -302,21 +300,23 @@ mod journal_digest_tests {
             .to_string()
         };
 
-        for (plan_rev, control_epoch, state_ts) in [(1, 10, 100), (1, 10, 200), (2, 10, 300), (2, 11, 400)] {
+        for (plan_rev, control_epoch, state_ts) in
+            [(1, 10, 100), (1, 10, 200), (2, 10, 300), (2, 11, 400)]
+        {
             let raw = make_checkpoint(plan_rev, control_epoch, state_ts);
-            let fast = control_command_journal_entry_with_digest(
-                "cmd-1",
-                None,
-                "sha256:input",
-                &raw,
-                42,
-            );
+            let fast =
+                control_command_journal_entry_with_digest("cmd-1", None, "sha256:input", &raw, 42);
             let wrapper: serde_json::Value = serde_json::from_str(&raw).unwrap();
             let integ: serde_json::Value =
                 serde_json::from_str(wrapper["integration_json"].as_str().unwrap()).unwrap();
             let orch: serde_json::Value =
                 serde_json::from_str(wrapper["orchestration_json"].as_str().unwrap()).unwrap();
-            let plans: Vec<_> = orch.as_array().unwrap().iter().map(|m| m["plan"].clone()).collect();
+            let plans: Vec<_> = orch
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["plan"].clone())
+                .collect();
             let expected_plan = format!(
                 "sha256:{:x}",
                 Sha256::digest(serde_json::to_vec(&plans).unwrap())

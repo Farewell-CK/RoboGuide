@@ -314,7 +314,13 @@ pub struct IntegrationRuntimeBridge<E: Clone> {
 fn escape_json_inner(raw: &str) -> Result<String, IntegrationRuntimeError> {
     let quoted = serde_json::to_string(raw)
         .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
-    Ok(quoted[1..quoted.len() - 1].to_string())
+    let inner = quoted
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .ok_or_else(|| {
+            IntegrationRuntimeError::Checkpoint("escaped JSON string missing quotes".into())
+        })?;
+    Ok(inner.to_string())
 }
 
 /// Copy-on-write Control authority whose durable checkpoint cache survives lease/session-only updates.
@@ -366,7 +372,10 @@ impl CachedControl {
     }
 
     /// Lease/session-only helper: skips cloning on no-op and does not alter `ControlCheckpoint`.
-    fn accept_session_liveness<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+    fn accept_session_liveness<
+        S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter,
+        E: EventSink,
+    >(
         &mut self,
         state: &mut S,
         evidence: &domain::NodeSessionLivenessEvidence,
@@ -387,7 +396,10 @@ impl CachedControl {
     }
 
     /// Lease/session-only helper: skips cloning on no-op and does not alter `ControlCheckpoint`.
-    fn accept_session_reported_health<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+    fn accept_session_reported_health<
+        S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter,
+        E: EventSink,
+    >(
         &mut self,
         state: &mut S,
         evidence: &domain::NodeSessionLivenessEvidence,
@@ -409,7 +421,10 @@ impl CachedControl {
 
     /// Lease/session-only helper: does not alter any field serialized in `ControlCheckpoint`.
     #[allow(clippy::too_many_arguments)]
-    fn accept_received_heartbeat<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+    fn accept_received_heartbeat<
+        S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter,
+        E: EventSink,
+    >(
         &mut self,
         state: &mut S,
         heartbeat: domain::NodeHeartbeat,
@@ -433,7 +448,10 @@ impl CachedControl {
     }
 
     /// Lease/session-only helper: skips cloning when no reachable lease is expired and preserves `ControlCheckpoint`.
-    fn expire_leases<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+    fn expire_leases<
+        S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter,
+        E: EventSink,
+    >(
         &mut self,
         state: &mut S,
         now: TimestampMs,

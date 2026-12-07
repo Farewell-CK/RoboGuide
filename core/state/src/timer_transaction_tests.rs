@@ -548,18 +548,15 @@ fn actual_prior_auxiliary_and_external_sql_changes_cannot_borrow_an_old_checkpoi
     );
 }
 
-
 /// Clean incremental delta continuations keep the verified witness; triggers and unaccounted SQL still force full rereads.
 #[test]
 fn incremental_clean_deltas_keep_verified_witness_and_triggers_force_reread() {
     use std::sync::atomic::Ordering::Relaxed;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("inc-witness.sqlite3");
-    let mut log = SqliteEventLog::open_with_checkpoint_policy(
-        &path,
-        CheckpointStoragePolicy::Incremental,
-    )
-    .unwrap();
+    let mut log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
     let pad = "a".repeat(32 * 1024);
     let snap = |n: u64| format!(r#"{{"pad":"{pad}","rev":{n}}}"#);
 
@@ -645,11 +642,9 @@ fn incremental_clean_deltas_keep_verified_witness_and_triggers_force_reread() {
 fn temp_trigger_on_incremental_delta_is_caught_by_verify() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("inc-temp-trigger.sqlite3");
-    let log = SqliteEventLog::open_with_checkpoint_policy(
-        &path,
-        CheckpointStoragePolicy::Incremental,
-    )
-    .unwrap();
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
     let pad = "b".repeat(32 * 1024);
     let s0 = format!(r#"{{"pad":"{pad}","rev":0}}"#);
     let s1 = format!(r#"{{"pad":"{pad}","rev":1}}"#);
@@ -667,4 +662,110 @@ fn temp_trigger_on_incremental_delta_is_caught_by_verify() {
     log.begin_batch().unwrap();
     save(&log, "delta-temp", &s1);
     assert!(log.readiness().is_err());
+}
+
+/// Verified autocommit checkpoint reads still fail closed when an external connection tampers with storage.
+#[test]
+fn verified_checkpoint_reads_detect_external_connection_tampering() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("external-tamper.sqlite3");
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let pad = "c".repeat(32 * 1024);
+    let s0 = format!(r#"{{"pad":"{pad}","rev":0}}"#);
+    let s1 = format!(r#"{{"pad":"{pad}","rev":1}}"#);
+    log.begin_batch().unwrap();
+    save(&log, "base", &s0);
+    log.readiness().unwrap();
+
+    let reads = observe_authority_reads(&log);
+    log.begin_batch().unwrap();
+    save(&log, "delta-1", &s1);
+    assert!(log.checkpoint_write_stats().unwrap().delta);
+    let before = reads.each_ref().map(|c| c.load(Relaxed));
+    assert_eq!(log.verified_checkpoint_event_sequence().unwrap(), 0);
+    assert_eq!(log.load_checkpoint().unwrap().unwrap().checkpoint_json, s1);
+    assert_eq!(reads.each_ref().map(|c| c.load(Relaxed)), before);
+
+    let external = rusqlite::Connection::open(&path).unwrap();
+    external
+        .execute(
+            "UPDATE control_command_journal SET resulting_state_digest = 'sha256:tampered' WHERE command_id = 'delta-1'",
+            [],
+        )
+        .unwrap();
+    assert!(log.verified_checkpoint_event_sequence().is_err());
+    assert!(log.load_checkpoint().is_err());
+}
+
+/// Savepoint rollback, duplicate command replay, and binding-digest misuse all fail closed or force re-verification.
+#[test]
+fn savepoint_rollback_duplicate_command_and_binding_digest_guards() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("edge-guards.sqlite3");
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let pad = "d".repeat(32 * 1024);
+    let s0 = format!(r#"{{"pad":"{pad}","rev":0}}"#);
+    let s1 = format!(r#"{{"pad":"{pad}","rev":1}}"#);
+    let s2 = format!(r#"{{"pad":"{pad}","rev":2}}"#);
+
+    // Non-empty resulting_state_digest must be rejected by save_checkpoint_with_class_binding_digest.
+    log.begin_batch().unwrap();
+    let non_empty = ControlCommandJournalEntry::checkpoint("timer-unit/v1", &s0, 0);
+    assert!(
+        log.save_checkpoint_with_class_binding_digest(
+            "timer-unit/v1",
+            &s0,
+            non_empty,
+            CommandJournalClass::External,
+        )
+        .is_err()
+    );
+    let mut unbound = ControlCommandJournalEntry::checkpoint("timer-unit/v1", &s0, 0);
+    unbound.command_id = "base".into();
+    unbound.resulting_state_digest.clear();
+    log.save_checkpoint_with_class_binding_digest(
+        "timer-unit/v1",
+        &s0,
+        unbound,
+        CommandJournalClass::External,
+    )
+    .unwrap();
+    log.commit_batch().unwrap();
+    log.readiness().unwrap();
+
+    let reads = observe_authority_reads(&log);
+
+    // Rolled-back savepoint after a checkpoint write clears clean continuation so next probe rereads.
+    log.begin_batch().unwrap();
+    let sp: Result<(), &'static str> = log
+        .with_input_savepoint(|| {
+            let mut cmd = ControlCommandJournalEntry::checkpoint("timer-unit/v1", &s1, 0);
+            cmd.command_id = "sp-aborted".into();
+            log.save_checkpoint_with_command("timer-unit/v1", &s1, cmd)
+                .unwrap();
+            Err("abort-savepoint")
+        })
+        .unwrap();
+    assert!(sp.is_err());
+    save(&log, "delta-1", &s1);
+    let before_sp_probe = reads.each_ref().map(|c| c.load(Relaxed));
+    log.readiness().unwrap();
+    assert!(reads[0].load(Relaxed) > before_sp_probe[0]);
+
+    // Advance to s2 cleanly, then replay an older command_id ("delta-1" with s1) which diverges from head ("delta-2").
+    log.begin_batch().unwrap();
+    save(&log, "delta-2", &s2);
+    log.readiness().unwrap();
+    log.begin_batch().unwrap();
+    save(&log, "delta-1", &s1);
+    assert!(
+        log.readiness().is_err(),
+        "replaying older command_id onto a newer journal head must not preserve verified witness"
+    );
 }

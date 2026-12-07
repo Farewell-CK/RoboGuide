@@ -272,16 +272,16 @@ impl CachedMissionExecutions {
     /// Populates or borrows `(plain_json, escaped_json_string_token)` for this immutable snapshot.
     fn cached_entry(
         &self,
-        encode: impl FnOnce(&BTreeMap<MissionId, MissionExecution>) -> Result<String, OrchestrationError>,
+        encode: impl FnOnce(
+            &BTreeMap<MissionId, MissionExecution>,
+        ) -> Result<String, OrchestrationError>,
     ) -> Result<&(String, Box<serde_json::value::RawValue>), OrchestrationError> {
         if let Some(cached) = self.checkpoint_json.get() {
             return Ok(cached);
         }
         let encoded = encode(&self.inner)?;
         let quoted = serde_json::to_string(&encoded).map_err(|error| {
-            OrchestrationError::Mission(format!(
-                "cannot escape orchestration checkpoint: {error}"
-            ))
+            OrchestrationError::Mission(format!("cannot escape orchestration checkpoint: {error}"))
         })?;
         let escaped = serde_json::value::RawValue::from_string(quoted).map_err(|error| {
             OrchestrationError::Mission(format!(

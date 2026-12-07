@@ -208,7 +208,10 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             .map_err(|error| IntegrationRuntimeError::Protocol(error.to_string()))?;
         // The evidence reducer uses its original receive time. Queued evidence must not undo
         // the current-time expiry fence established before ingress, including exact replays.
-        if self.runtime.needs_peer_channel_deadline_refresh(decision_at) {
+        if self
+            .runtime
+            .needs_peer_channel_deadline_refresh(decision_at)
+        {
             self.runtime.refresh_peer_channel_deadlines(decision_at);
         }
         self.events.append(

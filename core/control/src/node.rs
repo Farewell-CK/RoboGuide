@@ -274,9 +274,9 @@ impl ControlPlane {
     ) -> bool {
         self.leases.iter().any(|(node_id, lease)| {
             !lease.is_active_at(now)
-                && state
-                    .node(node_id)
-                    .is_some_and(|snapshot| snapshot.liveness().liveness() == NodeLiveness::Reachable)
+                && state.node(node_id).is_some_and(|snapshot| {
+                    snapshot.liveness().liveness() == NodeLiveness::Reachable
+                })
         })
     }
 

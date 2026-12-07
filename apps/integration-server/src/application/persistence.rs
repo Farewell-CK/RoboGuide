@@ -102,18 +102,26 @@ pub(crate) fn server_checkpoint_json(
         verifier_source_digest: controller.verifier_source_digest.as_deref(),
     })
     .map_err(|error| format!("controller checkpoint wrapper failure: {error}"))?;
-    debug_assert!(head.ends_with('}') && tail.starts_with('{'));
+    let head_prefix = head
+        .strip_suffix('}')
+        .ok_or("controller checkpoint wrapper head encoding malformed")?;
+    let tail_suffix = tail
+        .strip_prefix('{')
+        .ok_or("controller checkpoint wrapper tail encoding malformed")?;
     let mut out = String::with_capacity(head.len() + orchestration_escaped.len() + tail.len() + 64);
-    out.push_str(&head[..head.len() - 1]);
+    out.push_str(head_prefix);
     out.push_str(r#","integration_json":"#);
     controller
         .bridge
         .write_checkpoint_json_escaped(INTEGRATION_CHECKPOINT_SCHEMA, &mut out)
         .map_err(|error| format!("integration checkpoint failure: {error}"))?;
+    out.reserve(
+        r#","orchestration_json":"#.len() + orchestration_escaped.len() + 1 + tail_suffix.len(),
+    );
     out.push_str(r#","orchestration_json":"#);
     out.push_str(orchestration_escaped);
     out.push(',');
-    out.push_str(&tail[1..]);
+    out.push_str(tail_suffix);
     Ok(out)
 }
 
@@ -130,4 +138,99 @@ pub(crate) fn validate_replication_checkpoint(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod checkpoint_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_server_checkpoint_and_state_journal_match_owned_serialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = state::SqliteEventLog::open(dir.path().join("persist.sqlite3")).unwrap();
+        let mut controller = ControllerState {
+            published_deployments: None,
+            hazards: application::hazards::HazardState::default(),
+            federation: application::federation::FederationState::default(),
+            runtime_revisions: BTreeMap::new(),
+            mission_admissions: BTreeMap::new(),
+            memory_preparation: application::memory_preparation::MemoryPreparationState::default(),
+            memory_use: application::memory_use::MemoryUseState::default(),
+            memory_handoffs: BTreeMap::new(),
+            memory_imports: BTreeMap::new(),
+            safety_stops: BTreeMap::new(),
+            bridge: IntegrationRuntimeBridge::new(
+                control::ControlPlane::new(),
+                state::InMemorySharedNodeState::new(),
+                log,
+                integration::GrpcNodeRouter::default(),
+            ),
+            orchestrator: MissionOrchestrator::new(),
+            verifier_seen: BTreeSet::from([(
+                "mission-1".to_string(),
+                "task-1".to_string(),
+                "verdict-1".to_string(),
+            )]),
+            verifier_artifact_store: None,
+            verifier_source_digest: Some("sha256:source".to_string()),
+        };
+        controller
+            .bridge
+            .control_mut()
+            .register_mission_tenant(domain::MissionId::new("mission-1").unwrap(), "tenant-alpha")
+            .unwrap();
+
+        let borrowed = server_checkpoint_json(&controller).unwrap();
+        let owned = serde_json::to_string(&ServerCheckpoint {
+            published_deployments: controller.published_deployments.clone(),
+            hazards: Some(controller.hazards.clone()),
+            federation: controller.federation.clone(),
+            runtime_revisions: controller.runtime_revisions.clone(),
+            replication_profile: controller
+                .bridge
+                .event_sink()
+                .replication_profile()
+                .map(str::to_string),
+            mission_admissions: controller.mission_admissions.clone(),
+            memory_preparation: controller.memory_preparation.clone(),
+            memory_use: controller.memory_use.clone(),
+            memory_handoffs: controller.memory_handoffs.clone(),
+            memory_imports: controller.memory_imports.clone(),
+            safety_stops: controller.safety_stops.clone(),
+            schema: SERVER_CHECKPOINT_SCHEMA.to_string(),
+            integration_json: controller
+                .bridge
+                .checkpoint_json_for_schema(INTEGRATION_CHECKPOINT_SCHEMA)
+                .unwrap(),
+            orchestration_json: controller.orchestrator.checkpoint_json().unwrap(),
+            verifier_seen: controller.verifier_seen.clone(),
+            verifier_source_digest: controller.verifier_source_digest.clone(),
+        })
+        .unwrap();
+        assert_eq!(borrowed, owned);
+
+        let from_state = application::control_command_journal_entry_for_state(
+            "cmd-parity",
+            Some("cause-1".to_string()),
+            "sha256:input",
+            &controller,
+            7,
+        )
+        .unwrap();
+        let from_json = application::control_command_journal_entry_with_digest(
+            "cmd-parity",
+            Some("cause-1".to_string()),
+            "sha256:input",
+            &borrowed,
+            7,
+        );
+        assert!(from_state.resulting_state_digest.is_empty());
+        assert_eq!(from_state.plan_digest, from_json.plan_digest);
+        assert_eq!(from_state.ownership_digest, from_json.ownership_digest);
+        assert_eq!(
+            from_state.checkpoint_event_sequence,
+            from_json.checkpoint_event_sequence
+        );
+        assert_eq!(from_state.checkpoint_schema, from_json.checkpoint_schema);
+    }
 }
