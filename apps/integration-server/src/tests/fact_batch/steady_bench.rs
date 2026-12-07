@@ -134,13 +134,22 @@ impl ports::DiagnosticObserver for Stages {
     }
 }
 
+/// Declares two independent sensor channels so steady healthy heartbeats can retain their no-op semantics.
+fn registration_with_sensors(index: usize) -> wire::NodeRegistration {
+    let mut node = super::writer_bench::benchmark_registration(index);
+    let mut second = node.state_exports[0].clone();
+    second.export_id = "second".into();
+    node.state_exports.push(second);
+    node
+}
+
 /// Replays two or three interleaved facts every 465 ms and one production timer per second.
 #[tokio::test]
 #[ignore = "paced Linux V3 FULL/WAL benchmark"]
 async fn steady_history_writer() {
     let stages = Arc::new(Stages::default());
     let diag = ports::DiagnosticHandle::new(stages.clone());
-    let mut f = Fixture::with_store(3, super::writer_bench::benchmark_registration, |path| {
+    let mut f = Fixture::with_store(3, registration_with_sensors, |path| {
         state::SqliteEventLog::open_controller_with_checkpoint_policy(
             path,
             state::CheckpointStoragePolicy::Incremental,
@@ -192,11 +201,11 @@ async fn steady_history_writer() {
         .await;
         let mut input = Vec::new();
         let mut acks = Vec::new();
-        for _ in 0..(2 + u64::from(b % 11 == 0)) {
+        for slot in 0..(2 + u64::from(b % 11 == 0)) {
             let i = facts % 3;
             seqs[i] += 1;
             let seq = seqs[i];
-            if seq % 2 == 1 {
+            if slot == 0 {
                 input.push(f.heartbeat(i, seq, ms + 2).await);
             } else {
                 f.clock.0.store(ms + 2, Ordering::Relaxed);
@@ -207,11 +216,15 @@ async fn steady_history_writer() {
                             wire::StateObservationBatch {
                                 session_id: peer.session.clone(),
                                 sequence: seq,
-                                observations: vec![wire::StateObservation {
-                                    export_id: "samples".into(),
-                                    json_value: format!(r#"{{"seq":{seq}}}"#).into_bytes(),
-                                    ..Default::default()
-                                }],
+                                observations: ["samples", "second"]
+                                    .into_iter()
+                                    .take(if slot == 1 { 2 } else { 1 })
+                                    .map(|export_id| wire::StateObservation {
+                                        export_id: export_id.into(),
+                                        json_value: format!(r#"{{"seq":{seq}}}"#).into_bytes(),
+                                        ..Default::default()
+                                    })
+                                    .collect(),
                             },
                         )),
                     })
@@ -257,6 +270,8 @@ async fn steady_history_writer() {
     let cpu_pct = (cpu_ticks() - cpu) as f64 / hz / elapsed * 100.;
     let event_count = f.events.verified_checkpoint_event_sequence().unwrap() - initial_sequence;
     let saves = f.events.control_command_count().unwrap() - initial_commands;
+    assert_eq!(event_count, batches * 2 + batches / 11);
+    assert_eq!(saves, batches);
     println!("events={event_count} saves={saves} timers={}", timers.len());
     samples.sort_unstable();
     timers.sort_unstable();
