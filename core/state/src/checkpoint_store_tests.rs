@@ -432,3 +432,46 @@ fn multiple_changed_fields_keep_exact_middle_reconstruction() {
         next
     );
 }
+
+/// Ownership transfers into the immutable cache; a later rollback preserves the prior allocation.
+#[test]
+fn owned_buffer_moves_to_pending_then_recycles_only_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = SqliteEventLog::open(dir.path().join("owned.sqlite3")).unwrap();
+    let text = snapshot(10);
+    let pointer = text.as_ptr();
+    let mut command = ControlCommandJournalEntry::checkpoint("unit", &text, 0);
+    command.resulting_state_digest.clear();
+    log.begin_batch().unwrap();
+    log.save_checkpoint_with_class_binding_digest(
+        "unit",
+        text,
+        command,
+        CommandJournalClass::Timer,
+    )
+    .unwrap();
+    assert_eq!(
+        log.pending_checkpoint_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .checkpoint_json
+            .as_ptr(),
+        pointer
+    );
+    log.commit_batch().unwrap();
+    log.begin_batch().unwrap();
+    log.save_checkpoint("unit", &snapshot(11)).unwrap();
+    log.rollback_batch().unwrap();
+    assert_eq!(
+        log.load_checkpoint().unwrap().unwrap().checkpoint_json,
+        snapshot(10)
+    );
+    assert_eq!(log.take_checkpoint_buffer().capacity(), 0);
+    save(&log, "unit", &snapshot(12));
+    let spare = log.take_checkpoint_buffer();
+    assert!(spare.is_empty());
+    assert_eq!(spare.as_ptr(), pointer);
+}

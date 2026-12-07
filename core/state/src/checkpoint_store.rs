@@ -387,9 +387,15 @@ pub(super) fn write(
     previous: Option<&StoredCheckpoint>,
     policy: CheckpointStoragePolicy,
     schema: &str,
-    json: &str,
+    json: impl Into<String>,
     sequence: u64,
 ) -> Result<StoredCheckpoint, SqliteEventLogError> {
+    let snapshot = Arc::new(PersistedCheckpoint {
+        schema: schema.into(),
+        checkpoint_json: json.into(),
+        event_sequence: sequence,
+    });
+    let json = snapshot.checkpoint_json.as_str();
     validate_snapshot(schema, json.as_bytes())?;
     if schema == crate::CONTROLLER_AUTHORITY_CHECKPOINT_SCHEMA {
         super::archive_operation::initialize(
@@ -416,11 +422,6 @@ pub(super) fn write(
     } else {
         String::new()
     };
-    let snapshot = Arc::new(PersistedCheckpoint {
-        schema: schema.into(),
-        checkpoint_json: json.into(),
-        event_sequence: sequence,
-    });
     let delta = if chain && policy == CheckpointStoragePolicy::Incremental {
         previous
             .filter(|previous| {
@@ -514,18 +515,19 @@ pub(super) fn write(
     } else {
         connection.execute("DELETE FROM controller_checkpoint_head", [])?;
     }
+    let base_bytes = json.len();
     Ok(StoredCheckpoint {
         snapshot,
         revision,
         base_revision: revision,
         base_digest: current_digest.clone(),
         digest: current_digest,
-        base_bytes: json.len(),
+        base_bytes,
         delta_rows: 0,
         delta_bytes: 0,
         chain,
         write_stats: CheckpointWriteStats {
-            encoded_bytes: json.len() as u64,
+            encoded_bytes: base_bytes as u64,
             delta: false,
         },
         identity_cache: Arc::new(std::sync::OnceLock::new()),

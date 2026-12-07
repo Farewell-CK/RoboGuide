@@ -146,7 +146,10 @@ fn drive_application_timer_synchronous(
         super::memory_preparation::prepare(&mut candidate, now)?;
         super::memory_use::prepare(&mut candidate, now)?;
         super::memory_import::prepare(&mut candidate, now);
-        let checkpoint = server_checkpoint_json(&candidate)?;
+        let checkpoint = super::persistence::server_checkpoint_into(
+            &candidate,
+            event_log.take_checkpoint_buffer(),
+        )?;
         drop(serialization);
         diagnostics.value(
             DiagnosticKind::Timer,
@@ -176,7 +179,7 @@ fn drive_application_timer_synchronous(
             )?;
             event_log.save_checkpoint_with_class_binding_digest(
                 SERVER_CHECKPOINT_SCHEMA,
-                &checkpoint,
+                checkpoint,
                 command,
                 state::CommandJournalClass::Timer,
             )?;
@@ -189,6 +192,8 @@ fn drive_application_timer_synchronous(
             );
             event_log.commit_batch()?;
             drop(commit);
+        } else {
+            event_log.recycle_checkpoint_buffer(checkpoint);
         }
         let mut live = controller
             .lock()

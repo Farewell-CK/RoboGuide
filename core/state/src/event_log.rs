@@ -341,6 +341,8 @@ pub struct SqliteEventLog {
     checkpoint_policy: CheckpointStoragePolicy,
     /// Last complete committed snapshot; shared copies never duplicate its byte buffer.
     checkpoint_cache: Arc<Mutex<Option<StoredCheckpoint>>>,
+    /// One empty serialization buffer recovered from a superseded snapshot.
+    checkpoint_buffer: Arc<Mutex<String>>,
     /// Original locally committed journal high-water, including revisions with no domain events.
     committed_authority_revision: Arc<Mutex<u64>>,
     /// Candidate cache installed only after the existing SQLite transaction commits.
@@ -654,6 +656,7 @@ impl SqliteEventLog {
             diagnostics: ports::DiagnosticHandle::default(),
             checkpoint_policy,
             checkpoint_cache: Arc::new(Mutex::new(checkpoint_cache)),
+            checkpoint_buffer: Default::default(),
             committed_authority_revision: Arc::new(Mutex::new(committed_authority_revision)),
             pending_checkpoint_cache: Arc::new(Mutex::new(None)),
             connection: Arc::new(Mutex::new(controller_storage::ManagedConnection::new(
@@ -930,6 +933,25 @@ impl SqliteEventLog {
         )
     }
 
+    /// Takes empty scratch space for the next application serialization. Capacity carries no authority.
+    pub fn take_checkpoint_buffer(&self) -> String {
+        self.checkpoint_buffer
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default()
+    }
+
+    /// Retains at most one empty checkpoint-sized allocation after rollback or replacement.
+    pub fn recycle_checkpoint_buffer(&self, mut buffer: String) {
+        if buffer.capacity() <= 64 * 1024 * 1024
+            && let Ok(mut slot) = self.checkpoint_buffer.lock()
+            && buffer.capacity() > slot.capacity()
+        {
+            buffer.clear();
+            *slot = buffer;
+        }
+    }
+
     /// Persists the actual producer's classification atomically with its original command receipt.
     pub fn save_checkpoint_with_class(
         &self,
@@ -941,7 +963,7 @@ impl SqliteEventLog {
         self.require_writes_enabled()?;
         self.observe_write_result(self.save_checkpoint_command_inner(
             schema,
-            checkpoint_json,
+            checkpoint_json.into(),
             command,
             class,
             false,
@@ -949,17 +971,17 @@ impl SqliteEventLog {
     }
 
     /// Binds `command.resulting_state_digest` directly from `checkpoint_json` once before persisting.
-    pub fn save_checkpoint_with_class_binding_digest(
+    pub fn save_checkpoint_with_class_binding_digest<'a>(
         &self,
         schema: &str,
-        checkpoint_json: &str,
+        checkpoint_json: impl Into<std::borrow::Cow<'a, str>>,
         command: ControlCommandJournalEntry,
         class: CommandJournalClass,
     ) -> Result<(), SqliteEventLogError> {
         self.require_writes_enabled()?;
         self.observe_write_result(self.save_checkpoint_command_inner(
             schema,
-            checkpoint_json,
+            checkpoint_json.into(),
             command,
             class,
             true,
@@ -970,7 +992,7 @@ impl SqliteEventLog {
     fn save_checkpoint_command_inner(
         &self,
         schema: &str,
-        checkpoint_json: &str,
+        checkpoint_json: std::borrow::Cow<'_, str>,
         mut command: ControlCommandJournalEntry,
         class: CommandJournalClass,
         derive_state_digest: bool,
@@ -1040,7 +1062,7 @@ impl SqliteEventLog {
             command.resulting_state_digest =
                 ControlCommandJournalEntry::state_digest_for_bytes(checkpoint_json.as_bytes());
         } else {
-            command.validate_checkpoint_parts(schema, event_sequence, checkpoint_json)?;
+            command.validate_checkpoint_parts(schema, event_sequence, &checkpoint_json)?;
         }
         {
             let mut clean = self
@@ -1081,7 +1103,7 @@ impl SqliteEventLog {
             previous.as_ref(),
             self.checkpoint_policy,
             schema,
-            checkpoint_json,
+            checkpoint_json.into_owned(),
             event_sequence,
         )?;
         {
@@ -1441,10 +1463,16 @@ impl SqliteEventLog {
             .map_err(|_| SqliteEventLogError::LockPoisoned)?
             .take()
         {
-            *self
+            let retired = self
                 .checkpoint_cache
                 .lock()
-                .map_err(|_| SqliteEventLogError::LockPoisoned)? = Some(candidate);
+                .map_err(|_| SqliteEventLogError::LockPoisoned)?
+                .replace(candidate);
+            if let Some(retired) = retired
+                && let Ok(snapshot) = Arc::try_unwrap(retired.snapshot)
+            {
+                self.recycle_checkpoint_buffer(snapshot.checkpoint_json);
+            }
             true
         } else {
             false
