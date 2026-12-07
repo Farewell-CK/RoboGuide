@@ -595,10 +595,26 @@ class EmbodiedMemoryStore:
             ):
                 raise ValueError("invalid operation contract")
             receipt = failure_receipt
-            door = _identifier(receipt.get("door_id", receipt.get("passage_id")))
+            if receipt.get("attempt_id") != attempt:
+                raise Conflict("refusal differs from original attempt")
+            handle = _safe_handle(attempt)
+            path = self.root / f"record-{handle}.json"
+            record = self._read(path) if path.exists() else None
+            original_door = None
+            if record is not None:
+                self._verify_record(record)
+                if record["provider_id"] != SCOPED_FAILURE_PROVIDER_ID:
+                    raise Conflict("attempt already settled for a different failure binding")
+                original_door = _identifier(record["content"]["passage_id"])
+            try:
+                door = _identifier(receipt.get("door_id", receipt.get("passage_id")))
+            except ValueError as error:
+                if original_door is None:
+                    raise UnqualifiedRefusal("missing or invalid refusal door ID") from error
+                door = original_door
             selected = intent["parameters"].get("route_id", intent["parameters"].get("passage_id"))
-            if receipt.get("attempt_id") != attempt or selected != door:
-                raise Conflict("refusal differs from original attempt or passage")
+            if selected != door or (original_door is not None and door != original_door):
+                raise Conflict("refusal differs from original passage")
             _identifier(scene_id)
             _identifier(region_id)
             if not re.fullmatch(r"sha256:[0-9a-f]{64}", world_digest) or robot_kind not in {
@@ -609,7 +625,6 @@ class EmbodiedMemoryStore:
                 "other",
             }:
                 raise ValueError("invalid deployment binding")
-            handle = _safe_handle(attempt)
             identity = [
                 self.entity_id,
                 scene_id,
@@ -623,14 +638,8 @@ class EmbodiedMemoryStore:
                 robot_kind,
             ]
             memory_id = "failure-" + hashlib.sha256(canonical(identity).encode()).hexdigest()
-            path = self.root / f"record-{handle}.json"
-            if path.exists():
-                record = self._read(path)
-                self._verify_record(record)
-                if (
-                    record["provider_id"] != SCOPED_FAILURE_PROVIDER_ID
-                    or record["manifest"]["selector"]["memory_id"] != memory_id
-                ):
+            if record is not None:
+                if record["manifest"]["selector"]["memory_id"] != memory_id:
                     raise Conflict("attempt already settled for a different failure binding")
                 return {
                     "handle": handle,
