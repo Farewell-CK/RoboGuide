@@ -308,12 +308,30 @@ class ConditionalFailureTests(unittest.TestCase):
                     self.assertIs(
                         store.settle_delivery_workflow(request, terminal, **profile), terminal
                     )
-                with self.assertRaises(Conflict):
-                    store.settle_delivery_workflow(
-                        request,
-                        {"state": "FAILED", "refusal_receipt": {**receipt, "attempt_id": "other"}},
-                        **profile,
-                    )
+                missing_door = receipt.copy()
+                del missing_door["door_id"]
+                for unbound in (missing_door, {**receipt, "door_id": "not a valid door"}):
+                    with self.subTest(refusal_receipt=unbound):
+                        terminal = {
+                            "handle": request["attempt_id"],
+                            "state": "FAILED",
+                            "detail": "local delivery refused",
+                            "refusal_receipt": unbound,
+                        }
+                        self.assertIs(
+                            store.settle_delivery_workflow(request, terminal, **profile), terminal
+                        )
+                        self.assertEqual(
+                            store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"], []
+                        )
+                for conflicting in (
+                    {**missing_door, "attempt_id": "other"},
+                    {**receipt, "door_id": "far_door"},
+                ):
+                    with self.subTest(refusal_receipt=conflicting), self.assertRaises(Conflict):
+                        store.settle_delivery_workflow(
+                            request, {"state": "FAILED", "refusal_receipt": conflicting}, **profile
+                        )
                 self.assertEqual(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"], [])
                 result = store.settle_delivery_workflow(
                     request, {"state": "FAILED", "refusal_receipt": receipt}, **profile

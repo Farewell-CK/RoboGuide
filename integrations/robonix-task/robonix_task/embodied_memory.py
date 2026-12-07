@@ -595,10 +595,15 @@ class EmbodiedMemoryStore:
             ):
                 raise ValueError("invalid operation contract")
             receipt = failure_receipt
-            door = _identifier(receipt.get("door_id", receipt.get("passage_id")))
+            if receipt.get("attempt_id") != attempt:
+                raise Conflict("refusal differs from original attempt")
+            try:
+                door = _identifier(receipt.get("door_id", receipt.get("passage_id")))
+            except ValueError as error:
+                raise UnqualifiedRefusal("missing or invalid refusal door ID") from error
             selected = intent["parameters"].get("route_id", intent["parameters"].get("passage_id"))
-            if receipt.get("attempt_id") != attempt or selected != door:
-                raise Conflict("refusal differs from original attempt or passage")
+            if selected != door:
+                raise Conflict("refusal differs from original passage")
             _identifier(scene_id)
             _identifier(region_id)
             if not re.fullmatch(r"sha256:[0-9a-f]{64}", world_digest) or robot_kind not in {
