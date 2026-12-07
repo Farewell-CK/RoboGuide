@@ -123,6 +123,9 @@
           "$ref": "../grounding-context-v0.6/grounding-context.schema.json"
         },
         {
+          "$ref": "../grounding-context-v0.7/grounding-context.schema.json"
+        },
+        {
           "type": "null"
         }
       ]

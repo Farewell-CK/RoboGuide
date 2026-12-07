@@ -22,6 +22,7 @@ import threading
 import time
 import tomllib
 import urllib.request
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -201,14 +202,14 @@ class _DeterministicPlanner:
         return _waypoint_plan(mission_id, grounded_intent.objective, "dog-b", ["meeting_room"])
 
 
-def _divisible_slot_resource() -> list[JSONValue]:
+def _divisible_slot_resource(resource_class: str = "embodied.slots/v1") -> list[JSONValue]:
     """Return the canonical v0.10 divisible compute slot requirement for embodied roles."""
     return [
         {
             "kind": "compute",
             "units": 1,
             "allocation_mode": "divisible",
-            "resource_class": "embodied.slots/v1",
+            "resource_class": resource_class,
         }
     ]
 
@@ -219,6 +220,7 @@ def _single_task_plan(
     actor_id: str,
     op: JSONObject,
     params: JSONObject,
+    resource_class: str = "embodied.slots/v1",
 ) -> MissionPlan:
     """Build a valid v0.10 single-task MissionPlan."""
     return MissionPlan.from_json(
@@ -260,7 +262,7 @@ def _single_task_plan(
                                 "capabilities": cast(
                                     list[JSONValue], [{"contract": op, "constraints": []}]
                                 ),
-                                "resources": _divisible_slot_resource(),
+                                "resources": _divisible_slot_resource(resource_class),
                             },
                             "execution_intent": {
                                 "operation": op,
@@ -343,6 +345,7 @@ def _make_node_fixture_server(
     store: EmbodiedMemoryStore,
     world_truth: dict[str, str],
     executed_log: list[dict[str, Any]],
+    delivery: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> ThreadingHTTPServer:
     """Start a local HTTP adapter serving Node health, State exports, Memory, and workflows."""
     handles: dict[str, dict[str, Any]] = {}
@@ -386,7 +389,11 @@ def _make_node_fixture_server(
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             try:
-                if self.path == "/v1/workflows/inspect":
+                if self.path == "/v1/workflows/relocate" and delivery is not None:
+                    result = delivery(body)
+                    handles[result["handle"]] = result
+                    self._reply(200, result)
+                elif self.path == "/v1/workflows/inspect":
                     res = store.inspect_passage_workflow(body, world_truth, max_age_ms=300_000)
                     handles[res["handle"]] = res
                     executed_log.append({"node": store.node_id, "kind": "inspect", "body": body})
@@ -430,6 +437,8 @@ def _build_node_toml(
     artifact_origin: str,
     local_port: int,
     state_dir: Path,
+    passage_id: str = "east_door",
+    delivery_profile: tuple[str, str] | None = None,
 ) -> str:
     """Render a valid v0.14 Node configuration with passage State export & 3 Memory providers."""
     lines = [
@@ -473,7 +482,9 @@ def _build_node_toml(
         'kind = "compute"',
         "capacity = 2",
         'allocation_mode = "divisible"',
-        'resource_class = "embodied.slots/v1"',
+        f'resource_class = "{node_id}.slots/v1"'
+        if delivery_profile
+        else 'resource_class = "embodied.slots/v1"',
         'owner = "robot-observer"',
         "",
         "[[state_exports]]",
@@ -481,7 +492,7 @@ def _build_node_toml(
         'owner = "robot-observer"',
         'object_class = "world"',
         'object_type = "passage"',
-        'object_id = "east_door"',
+        f'object_id = "{passage_id}"',
         'semantic = "observed"',
         f'payload_schema = "{PASSAGE_STATE_SCHEMA}"',
         "interval_ms = 250",
@@ -493,15 +504,16 @@ def _build_node_toml(
         "[state_exports.step.operation]",
         'kind = "http"',
         'method = "GET"',
-        'path = "/v1/world/passages/east_door"',
+        f'path = "/v1/world/passages/{passage_id}"',
         "",
     ]
 
     locomotion = "wheeled" if node_id == "dog-b" else "quadruped"
+    object_op = "object.relocate@v1" if delivery_profile else "object.check@v1"
     for cap_contract, cap_kind in [
         ("mobility.navigate@v1", "mobility"),
         ("passage.inspect@v1", "observation"),
-        ("object.check@v1", "observation"),
+        (object_op, "transport" if delivery_profile else "observation"),
     ]:
         attr_line = (
             f'attributes = {{ locomotion = "{locomotion}" }}'
@@ -535,6 +547,7 @@ def _build_node_toml(
         (PASSAGE_PROVIDER_ID, "experience", PASSAGE_STATE_SCHEMA),
         (SIGHTING_PROVIDER_ID, "semantic", OBJECT_SIGHTING_SCHEMA),
         (FAILURE_PROVIDER_ID, "experience", FAILURE_EPISODE_SCHEMA),
+        *([(delivery_profile[0], "experience", delivery_profile[1])] if delivery_profile else []),
     ]:
         lines.extend(
             [
@@ -577,7 +590,7 @@ def _build_node_toml(
     for op_contract, route_suffix in [
         ("mobility.navigate@v1", "/v1/workflows/navigate"),
         ("passage.inspect@v1", "/v1/workflows/inspect"),
-        ("object.check@v1", "/v1/workflows/object-check"),
+        (object_op, "/v1/workflows/relocate" if delivery_profile else "/v1/workflows/object-check"),
     ]:
         op_slug = op_contract.split("@")[0].replace(".", "-")
         lines.extend(

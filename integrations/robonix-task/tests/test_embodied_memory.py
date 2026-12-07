@@ -254,5 +254,138 @@ class EmbodiedMemoryStoreTests(unittest.TestCase):
                 store.close()
 
 
+class ConditionalFailureTests(unittest.TestCase):
+    """Exercise terminal-only distillation and stable bindings over restart."""
+
+    def test_distillation_and_cold_replay(self) -> None:
+        """Only a matched measured terminal refusal creates one durable failure episode."""
+        from robonix_task.embodied_memory import SCOPED_FAILURE_PROVIDER_ID
+
+        request = {
+            "attempt_id": "attempt-1",
+            "invocation": {
+                "mission_id": "mission",
+                "task_id": "task",
+                "operation": "object.relocate@v1",
+                "parameters": {"route_id": "near_door"},
+            },
+        }
+        receipt = dict(
+            attempt_id="attempt-1",
+            door_id="near_door",
+            refusal="LOADED_CRATE_REFUSED",
+            crate_welded=True,
+            stop_span_seconds=4,
+            robot_speed_mps=0.001,
+            stop_displacement_m=0.001,
+            unix_ns=555000000,
+        )
+        profile = dict(
+            scene_id="warehouse",
+            world_digest="sha256:" + "0" * 64,
+            robot_kind="wheeled",
+            region_id="pickup",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EmbodiedMemoryStore(Path(tmp), "a")
+            try:
+                for field, invalid in [
+                    ("crate_welded", False),
+                    ("robot_speed_mps", float("nan")),
+                    ("stop_span_seconds", 1),
+                    ("refusal", "UNCLASSIFIED_REFUSAL"),
+                ]:
+                    with self.assertRaises(ValueError):
+                        store.distill_attempt_failure(
+                            request, {**receipt, field: invalid}, **profile
+                        )
+                    terminal = {
+                        "handle": request["attempt_id"],
+                        "state": "FAILED",
+                        "detail": "local delivery refused",
+                        "refusal_receipt": {**receipt, field: invalid},
+                    }
+                    self.assertIs(
+                        store.settle_delivery_workflow(request, terminal, **profile), terminal
+                    )
+                missing_door = receipt.copy()
+                del missing_door["door_id"]
+                for unbound in (missing_door, {**receipt, "door_id": "not a valid door"}):
+                    with self.subTest(refusal_receipt=unbound):
+                        terminal = {
+                            "handle": request["attempt_id"],
+                            "state": "FAILED",
+                            "detail": "local delivery refused",
+                            "refusal_receipt": unbound,
+                        }
+                        self.assertIs(
+                            store.settle_delivery_workflow(request, terminal, **profile), terminal
+                        )
+                        self.assertEqual(
+                            store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"], []
+                        )
+                for conflicting in (
+                    {**missing_door, "attempt_id": "other"},
+                    {**receipt, "door_id": "far_door"},
+                ):
+                    with self.subTest(refusal_receipt=conflicting), self.assertRaises(Conflict):
+                        store.settle_delivery_workflow(
+                            request, {"state": "FAILED", "refusal_receipt": conflicting}, **profile
+                        )
+                self.assertEqual(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"], [])
+                result = store.settle_delivery_workflow(
+                    request, {"state": "FAILED", "refusal_receipt": receipt}, **profile
+                )
+                self.assertEqual(result["state"], "FAILED")
+            finally:
+                store.close()
+            store = EmbodiedMemoryStore(Path(tmp), "a")
+            try:
+                self.assertEqual(
+                    store.distill_attempt_failure(request, receipt, **profile)["detail"],
+                    "idempotent replay",
+                )
+                self.assertEqual(store.status(result["handle"])["state"], "FAILED")
+                changed = dict(
+                    request, invocation={**request["invocation"], "task_id": "another-task"}
+                )
+                with self.assertRaises(Conflict):
+                    store.distill_attempt_failure(changed, receipt, **profile)
+                for retry_receipt in (missing_door, {**receipt, "door_id": "invalid door"}):
+                    with self.subTest(retry_receipt=retry_receipt):
+                        replay = store.settle_delivery_workflow(
+                            request,
+                            {
+                                "handle": "retry-handle",
+                                "state": "FAILED",
+                                "refusal_receipt": retry_receipt,
+                            },
+                            **profile,
+                        )
+                        self.assertEqual(replay["handle"], result["handle"])
+                        self.assertEqual(replay["state"], "FAILED")
+                        self.assertEqual(replay["refusal_receipt"], receipt)
+                changed_route = dict(
+                    request,
+                    invocation={**request["invocation"], "parameters": {"route_id": "far_door"}},
+                )
+                for retry_request, retry_receipt in (
+                    (changed, missing_door),
+                    (changed_route, missing_door),
+                    (request, {**receipt, "door_id": "far_door"}),
+                    (changed_route, {**receipt, "door_id": "far_door"}),
+                ):
+                    with self.subTest(request=retry_request, receipt=retry_receipt):
+                        with self.assertRaises(Conflict):
+                            store.settle_delivery_workflow(
+                                retry_request,
+                                {"state": "FAILED", "refusal_receipt": retry_receipt},
+                                **profile,
+                            )
+                self.assertEqual(len(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"]), 1)
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
