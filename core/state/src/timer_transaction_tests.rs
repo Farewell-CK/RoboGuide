@@ -698,6 +698,15 @@ fn verified_checkpoint_reads_detect_external_connection_tampering() {
         )
         .unwrap();
     assert!(log.verified_checkpoint_event_sequence().is_err());
+    let before_foreign = reads[0].load(Relaxed);
+    assert_eq!(log.latest_sequence().unwrap(), 0);
+    assert!(reads[0].load(Relaxed) > before_foreign);
+    external
+        .execute(
+            "UPDATE controller_checkpoint SET checkpoint_json='corrupt'",
+            [],
+        )
+        .unwrap();
     assert!(log.latest_sequence().is_err());
     assert!(log.load_checkpoint().is_err());
 }

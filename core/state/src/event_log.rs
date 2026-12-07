@@ -781,7 +781,8 @@ impl SqliteEventLog {
                 row.get(0)
             })?;
         let checkpoint_sequence = self
-            .verified_or_read_checkpoint(&connection)?
+            .cached_or_read_checkpoint(&connection)?
+            .0
             .map_or(0, |snapshot| snapshot.event_sequence);
         Ok(max_sequence.max(checkpoint_sequence))
     }
@@ -809,6 +810,18 @@ impl SqliteEventLog {
         &self,
         connection: &Connection,
     ) -> Result<Option<Arc<PersistedCheckpoint>>, SqliteEventLogError> {
+        let (checkpoint, verified) = self.cached_or_read_checkpoint(connection)?;
+        if !verified {
+            authority_journal::validate(connection, checkpoint.as_deref())?;
+        }
+        Ok(checkpoint)
+    }
+
+    /// Reuses only a currently verified original snapshot; sequence-only callers also support events-only logs.
+    fn cached_or_read_checkpoint(
+        &self,
+        connection: &Connection,
+    ) -> Result<(Option<Arc<PersistedCheckpoint>>, bool), SqliteEventLogError> {
         let observed = timer_transaction::SqlWitness::observe(connection)?;
         let verified_match = connection.is_autocommit()
             && self
@@ -818,16 +831,17 @@ impl SqliteEventLog {
                 .as_ref()
                 .is_some_and(|w| w.is_verified() && w.sql == observed);
         if verified_match {
-            return Ok(self
-                .checkpoint_cache
-                .lock()
-                .map_err(|_| SqliteEventLogError::LockPoisoned)?
-                .as_ref()
-                .map(|stored| Arc::clone(&stored.snapshot)));
+            return Ok((
+                self.checkpoint_cache
+                    .lock()
+                    .map_err(|_| SqliteEventLogError::LockPoisoned)?
+                    .as_ref()
+                    .map(|stored| Arc::clone(&stored.snapshot)),
+                true,
+            ));
         }
         let checkpoint = checkpoint_store::read(connection)?.map(|stored| stored.snapshot);
-        authority_journal::validate(connection, checkpoint.as_deref())?;
-        Ok(checkpoint)
+        Ok((checkpoint, false))
     }
 
     /// Returns the verified committed checkpoint's event sequence without cloning its JSON payload.
