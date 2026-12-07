@@ -167,7 +167,7 @@ impl Fixture {
                 router.clone(),
             ),
             orchestrator: MissionOrchestrator::new(),
-            mission_admissions: BTreeMap::new(),
+            mission_admissions: Default::default(),
             memory_imports: BTreeMap::new(),
             memory_preparation: Default::default(),
             memory_use: Default::default(),
@@ -1191,7 +1191,7 @@ async fn borrowed_checkpoint_matches_owned_wrapper_and_rejects_wrong_inner_schem
             .event_sink()
             .replication_profile()
             .map(str::to_owned),
-        mission_admissions: live.mission_admissions.clone(),
+        mission_admissions: (*live.mission_admissions).clone(),
         memory_preparation: live.memory_preparation.clone(),
         memory_use: live.memory_use.clone(),
         memory_handoffs: live.memory_handoffs.clone(),

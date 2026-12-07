@@ -83,7 +83,7 @@ async fn admission_http_and_checkpoint_preserve_exact_accepted_input() {
             integration::GrpcNodeRouter::default(),
         ),
         orchestrator: MissionOrchestrator::new(),
-        mission_admissions: BTreeMap::new(),
+        mission_admissions: Default::default(),
         memory_imports: BTreeMap::new(),
         memory_preparation: Default::default(),
         memory_use: Default::default(),
@@ -156,7 +156,7 @@ async fn admission_http_and_checkpoint_preserve_exact_accepted_input() {
         .expect("restores"),
         orchestrator: MissionOrchestrator::restore_json(&saved.orchestration_json)
             .expect("restores"),
-        mission_admissions: saved.mission_admissions,
+        mission_admissions: saved.mission_admissions.into(),
         memory_imports: saved.memory_imports,
         memory_preparation: saved.memory_preparation,
         memory_use: saved.memory_use,
@@ -183,7 +183,19 @@ async fn admission_http_and_checkpoint_preserve_exact_accepted_input() {
         frozen,
         server_checkpoint_json(&restored.lock().unwrap()).unwrap()
     );
-    restored.lock().expect("lock").mission_admissions.clear();
+    // Clearing a private candidate must not change the live receipts or checkpoint bytes.
+    {
+        let live = restored.lock().unwrap();
+        let mut candidate = live.clone();
+        assert!(Arc::ptr_eq(
+            &live.mission_admissions,
+            &candidate.mission_admissions
+        ));
+        Arc::make_mut(&mut candidate.mission_admissions).clear();
+        assert_eq!(server_checkpoint_json(&live).unwrap(), frozen);
+        assert_ne!(server_checkpoint_json(&candidate).unwrap(), frozen);
+    }
+    Arc::make_mut(&mut restored.lock().expect("lock").mission_admissions).clear();
     assert!(
         request(&restored, &log, "POST", "/v1/missions", body)
             .await

@@ -260,7 +260,7 @@ async fn public_attestation_challenge_and_evidence_survive_replay_and_restore() 
             router,
         ),
         orchestrator: MissionOrchestrator::new(),
-        mission_admissions: BTreeMap::new(),
+        mission_admissions: Default::default(),
         memory_imports: BTreeMap::new(),
         memory_preparation: Default::default(),
         memory_use: Default::default(),

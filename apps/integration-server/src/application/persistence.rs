@@ -162,7 +162,7 @@ mod checkpoint_serialization_tests {
             hazards: application::hazards::HazardState::default(),
             federation: application::federation::FederationState::default(),
             runtime_revisions: BTreeMap::new(),
-            mission_admissions: BTreeMap::new(),
+            mission_admissions: Default::default(),
             memory_preparation: application::memory_preparation::MemoryPreparationState::default(),
             memory_use: application::memory_use::MemoryUseState::default(),
             memory_handoffs: BTreeMap::new(),
@@ -200,7 +200,7 @@ mod checkpoint_serialization_tests {
                 .event_sink()
                 .replication_profile()
                 .map(str::to_string),
-            mission_admissions: controller.mission_admissions.clone(),
+            mission_admissions: (*controller.mission_admissions).clone(),
             memory_preparation: controller.memory_preparation.clone(),
             memory_use: controller.memory_use.clone(),
             memory_handoffs: controller.memory_handoffs.clone(),

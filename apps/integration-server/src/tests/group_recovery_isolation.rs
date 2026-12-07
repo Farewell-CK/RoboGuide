@@ -86,7 +86,7 @@ fn restore_and_register(fixture: &Fixture) {
         )
         .unwrap(),
         orchestrator: MissionOrchestrator::restore_json(&saved.orchestration_json).unwrap(),
-        mission_admissions: saved.mission_admissions,
+        mission_admissions: saved.mission_admissions.into(),
         memory_imports: saved.memory_imports,
         memory_preparation: saved.memory_preparation,
         memory_use: saved.memory_use,

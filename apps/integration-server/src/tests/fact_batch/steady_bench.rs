@@ -35,7 +35,7 @@ fn seed(f: &Fixture) {
                 &mut events,
             )
             .unwrap();
-        c.mission_admissions.insert(
+        Arc::make_mut(&mut c.mission_admissions).insert(
             name,
             controller_http::MissionAdmission::new(id.clone(), group.clone(), body.as_bytes(), now),
         );

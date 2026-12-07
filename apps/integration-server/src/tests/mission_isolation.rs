@@ -21,7 +21,7 @@ fn fixture(log: &state::SqliteEventLog) -> ControllerState {
     let mut controller = ControllerState {
         published_deployments: Default::default(),
         federation: Default::default(),
-        mission_admissions: BTreeMap::new(),
+        mission_admissions: Default::default(),
         memory_imports: BTreeMap::new(),
         memory_preparation: Default::default(),
         memory_use: Default::default(),
@@ -463,7 +463,7 @@ fn held_terminal_fact_is_retained_without_release_or_execute_replay() {
         )
         .unwrap(),
         orchestrator: MissionOrchestrator::restore_json(&saved.orchestration_json).unwrap(),
-        mission_admissions: saved.mission_admissions,
+        mission_admissions: saved.mission_admissions.into(),
         memory_imports: saved.memory_imports,
         memory_preparation: saved.memory_preparation,
         memory_use: saved.memory_use,
