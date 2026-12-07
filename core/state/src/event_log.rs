@@ -1064,19 +1064,17 @@ impl SqliteEventLog {
         } else {
             command.validate_checkpoint_parts(schema, event_sequence, &checkpoint_json)?;
         }
-        {
-            let mut clean = self
-                .batch_clean_state
-                .lock()
-                .map_err(|_| SqliteEventLogError::LockPoisoned)?;
-            if clean
-                .as_ref()
-                .is_some_and(|state| state.expected_changes != connection.total_changes())
-            {
-                *clean = None;
-            }
-        }
+        let before = connection.total_changes();
         let existed = authority_journal::existing(&connection, &command.command_id)?.is_some();
+        let verified_continuation = self
+            .batch_clean_state
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?
+            .as_ref()
+            .is_some_and(|state| state.expected_changes == before && state.continuation)
+            && !existed
+            && self.replicator.is_none()
+            && timer_transaction::has_no_triggers(&connection)?;
         authority_journal::insert(&connection, &command)?;
         if self.events_table == "controller_v3_events" {
             let prior: Option<String> = connection
@@ -1105,17 +1103,24 @@ impl SqliteEventLog {
             schema,
             checkpoint_json.into_owned(),
             event_sequence,
+            verified_continuation,
         )?;
         {
-            let is_chain_delta =
-                previous.as_ref().is_some_and(|prev| prev.chain) && candidate.write_stats.delta;
             let mut clean = self
                 .batch_clean_state
                 .lock()
                 .map_err(|_| SqliteEventLogError::LockPoisoned)?;
             if let Some(state) = clean.as_mut() {
+                let journal_rows = 1 + u64::from(self.events_table == "controller_v3_events");
+                let accounted = previous.as_ref().is_some_and(|prior| {
+                    prior.chain
+                        && candidate.chain
+                        && prior.snapshot.schema == schema
+                        && before.checked_add(journal_rows + prior.continuation_changes(&candidate))
+                            == Some(connection.total_changes())
+                });
+                state.continuation &= state.expected_changes == before && !existed && accounted;
                 state.expected_changes = connection.total_changes();
-                state.delta_only &= is_chain_delta && !existed;
                 state.wrote_checkpoint = true;
             }
         }
@@ -1328,7 +1333,7 @@ impl SqliteEventLog {
             Some(timer_transaction::BatchCleanState {
                 expected_changes: start_witness.changes,
                 start: start_witness,
-                delta_only: true,
+                continuation: true,
                 wrote_checkpoint: false,
             })
         } else {
@@ -1447,7 +1452,7 @@ impl SqliteEventLog {
         let sql_witness = timer_transaction::SqlWitness::observe(&connection)?;
         let preserve_verified = clean.is_some_and(|state| {
             state.wrote_checkpoint
-                && state.delta_only
+                && state.continuation
                 && state.start.same_metadata_as(&sql_witness)
                 && state.expected_changes.checked_add(rev_changed as u64)
                     == Some(sql_witness.changes)

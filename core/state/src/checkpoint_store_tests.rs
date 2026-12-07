@@ -147,6 +147,7 @@ fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
         "checkpoint/v1",
         &first,
         0,
+        false,
     )
     .unwrap();
     assert!(!warm_plain.chain && warm_plain.digest.is_empty() && warm_plain.base_digest.is_empty());
@@ -157,6 +158,7 @@ fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
         "checkpoint/v1",
         &next,
         0,
+        false,
     )
     .unwrap();
     tx.commit().unwrap();
@@ -179,6 +181,7 @@ fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
         "checkpoint/v1",
         &snapshot(2),
         0,
+        false,
     )
     .err()
     .expect("chain append with empty cached digest must fail");

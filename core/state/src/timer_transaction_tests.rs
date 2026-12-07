@@ -769,3 +769,94 @@ fn savepoint_rollback_duplicate_command_and_binding_digest_guards() {
         "replaying older command_id onto a newer journal head must not preserve verified witness"
     );
 }
+
+/// A sparse rollover keeps the old baseline bytes, the old reader's bounds and the latest journal.
+#[test]
+fn sparse_rollover_reconstructs_with_original_codec_and_preserves_verified_witness() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sparse.sqlite3");
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let baseline = "immutable-证据".repeat(4096);
+    let initial = format!("{baseline}:0");
+    log.begin_batch().unwrap();
+    save(&log, "initial", &initial);
+    log.readiness().unwrap();
+    let reads = observe_authority_reads(&log);
+    for revision in 1..=65 {
+        let target = format!("{baseline}:{revision}");
+        log.begin_batch().unwrap();
+        save(&log, &format!("command-{revision}"), &target);
+        assert!(log.checkpoint_write_stats().unwrap().delta);
+        let before = reads[0].load(Relaxed);
+        log.readiness().unwrap();
+        assert_eq!(before, reads[0].load(Relaxed));
+        if revision == 33 || revision == 65 {
+            assert_eq!(
+                SqliteEventLog::read_checkpoint(&path)
+                    .unwrap()
+                    .unwrap()
+                    .checkpoint_json,
+                target
+            );
+            let sql = Connection::open(&path).unwrap();
+            assert_eq!(
+                sql.query_row(
+                    "SELECT checkpoint_json FROM controller_checkpoint",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+                initial
+            );
+            assert_eq!(
+                sql.query_row(
+                    "SELECT count(*) FROM controller_checkpoint_deltas",
+                    [],
+                    |row| row.get::<_, u64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+    drop(log);
+    let reopened = SqliteEventLog::open(&path).unwrap();
+    reopened.readiness().unwrap();
+    assert_eq!(reopened.control_command_count().unwrap(), 66);
+}
+
+/// A full rewrite retains verification only when its original trigger-free statements are accounted.
+#[test]
+fn full_compaction_preserves_clean_witness_and_checks_trigger_modified_bytes() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for trigger in [None, Some(""), Some("TEMP ")] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("full.sqlite3");
+        let log = SqliteEventLog::open_with_checkpoint_policy(
+            &path,
+            CheckpointStoragePolicy::Incremental,
+        )
+        .unwrap();
+        log.begin_batch().unwrap();
+        save(&log, "base", "initial");
+        if let Some(namespace) = trigger {
+            log.connection.lock().unwrap().execute_batch(&format!("CREATE {namespace}TRIGGER alter_full AFTER UPDATE ON controller_checkpoint BEGIN UPDATE controller_checkpoint SET checkpoint_json='damaged'; END")).unwrap();
+        }
+        log.readiness().unwrap();
+        let reads = observe_authority_reads(&log);
+        log.begin_batch().unwrap();
+        save(&log, "full", "different");
+        assert!(!log.checkpoint_write_stats().unwrap().delta);
+        let before = reads[0].load(Relaxed);
+        if trigger.is_some() {
+            assert!(log.readiness().is_err());
+            assert!(reads[0].load(Relaxed) > before);
+        } else {
+            log.readiness().unwrap();
+            assert_eq!(reads[0].load(Relaxed), before);
+        }
+    }
+}
