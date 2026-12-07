@@ -1875,10 +1875,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let scheduled = interval.tick().await;
-            if !timer_event_log
-                .write_status()
-                .is_ok_and(|status| status.write_enabled)
-            {
+            if !application::timer_writer_enabled(&timer_event_log) {
                 continue;
             }
             timer_diagnostics.timing(

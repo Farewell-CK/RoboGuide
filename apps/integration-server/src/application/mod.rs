@@ -335,3 +335,8 @@ mod journal_digest_tests {
         }
     }
 }
+
+/// Checks the original write availability latch before scheduling a timer turn.
+pub(crate) fn timer_writer_enabled(log: &state::SqliteEventLog) -> bool {
+    log.require_writes_enabled().is_ok()
+}

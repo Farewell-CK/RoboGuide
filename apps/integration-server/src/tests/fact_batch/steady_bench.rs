@@ -180,6 +180,8 @@ async fn steady_history_writer() {
     let mut timers = Vec::new();
     let mut timer_ms = 1000;
     stages.0.lock().unwrap().clear();
+    let initial_sequence = f.events.verified_checkpoint_event_sequence().unwrap();
+    let initial_commands = f.events.control_command_count().unwrap();
     let start = Instant::now();
     let cpu = cpu_ticks();
     for b in 1..=batches {
@@ -237,6 +239,7 @@ async fn steady_history_writer() {
         }
         if ms >= timer_ms {
             let timer = Instant::now();
+            assert!(application::timer_writer_enabled(&f.events));
             drive_application_timer(
                 &f.controller,
                 &f.events,
@@ -252,6 +255,9 @@ async fn steady_history_writer() {
     }
     let elapsed = start.elapsed().as_secs_f64();
     let cpu_pct = (cpu_ticks() - cpu) as f64 / hz / elapsed * 100.;
+    let event_count = f.events.verified_checkpoint_event_sequence().unwrap() - initial_sequence;
+    let saves = f.events.control_command_count().unwrap() - initial_commands;
+    println!("events={event_count} saves={saves} timers={}", timers.len());
     samples.sort_unstable();
     timers.sort_unstable();
     println!(
