@@ -780,8 +780,9 @@ impl SqliteEventLog {
             connection.query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |row| {
                 row.get(0)
             })?;
-        let checkpoint_sequence =
-            checkpoint_store::read(&connection)?.map_or(0, |stored| stored.snapshot.event_sequence);
+        let checkpoint_sequence = self
+            .verified_or_read_checkpoint(&connection)?
+            .map_or(0, |snapshot| snapshot.event_sequence);
         Ok(max_sequence.max(checkpoint_sequence))
     }
 

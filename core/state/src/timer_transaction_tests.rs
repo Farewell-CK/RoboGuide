@@ -686,6 +686,7 @@ fn verified_checkpoint_reads_detect_external_connection_tampering() {
     assert!(log.checkpoint_write_stats().unwrap().delta);
     let before = reads.each_ref().map(|c| c.load(Relaxed));
     assert_eq!(log.verified_checkpoint_event_sequence().unwrap(), 0);
+    assert_eq!(log.latest_sequence().unwrap(), 0);
     assert_eq!(log.load_checkpoint().unwrap().unwrap().checkpoint_json, s1);
     assert_eq!(reads.each_ref().map(|c| c.load(Relaxed)), before);
 
@@ -697,6 +698,7 @@ fn verified_checkpoint_reads_detect_external_connection_tampering() {
         )
         .unwrap();
     assert!(log.verified_checkpoint_event_sequence().is_err());
+    assert!(log.latest_sequence().is_err());
     assert!(log.load_checkpoint().is_err());
 }
 
