@@ -179,7 +179,7 @@ fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
         Some(&broken_chain),
         CheckpointStoragePolicy::Incremental,
         "checkpoint/v1",
-        &snapshot(2),
+        snapshot(2),
         0,
         false,
     )
