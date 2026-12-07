@@ -351,6 +351,37 @@ class ConditionalFailureTests(unittest.TestCase):
                 )
                 with self.assertRaises(Conflict):
                     store.distill_attempt_failure(changed, receipt, **profile)
+                for retry_receipt in (missing_door, {**receipt, "door_id": "invalid door"}):
+                    with self.subTest(retry_receipt=retry_receipt):
+                        replay = store.settle_delivery_workflow(
+                            request,
+                            {
+                                "handle": "retry-handle",
+                                "state": "FAILED",
+                                "refusal_receipt": retry_receipt,
+                            },
+                            **profile,
+                        )
+                        self.assertEqual(replay["handle"], result["handle"])
+                        self.assertEqual(replay["state"], "FAILED")
+                        self.assertEqual(replay["refusal_receipt"], receipt)
+                changed_route = dict(
+                    request,
+                    invocation={**request["invocation"], "parameters": {"route_id": "far_door"}},
+                )
+                for retry_request, retry_receipt in (
+                    (changed, missing_door),
+                    (changed_route, missing_door),
+                    (request, {**receipt, "door_id": "far_door"}),
+                    (changed_route, {**receipt, "door_id": "far_door"}),
+                ):
+                    with self.subTest(request=retry_request, receipt=retry_receipt):
+                        with self.assertRaises(Conflict):
+                            store.settle_delivery_workflow(
+                                retry_request,
+                                {"state": "FAILED", "refusal_receipt": retry_receipt},
+                                **profile,
+                            )
                 self.assertEqual(len(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"]), 1)
             finally:
                 store.close()
