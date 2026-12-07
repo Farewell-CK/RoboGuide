@@ -6,8 +6,13 @@ use integration::grpc::v0_4::{ExecutionPhase, NodeMessage, node_message::Message
 
 /// Declares a real completion deadline while retaining the compatibility execution-report contract.
 pub(super) fn plan(mission: &str, deadline: Option<u64>) -> domain::MissionPlan {
+    decode_mission_plan(&plan_body(mission, deadline).to_string()).unwrap()
+}
+
+/// Returns the same input document for benchmarks which vary the stored parameters.
+pub(super) fn plan_body(mission: &str, deadline: Option<u64>) -> serde_json::Value {
     let operation = serde_json::json!({"namespace":"compute", "name":"work", "version":"v1"});
-    decode_mission_plan(&serde_json::json!({
+    serde_json::json!({
         "schema_version":"roboguide.mission-plan/v0.6",
         "mission":{"id":mission, "objective":"bounded synthetic work"},
         "contexts":[{"id":"context", "roles":[{"id":"worker", "actor":"worker"}], "relations":[]}],
@@ -17,7 +22,7 @@ pub(super) fn plan(mission: &str, deadline: Option<u64>) -> domain::MissionPlan 
             "roles":[{"id":"worker", "actor":"worker", "capability":"compute", "contract":operation,
                 "context_role":"worker", "resource_scope":"task", "resources":[{"kind":"compute", "units":1}],
                 "execution":{"capability_contract":operation, "parameters":{}}}]}]
-    }).to_string()).unwrap()
+    })
 }
 
 /// Holds two actually scheduled Missions and their first physical attempts in an isolated database.

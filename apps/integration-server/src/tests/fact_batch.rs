@@ -11,6 +11,8 @@ use tokio_stream::wrappers::{TcpListenerStream, UnboundedReceiverStream};
 mod actor_takeover;
 mod reconnect_replay;
 mod registration_rejection;
+#[cfg(target_os = "linux")]
+mod steady_bench;
 mod writer_bench;
 
 /// One shared Controller receive clock, advanced explicitly by the deterministic fixture.
@@ -121,8 +123,20 @@ impl Fixture {
 
     /// Negotiates the requested number of independent sessions before sampling their facts.
     async fn with_peers(count: usize, registration: fn(usize) -> wire::NodeRegistration) -> Self {
+        Self::with_store(count, registration, |path| {
+            state::SqliteEventLog::open(path).unwrap()
+        })
+        .await
+    }
+
+    /// Selects the actual SQLite deployment format before connecting any fixture peers.
+    async fn with_store(
+        count: usize,
+        registration: fn(usize) -> wire::NodeRegistration,
+        open: impl FnOnce(&std::path::Path) -> state::SqliteEventLog,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let events = state::SqliteEventLog::open(directory.path().join("events.sqlite3")).unwrap();
+        let events = open(&directory.path().join("events.sqlite3"));
         let clock = Arc::new(TestClock(AtomicU64::new(1)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
