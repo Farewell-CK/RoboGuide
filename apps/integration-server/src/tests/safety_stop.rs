@@ -1104,6 +1104,9 @@ fn active_hazard_registry(fixture: &stop_recovery::Fixture) -> domain::DecisionP
 #[test]
 fn active_hazard_expiry_retains_original_watch_hold_and_stop_deadline() {
     let mut fixture = long_stop_fixture();
+    let before = server_checkpoint_json(&fixture.controller).unwrap();
+    application::hazards::monitor(&mut fixture.controller, domain::TimestampMs::new(5)).unwrap();
+    assert_eq!(server_checkpoint_json(&fixture.controller).unwrap(), before);
     let registry = active_hazard_registry(&fixture);
     fixture
         .controller
