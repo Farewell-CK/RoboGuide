@@ -167,14 +167,14 @@ fn drive_application_timer_synchronous(
                 now.as_millis(),
                 verifier_feed.is_some()
             );
-            let command = control_command_journal_entry(
+            let command = control_command_journal_entry_for_state(
                 format!("application-timer:{event_sequence}:{}", now.as_millis()),
                 Some("integration.application-timer".to_string()),
-                input.as_bytes(),
-                &checkpoint,
+                sha256_prefixed(input.as_bytes()),
+                &candidate,
                 event_sequence,
-            );
-            event_log.save_checkpoint_with_class(
+            )?;
+            event_log.save_checkpoint_with_class_binding_digest(
                 SERVER_CHECKPOINT_SCHEMA,
                 &checkpoint,
                 command,

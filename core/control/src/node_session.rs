@@ -141,6 +141,28 @@ impl ControlPlane {
         }
     }
 
+    /// Returns whether `accept_session_liveness` could possibly mutate this ControlPlane.
+    pub fn session_liveness_pending(&self, evidence: &NodeSessionLivenessEvidence) -> bool {
+        self.node_sessions.get(&evidence.node_id).is_some_and(|session| {
+            !session.fenced
+                && session.session_id == evidence.session_id
+                && session.lease_id == evidence.lease_id
+                && evidence.last_sequence > session.accepted_sequence
+        })
+    }
+
+    /// Returns whether `accept_session_reported_health` could possibly mutate this ControlPlane.
+    pub fn session_health_pending(&self, evidence: &NodeSessionLivenessEvidence) -> bool {
+        evidence.reported_health.is_some()
+            && self.node_sessions.get(&evidence.node_id).is_some_and(|session| {
+                !session.fenced
+                    && session.session_id == evidence.session_id
+                    && session.lease_id == evidence.lease_id
+                    && session.accepted_sequence == evidence.last_sequence
+                    && evidence.last_sequence > session.accepted_health_sequence
+            })
+    }
+
     /// Renews live liveness and records the first admitted interval of each real session.
     pub fn accept_session_liveness<
         S: SharedNodeStateReader + SharedNodeStateWriter,

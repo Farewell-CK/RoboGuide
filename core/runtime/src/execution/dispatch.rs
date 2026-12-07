@@ -100,6 +100,16 @@ impl RuntimeExecutionManager {
         }
     }
 
+    /// Returns whether any Execute intent has not yet been durably delivered.
+    pub fn has_pending_dispatch_intents(&self) -> bool {
+        self.dispatch_outbox.values().any(|intent| {
+            !intent.delivered
+                && !self.cancellation_intents.contains(&intent.execution_id)
+                && self.execution_status(&intent.execution_id)
+                    == Some(ExecutionStatus::Dispatched)
+        })
+    }
+
     /// Returns all Execute intents that have not yet been durably delivered.
     pub fn pending_dispatch_intents(&self) -> Vec<DispatchIntent> {
         self.dispatch_outbox

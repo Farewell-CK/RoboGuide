@@ -61,7 +61,9 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         correlation_id: &CorrelationId,
     ) -> Result<Vec<NodeId>, IntegrationRuntimeError> {
         self.refresh_node_evidence(now, correlation_id)?;
-        self.runtime.refresh_peer_channel_deadlines(now);
+        if self.runtime.needs_peer_channel_deadline_refresh(now) {
+            self.runtime.refresh_peer_channel_deadlines(now);
+        }
         if self.restored_recovery_pending {
             self.restored_recovery_pending = false;
             for attempt in self.runtime.attempt_history() {
@@ -206,7 +208,9 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             .map_err(|error| IntegrationRuntimeError::Protocol(error.to_string()))?;
         // The evidence reducer uses its original receive time. Queued evidence must not undo
         // the current-time expiry fence established before ingress, including exact replays.
-        self.runtime.refresh_peer_channel_deadlines(decision_at);
+        if self.runtime.needs_peer_channel_deadline_refresh(decision_at) {
+            self.runtime.refresh_peer_channel_deadlines(decision_at);
+        }
         self.events.append(
             received_at,
             correlation_id,

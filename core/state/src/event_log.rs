@@ -357,6 +357,8 @@ pub struct SqliteEventLog {
     batch_start_number: Arc<Mutex<Option<u64>>>,
     /// Same actual SQLite connection's write count immediately after the original BEGIN IMMEDIATE.
     batch_start_changes: Arc<Mutex<Option<u64>>>,
+    /// Per-batch trigger-free clean-delta continuation tracker for incremental checkpoints.
+    batch_clean_state: Arc<Mutex<Option<timer_transaction::BatchCleanState>>>,
     /// Actual connection write/data-version witness from the last complete checkpoint Commit only.
     committed_sql_witness: Arc<Mutex<Option<timer_transaction::CommittedSqlWitness>>>,
     /// Last durable write failure observed by the EventSink boundary.
@@ -670,6 +672,7 @@ impl SqliteEventLog {
             next_event_number: Arc::new(Mutex::new(next_event_number)),
             batch_start_number: Arc::new(Mutex::new(None)),
             batch_start_changes: Arc::new(Mutex::new(None)),
+            batch_clean_state: Arc::new(Mutex::new(None)),
             committed_sql_witness: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
         })
@@ -792,6 +795,44 @@ impl SqliteEventLog {
         ))
     }
 
+    /// Returns the verified committed checkpoint snapshot using the current SQL witness when valid,
+    /// falling back to a full SQLite chain reconstruction and journal validation otherwise.
+    pub(super) fn verified_or_read_checkpoint(
+        &self,
+        connection: &Connection,
+    ) -> Result<Option<Arc<PersistedCheckpoint>>, SqliteEventLogError> {
+        let observed = timer_transaction::SqlWitness::observe(connection)?;
+        let verified_match = self
+            .committed_sql_witness
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?
+            .as_ref()
+            .is_some_and(|w| w.is_verified() && w.sql == observed);
+        if verified_match {
+            return Ok(self
+                .checkpoint_cache
+                .lock()
+                .map_err(|_| SqliteEventLogError::LockPoisoned)?
+                .as_ref()
+                .map(|stored| Arc::clone(&stored.snapshot)));
+        }
+        let checkpoint = checkpoint_store::read(connection)?.map(|stored| stored.snapshot);
+        authority_journal::validate(connection, checkpoint.as_deref())?;
+        Ok(checkpoint)
+    }
+
+    /// Returns the verified committed checkpoint's event sequence without cloning its JSON payload.
+    pub fn verified_checkpoint_event_sequence(&self) -> Result<u64, SqliteEventLogError> {
+        self.ensure_no_open_batch()?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+        Ok(self
+            .verified_or_read_checkpoint(&connection)?
+            .map_or(0, |snapshot| snapshot.event_sequence))
+    }
+
     /// Loads the last committed controller projection checkpoint, if present.
     pub fn load_checkpoint(&self) -> Result<Option<PersistedCheckpoint>, SqliteEventLogError> {
         self.ensure_no_open_batch()?;
@@ -799,10 +840,9 @@ impl SqliteEventLog {
             .connection
             .lock()
             .map_err(|_| SqliteEventLogError::LockPoisoned)?;
-        let checkpoint =
-            checkpoint_store::read(&connection)?.map(|stored| (*stored.snapshot).clone());
-        authority_journal::validate(&connection, checkpoint.as_ref())?;
-        Ok(checkpoint)
+        Ok(self
+            .verified_or_read_checkpoint(&connection)?
+            .map(|snapshot| (*snapshot).clone()))
     }
 
     /// Reconstructs an existing checkpoint through a readonly connection without changing the database.
@@ -899,6 +939,25 @@ impl SqliteEventLog {
             checkpoint_json,
             command,
             class,
+            false,
+        ))
+    }
+
+    /// Binds `command.resulting_state_digest` directly from `checkpoint_json` once before persisting.
+    pub fn save_checkpoint_with_class_binding_digest(
+        &self,
+        schema: &str,
+        checkpoint_json: &str,
+        command: ControlCommandJournalEntry,
+        class: CommandJournalClass,
+    ) -> Result<(), SqliteEventLogError> {
+        self.require_writes_enabled()?;
+        self.observe_write_result(self.save_checkpoint_command_inner(
+            schema,
+            checkpoint_json,
+            command,
+            class,
+            true,
         ))
     }
 
@@ -909,6 +968,7 @@ impl SqliteEventLog {
         checkpoint_json: &str,
         mut command: ControlCommandJournalEntry,
         class: CommandJournalClass,
+        derive_state_digest: bool,
     ) -> Result<(), SqliteEventLogError> {
         let batch_start = self
             .batch_start_number
@@ -966,11 +1026,24 @@ impl SqliteEventLog {
             .as_ref()
             .and_then(|port| port.controller_epoch())
             .or_else(|| Some("standalone".into()));
-        command.validate_checkpoint(&PersistedCheckpoint {
-            event_sequence,
-            schema: schema.into(),
-            checkpoint_json: checkpoint_json.into(),
-        })?;
+        if derive_state_digest {
+            command.resulting_state_digest =
+                ControlCommandJournalEntry::state_digest_for_bytes(checkpoint_json.as_bytes());
+        } else {
+            command.validate_checkpoint_parts(schema, event_sequence, checkpoint_json)?;
+        }
+        {
+            let mut clean = self
+                .batch_clean_state
+                .lock()
+                .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+            if clean
+                .as_ref()
+                .is_some_and(|state| state.expected_changes != connection.total_changes())
+            {
+                *clean = None;
+            }
+        }
         let existed = authority_journal::existing(&connection, &command.command_id)?.is_some();
         authority_journal::insert(&connection, &command)?;
         if self.events_table == "controller_v3_events" {
@@ -1001,6 +1074,19 @@ impl SqliteEventLog {
             checkpoint_json,
             event_sequence,
         )?;
+        {
+            let is_chain_delta =
+                previous.as_ref().is_some_and(|prev| prev.chain) && candidate.write_stats.delta;
+            let mut clean = self
+                .batch_clean_state
+                .lock()
+                .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+            if let Some(state) = clean.as_mut() {
+                state.expected_changes = connection.total_changes();
+                state.delta_only &= is_chain_delta;
+                state.wrote_checkpoint = true;
+            }
+        }
         self.diagnostics.value(
             ports::DiagnosticKind::Other,
             ports::DiagnosticStage::CheckpointWriteBytes,
@@ -1199,6 +1285,27 @@ impl SqliteEventLog {
             .lock()
             .map_err(|_| SqliteEventLogError::LockPoisoned)?;
         connection.execute_batch("BEGIN IMMEDIATE")?;
+        let start_witness = timer_transaction::SqlWitness::observe(&connection)?;
+        let started_from_verified = self
+            .committed_sql_witness
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?
+            .as_ref()
+            .is_some_and(|w| w.is_verified() && w.sql == start_witness);
+        let clean = if started_from_verified && timer_transaction::has_no_triggers(&connection)? {
+            Some(timer_transaction::BatchCleanState {
+                expected_changes: start_witness.changes,
+                start: start_witness,
+                delta_only: true,
+                wrote_checkpoint: false,
+            })
+        } else {
+            None
+        };
+        *self
+            .batch_clean_state
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)? = clean;
         *self
             .batch_start_changes
             .lock()
@@ -1291,10 +1398,28 @@ impl SqliteEventLog {
                     .map_err(SqliteEventLogError::Replication)?;
             }
         }
+        let mut clean = self
+            .batch_clean_state
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?
+            .take();
+        if clean
+            .as_ref()
+            .is_some_and(|state| state.expected_changes != connection.total_changes())
+        {
+            clean = None;
+        }
         let authority_revision = authority_journal::revision(&connection)?;
-        connection.execute("INSERT INTO event_log_metadata(key,value) VALUES ('journal_committed_revision',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [authority_revision.to_string()])?;
+        let rev_changed = connection.execute("INSERT INTO event_log_metadata(key,value) VALUES ('journal_committed_revision',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [authority_revision.to_string()])?;
         // Sample before releasing the actual SQLite writer, so a later foreign Commit cannot be adopted.
         let sql_witness = timer_transaction::SqlWitness::observe(&connection)?;
+        let preserve_verified = clean.is_some_and(|state| {
+            state.wrote_checkpoint
+                && state.delta_only
+                && state.start.same_metadata_as(&sql_witness)
+                && state.expected_changes.checked_add(rev_changed as u64)
+                    == Some(sql_witness.changes)
+        }) && timer_transaction::has_no_triggers(&connection)?;
         connection.execute_batch("COMMIT")?;
         *self
             .committed_authority_revision
@@ -1317,8 +1442,13 @@ impl SqliteEventLog {
         *self
             .committed_sql_witness
             .lock()
-            .map_err(|_| SqliteEventLogError::LockPoisoned)? =
-            complete_checkpoint.then(|| sql_witness.into());
+            .map_err(|_| SqliteEventLogError::LockPoisoned)? = complete_checkpoint.then(|| {
+            if preserve_verified {
+                timer_transaction::CommittedSqlWitness::verified(sql_witness)
+            } else {
+                sql_witness.into()
+            }
+        });
         *batch_start = None;
         *self
             .batch_start_changes
@@ -1348,6 +1478,10 @@ impl SqliteEventLog {
             .lock()
             .map_err(|_| SqliteEventLogError::LockPoisoned)? = None;
         *batch_start = None;
+        *self
+            .batch_clean_state
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)? = None;
         *self
             .batch_start_changes
             .lock()
@@ -1758,9 +1892,31 @@ impl SqliteEventLog {
             Ok(())
         };
         if batch_start.is_some() {
+            let track_clean = {
+                let mut clean = self
+                    .batch_clean_state
+                    .lock()
+                    .map_err(|_| "batch clean lock is poisoned".to_string())?;
+                if clean
+                    .as_ref()
+                    .is_some_and(|state| state.expected_changes != connection.total_changes())
+                {
+                    *clean = None;
+                }
+                clean.is_some()
+            };
             insert(&connection).map_err(|error| error.to_string())?;
             update_catalog(&connection)?;
             update_counter(&connection).map_err(|error| error.to_string())?;
+            if track_clean {
+                let mut clean = self
+                    .batch_clean_state
+                    .lock()
+                    .map_err(|_| "batch clean lock is poisoned".to_string())?;
+                if let Some(state) = clean.as_mut() {
+                    state.expected_changes = connection.total_changes();
+                }
+            }
             Ok(())
         } else {
             let transaction = connection

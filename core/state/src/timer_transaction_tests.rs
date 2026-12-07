@@ -547,3 +547,124 @@ fn actual_prior_auxiliary_and_external_sql_changes_cannot_borrow_an_old_checkpoi
             .unwrap()
     );
 }
+
+
+/// Clean incremental delta continuations keep the verified witness; triggers and unaccounted SQL still force full rereads.
+#[test]
+fn incremental_clean_deltas_keep_verified_witness_and_triggers_force_reread() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("inc-witness.sqlite3");
+    let mut log = SqliteEventLog::open_with_checkpoint_policy(
+        &path,
+        CheckpointStoragePolicy::Incremental,
+    )
+    .unwrap();
+    let pad = "a".repeat(32 * 1024);
+    let snap = |n: u64| format!(r#"{{"pad":"{pad}","rev":{n}}}"#);
+
+    let s0 = snap(0);
+    log.begin_batch().unwrap();
+    save(&log, "baseline-0", &s0);
+    let reads = observe_authority_reads(&log);
+    log.readiness().unwrap();
+    let after_baseline = reads.each_ref().map(|c| c.load(Relaxed));
+    assert!(after_baseline.into_iter().all(|c| c > 0));
+
+    // Clean incremental deltas (including appended events) stay verified without re-reading the baseline chain.
+    for n in 1..=4 {
+        let raw = snap(n);
+        log.begin_batch().unwrap();
+        log.append(
+            TimestampMs::new(100 + n),
+            &CorrelationId::new(format!("inc-{n}")).unwrap(),
+            None,
+            EventPayload::MissionSchedulingPriorityChanged {
+                mission_id: domain::MissionId::new("inc-mission").unwrap(),
+                priority: n as u8,
+            },
+        );
+        assert!(log.take_error().unwrap().is_none());
+        save(&log, &format!("delta-{n}"), &raw);
+        assert!(log.checkpoint_write_stats().unwrap().delta);
+        let before_probe = reads.each_ref().map(|c| c.load(Relaxed));
+        log.readiness().unwrap();
+        log.begin_batch().unwrap();
+        assert!(
+            log.rollback_unchanged_internal_batch("timer-unit/v1", &raw)
+                .unwrap()
+        );
+        assert_eq!(reads.each_ref().map(|c| c.load(Relaxed)), before_probe);
+    }
+    assert_eq!(reads[0].load(Relaxed), after_baseline[0]);
+
+    // An unaccounted SQL write inside an open delta batch must force re-verification.
+    let s5 = snap(5);
+    log.begin_batch().unwrap();
+    log.connection
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO event_log_metadata(key,value) VALUES ('unaccounted-in-batch','1')",
+            [],
+        )
+        .unwrap();
+    save(&log, "delta-5", &s5);
+    log.readiness().unwrap();
+    let after_unaccounted = reads.each_ref().map(|c| c.load(Relaxed));
+    assert!(
+        after_unaccounted
+            .iter()
+            .zip(after_baseline)
+            .all(|(now, before)| *now > before)
+    );
+
+    // A trigger corrupting controller_checkpoint_deltas must never inherit a verified witness.
+    log.connection
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER corrupt_delta AFTER INSERT ON controller_checkpoint_deltas \
+             BEGIN UPDATE controller_checkpoint_deltas SET delta_json='{}' WHERE revision = NEW.revision; END",
+        )
+        .unwrap();
+    let s6 = snap(6);
+    log.begin_batch().unwrap();
+    save(&log, "delta-6", &s6);
+    assert!(log.readiness().is_err());
+    log.begin_batch().unwrap();
+    assert!(
+        log.rollback_unchanged_internal_batch("timer-unit/v1", &s6)
+            .is_err()
+    );
+    log.rollback_batch().unwrap();
+}
+
+/// A TEMP trigger on incremental delta tables also invalidates the clean continuation proof.
+#[test]
+fn temp_trigger_on_incremental_delta_is_caught_by_verify() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("inc-temp-trigger.sqlite3");
+    let log = SqliteEventLog::open_with_checkpoint_policy(
+        &path,
+        CheckpointStoragePolicy::Incremental,
+    )
+    .unwrap();
+    let pad = "b".repeat(32 * 1024);
+    let s0 = format!(r#"{{"pad":"{pad}","rev":0}}"#);
+    let s1 = format!(r#"{{"pad":"{pad}","rev":1}}"#);
+    log.begin_batch().unwrap();
+    save(&log, "base", &s0);
+    log.readiness().unwrap();
+    log.connection
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER corrupt_temp_delta AFTER INSERT ON controller_checkpoint_deltas \
+             BEGIN UPDATE controller_checkpoint_deltas SET delta_json='{}' WHERE revision = NEW.revision; END",
+        )
+        .unwrap();
+    log.begin_batch().unwrap();
+    save(&log, "delta-temp", &s1);
+    assert!(log.readiness().is_err());
+}

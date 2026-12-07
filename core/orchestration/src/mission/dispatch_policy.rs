@@ -213,16 +213,31 @@ impl MissionOrchestrator {
                 .into_iter()
                 .map(|task| task.task_id().clone())
                 .collect::<BTreeSet<_>>();
-            let execution = self.executions.get_mut(&mission).expect("known Mission");
-            let accepted_at = execution.accepted_at();
-            let policy = &mut execution.dispatch_policy;
-            policy.waiting.retain(|task, _| ready_ids.contains(task));
+            let needs_waiting_update = {
+                let execution = self.executions.get(&mission).expect("known Mission");
+                execution
+                    .dispatch_policy
+                    .waiting
+                    .keys()
+                    .any(|task| !ready_ids.contains(task))
+                    || ready_ids
+                        .iter()
+                        .any(|task_id| !execution.dispatch_policy.waiting.contains_key(task_id))
+            };
+            if needs_waiting_update {
+                let execution = self.executions.get_mut(&mission).expect("known Mission");
+                let policy = &mut execution.dispatch_policy;
+                policy.waiting.retain(|task, _| ready_ids.contains(task));
+                for task_id in &ready_ids {
+                    policy.waiting.entry(task_id.clone()).or_insert(ordinal);
+                }
+            }
             if ready_ids.is_empty() {
                 continue;
             }
-            for task_id in &ready_ids {
-                policy.waiting.entry(task_id.clone()).or_insert(ordinal);
-            }
+            let execution = self.executions.get(&mission).expect("known Mission");
+            let accepted_at = execution.accepted_at();
+            let policy = &execution.dispatch_policy;
             for (plan_order, planned) in execution.plan.task_graph().tasks().iter().enumerate() {
                 let requirement = planned.requirement();
                 let task = requirement.task_ref();

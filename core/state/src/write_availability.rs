@@ -141,9 +141,7 @@ impl SqliteEventLog {
             generation: availability.generation,
             write_enabled: availability.failure.is_none(),
             failure: availability.failure.clone(),
-            checkpoint_identity: checkpoint
-                .as_ref()
-                .map(|value| checkpoint_identity(&value.snapshot)),
+            checkpoint_identity: checkpoint.as_ref().map(|value| value.identity()),
             checkpoint_event_sequence: checkpoint
                 .as_ref()
                 .map(|value| value.snapshot.event_sequence),

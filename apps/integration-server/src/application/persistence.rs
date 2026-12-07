@@ -32,10 +32,10 @@ pub(crate) fn open_controller_event_log(
     Ok(state::SqliteEventLog::open_controller_with_checkpoint_policy(event_path, policy, format)?)
 }
 
-/// Borrowed write view of `ServerCheckpoint`. Keep field order and omission rules byte-identical;
-/// the restore-side type remains owned so a restored process cannot depend on the input buffer.
+/// Borrowed prefix fields of `ServerCheckpoint` before `integration_json`.
+/// Keep exact field order and omission rules byte-identical to `ServerCheckpoint`.
 #[derive(Serialize)]
-struct CheckpointView<'a> {
+struct CheckpointHeadView<'a> {
     /// Optional deployment authority, omitted on legacy deployments.
     #[serde(skip_serializing_if = "Option::is_none")]
     published_deployments: Option<&'a application::deployment_management::PublishedDeployments>,
@@ -62,10 +62,11 @@ struct CheckpointView<'a> {
     safety_stops: &'a BTreeMap<String, application::safety_stop::SafetyStopPurpose>,
     /// Server wrapper version.
     schema: &'a str,
-    /// Encoded Integration authority, retained as a JSON string on wire.
-    integration_json: &'a str,
-    /// Encoded Mission authority, retained as a JSON string on wire.
-    orchestration_json: &'a str,
+}
+
+/// Borrowed suffix fields of `ServerCheckpoint` after `orchestration_json`.
+#[derive(Serialize)]
+struct CheckpointTailView<'a> {
     /// Independently recorded verdict identities.
     verifier_seen: &'a BTreeSet<(String, String, String)>,
     /// Source identity pinned for verifier restore.
@@ -76,33 +77,44 @@ struct CheckpointView<'a> {
 pub(crate) fn server_checkpoint_json(
     controller: &ControllerState,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let integration_json = controller
-        .bridge
-        .checkpoint_json_for_schema(INTEGRATION_CHECKPOINT_SCHEMA)
-        .map_err(|error| format!("integration checkpoint failure: {error}"))?;
-    let orchestration_json = controller
+    let orchestration_escaped = controller
         .orchestrator
-        .checkpoint_json()
-        .map_err(|error| format!("orchestration checkpoint failure: {error}"))?;
-    serde_json::to_string(&CheckpointView {
+        .checkpoint_json_escaped_raw()
+        .map_err(|error| format!("orchestration checkpoint failure: {error}"))?
+        .get();
+    let head = serde_json::to_string(&CheckpointHeadView {
         published_deployments: controller.published_deployments.as_ref(),
+        hazards: &controller.hazards,
         federation: &controller.federation,
+        runtime_revisions: &controller.runtime_revisions,
         replication_profile: controller.bridge.event_sink().replication_profile(),
         mission_admissions: &controller.mission_admissions,
-        memory_imports: &controller.memory_imports,
         memory_preparation: &controller.memory_preparation,
         memory_use: &controller.memory_use,
         memory_handoffs: &controller.memory_handoffs,
-        runtime_revisions: &controller.runtime_revisions,
-        hazards: &controller.hazards,
+        memory_imports: &controller.memory_imports,
         safety_stops: &controller.safety_stops,
         schema: SERVER_CHECKPOINT_SCHEMA,
-        integration_json: &integration_json,
-        orchestration_json: &orchestration_json,
+    })
+    .map_err(|error| format!("controller checkpoint wrapper failure: {error}"))?;
+    let tail = serde_json::to_string(&CheckpointTailView {
         verifier_seen: &controller.verifier_seen,
         verifier_source_digest: controller.verifier_source_digest.as_deref(),
     })
-    .map_err(|error| format!("controller checkpoint wrapper failure: {error}").into())
+    .map_err(|error| format!("controller checkpoint wrapper failure: {error}"))?;
+    debug_assert!(head.ends_with('}') && tail.starts_with('{'));
+    let mut out = String::with_capacity(head.len() + orchestration_escaped.len() + tail.len() + 64);
+    out.push_str(&head[..head.len() - 1]);
+    out.push_str(r#","integration_json":"#);
+    controller
+        .bridge
+        .write_checkpoint_json_escaped(INTEGRATION_CHECKPOINT_SCHEMA, &mut out)
+        .map_err(|error| format!("integration checkpoint failure: {error}"))?;
+    out.push_str(r#","orchestration_json":"#);
+    out.push_str(orchestration_escaped);
+    out.push(',');
+    out.push_str(&tail[1..]);
+    Ok(out)
 }
 
 /// Rejects cluster history under standalone/different profiles and legacy wrappers hiding quorum authority.

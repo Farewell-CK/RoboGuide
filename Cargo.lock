@@ -2337,6 +2337,7 @@ dependencies = [
  "domain",
  "libc",
  "ports",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

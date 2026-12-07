@@ -3,7 +3,6 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::collections::BTreeMap;
 
 /// Downgrade fence in the historical baseline table, including zero-event revisions.
@@ -58,9 +57,20 @@ pub(super) struct StoredCheckpoint {
     /// Total retained encoded delta bytes.
     delta_bytes: usize,
     /// Whether the historical row already carries the chain downgrade fence.
-    chain: bool,
+    pub(super) chain: bool,
     /// Last successful write observation, never an acceptance decision.
     pub(super) write_stats: CheckpointWriteStats,
+    /// Lazy cached `checkpoint_identity(&self.snapshot)` to avoid re-hashing 4.5 MB on every status probe.
+    identity_cache: Arc<std::sync::OnceLock<String>>,
+}
+
+impl StoredCheckpoint {
+    /// Returns the exact immutable `checkpoint_identity(&self.snapshot)`, computing it at most once.
+    pub(super) fn identity(&self) -> String {
+        self.identity_cache
+            .get_or_init(|| checkpoint_identity(&self.snapshot))
+            .clone()
+    }
 }
 
 /// Compact storage head binding one full baseline and its exact current result.
@@ -134,17 +144,28 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), SqliteEventLogEr
     Ok(())
 }
 
+/// Encodes a 32-byte SHA-256 digest as lowercase hexadecimal.
+fn hex_digest(digest: ring::digest::Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in digest.as_ref() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Computes a length-delimited digest of all checkpoint chain identity fields and exact bytes.
 fn digest(schema: &str, sequence: u64, revision: u64, bytes: &[u8]) -> String {
-    let mut hash = Sha256::new();
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(CHAIN_SCHEMA.as_bytes());
-    hash.update((schema.len() as u64).to_le_bytes());
+    hash.update(&(schema.len() as u64).to_le_bytes());
     hash.update(schema.as_bytes());
-    hash.update(sequence.to_le_bytes());
-    hash.update(revision.to_le_bytes());
-    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(&sequence.to_le_bytes());
+    hash.update(&revision.to_le_bytes());
+    hash.update(&(bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
-    format!("{:x}", hash.finalize())
+    hex_digest(hash.finish())
 }
 
 /// Rejects unbounded snapshots or an application schema trying to impersonate the storage codec.
@@ -270,6 +291,7 @@ pub(super) fn read(
             delta_bytes: 0,
             chain: false,
             write_stats: CheckpointWriteStats::default(),
+            identity_cache: Arc::new(std::sync::OnceLock::new()),
         }));
     }
     let head =
@@ -355,6 +377,7 @@ pub(super) fn read(
         delta_bytes: retained_bytes,
         chain: true,
         write_stats: CheckpointWriteStats::default(),
+        identity_cache: Arc::new(std::sync::OnceLock::new()),
     }))
 }
 
@@ -468,6 +491,7 @@ pub(super) fn write(
                 encoded_bytes: encoded.len() as u64,
                 delta: true,
             },
+            identity_cache: Arc::new(std::sync::OnceLock::new()),
         });
     }
     connection.execute("INSERT INTO controller_checkpoint(singleton, event_sequence, schema, checkpoint_json)
@@ -504,6 +528,7 @@ pub(super) fn write(
             encoded_bytes: json.len() as u64,
             delta: false,
         },
+        identity_cache: Arc::new(std::sync::OnceLock::new()),
     })
 }
 
@@ -534,19 +559,39 @@ fn flush_literal(pieces: &mut Vec<Piece>, pending: &mut Vec<u8>) {
     }
 }
 
+/// Counts common prefix bytes using 64-byte word chunks before a byte tail.
+fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
+    let mut n = 0;
+    let max = left.len().min(right.len());
+    while n + 64 <= max && left[n..n + 64] == right[n..n + 64] {
+        n += 64;
+    }
+    while n < max && left[n] == right[n] {
+        n += 1;
+    }
+    n
+}
+
+/// Counts common suffix bytes using 64-byte word chunks before a byte tail.
+fn common_suffix_len(left: &[u8], right: &[u8]) -> usize {
+    let mut n = 0;
+    let max = left.len().min(right.len());
+    while n + 64 <= max
+        && left[left.len() - n - 64..left.len() - n]
+            == right[right.len() - n - 64..right.len() - n]
+    {
+        n += 64;
+    }
+    while n < max && left[left.len() - 1 - n] == right[right.len() - 1 - n] {
+        n += 1;
+    }
+    n
+}
+
 /// Builds a deterministic linear scan with at most four exact comparisons per fingerprint bucket.
 fn encode_delta(previous: &[u8], target: &[u8]) -> Result<String, SqliteEventLogError> {
-    let prefix = previous
-        .iter()
-        .zip(target)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let suffix = previous[prefix..]
-        .iter()
-        .rev()
-        .zip(target[prefix..].iter().rev())
-        .take_while(|(left, right)| left == right)
-        .count();
+    let prefix = common_prefix_len(previous, target);
+    let suffix = common_suffix_len(&previous[prefix..], &target[prefix..]);
     let middle = &target[prefix..target.len() - suffix];
     let mut index: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (number, bytes) in previous[prefix..previous.len() - suffix]

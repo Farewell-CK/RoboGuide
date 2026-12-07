@@ -131,15 +131,39 @@ impl ControlCommandJournalEntry {
         &self,
         checkpoint: &PersistedCheckpoint,
     ) -> Result<(), SqliteEventLogError> {
+        self.validate_checkpoint_parts(
+            &checkpoint.schema,
+            checkpoint.event_sequence,
+            &checkpoint.checkpoint_json,
+        )
+    }
+
+    /// Computes the canonical `sha256:<hex>` digest of raw checkpoint bytes.
+    pub(crate) fn state_digest_for_bytes(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+        let mut out = String::with_capacity(7 + 64);
+        out.push_str("sha256:");
+        for &b in digest.as_ref() {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    /// Confirms exact authority bytes and codec without cloning the checkpoint buffer.
+    pub(crate) fn validate_checkpoint_parts(
+        &self,
+        schema: &str,
+        event_sequence: u64,
+        checkpoint_json: &str,
+    ) -> Result<(), SqliteEventLogError> {
         if self.command_id.trim().is_empty()
             || self.input_digest.trim().is_empty()
-            || self.checkpoint_schema != checkpoint.schema
-            || self.checkpoint_event_sequence != checkpoint.event_sequence
+            || self.checkpoint_schema != schema
+            || self.checkpoint_event_sequence != event_sequence
             || self.resulting_state_digest
-                != format!(
-                    "sha256:{:x}",
-                    Sha256::digest(checkpoint.checkpoint_json.as_bytes())
-                )
+                != Self::state_digest_for_bytes(checkpoint_json.as_bytes())
         {
             return Err(SqliteEventLogError::Codec(
                 "Control journal does not match the complete checkpoint".into(),

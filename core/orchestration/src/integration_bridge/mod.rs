@@ -285,7 +285,7 @@ pub struct IntegrationRuntimeBridge<E: Clone> {
     /// Optional observation-only sink, absent from all authority checkpoints.
     diagnostics: ports::DiagnosticHandle,
     /// Existing Control authority for node leases and registration.
-    control: ControlPlane,
+    control: CachedControl,
     /// Shared Node State updated by remote facts.
     state: InMemorySharedNodeState,
     /// Source-aware State records kept separate from typed authority projections.
@@ -303,11 +303,255 @@ pub struct IntegrationRuntimeBridge<E: Clone> {
     /// Shared heartbeat and Control Node lease policy selected by the application.
     node_lease_policy: NodeLeasePolicy,
     /// Runtime-owned live execution registry and sole execution checkpoint authority.
-    runtime: RuntimeExecutionManager,
+    runtime: CachedRuntime,
     /// Canonical Runtime transitions awaiting application/orchestration consumption.
     runtime_events: VecDeque<ExecutionEvent>,
     /// Whether restored Unknown attempts still need one application-visible recovery transition.
     restored_recovery_pending: bool,
+}
+
+/// Returns the JSON-escaped inner characters of `raw` without surrounding quotes.
+fn escape_json_inner(raw: &str) -> Result<String, IntegrationRuntimeError> {
+    let quoted = serde_json::to_string(raw)
+        .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+    Ok(quoted[1..quoted.len() - 1].to_string())
+}
+
+/// Copy-on-write Control authority whose durable checkpoint cache survives lease/session-only updates.
+#[derive(Debug, Clone)]
+struct CachedControl {
+    /// Shared Control authority; durable-state mutations invalidate via DerefMut.
+    inner: std::sync::Arc<ControlPlane>,
+    /// Exact serialized ControlCheckpoint JSON and its pre-escaped inner representation.
+    checkpoint_cache:
+        std::sync::Arc<std::sync::OnceLock<(Box<serde_json::value::RawValue>, String)>>,
+}
+
+impl CachedControl {
+    /// Wraps one ControlPlane with an empty lazy checkpoint cache.
+    fn new(control: ControlPlane) -> Self {
+        Self {
+            inner: std::sync::Arc::new(control),
+            checkpoint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Populates or borrows `(raw_json, escaped_inner)` for `ControlPlane::checkpoint()`.
+    fn cached_entry(
+        &self,
+    ) -> Result<&(Box<serde_json::value::RawValue>, String), IntegrationRuntimeError> {
+        if let Some(cached) = self.checkpoint_cache.get() {
+            return Ok(cached);
+        }
+        let encoded = serde_json::to_string(&self.inner.checkpoint())
+            .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+        let escaped = escape_json_inner(&encoded)?;
+        let raw = serde_json::value::RawValue::from_string(encoded)
+            .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+        let _ = self.checkpoint_cache.set((raw, escaped));
+        Ok(self
+            .checkpoint_cache
+            .get()
+            .expect("cached control checkpoint initialized"))
+    }
+
+    /// Borrows exact pre-serialized ControlCheckpoint JSON.
+    fn checkpoint_raw(&self) -> Result<&serde_json::value::RawValue, IntegrationRuntimeError> {
+        Ok(self.cached_entry()?.0.as_ref())
+    }
+
+    /// Borrows pre-escaped inner JSON bytes of ControlCheckpoint.
+    fn checkpoint_escaped_inner(&self) -> Result<&str, IntegrationRuntimeError> {
+        Ok(self.cached_entry()?.1.as_str())
+    }
+
+    /// Lease/session-only helper: skips cloning on no-op and does not alter `ControlCheckpoint`.
+    fn accept_session_liveness<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+        &mut self,
+        state: &mut S,
+        evidence: &domain::NodeSessionLivenessEvidence,
+        decision_at: TimestampMs,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<bool, control::ControlError> {
+        if !self.inner.session_liveness_pending(evidence) {
+            return Ok(false);
+        }
+        std::sync::Arc::make_mut(&mut self.inner).accept_session_liveness(
+            state,
+            evidence,
+            decision_at,
+            correlation_id,
+            events,
+        )
+    }
+
+    /// Lease/session-only helper: skips cloning on no-op and does not alter `ControlCheckpoint`.
+    fn accept_session_reported_health<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+        &mut self,
+        state: &mut S,
+        evidence: &domain::NodeSessionLivenessEvidence,
+        decision_at: TimestampMs,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<bool, control::ControlError> {
+        if !self.inner.session_health_pending(evidence) {
+            return Ok(false);
+        }
+        std::sync::Arc::make_mut(&mut self.inner).accept_session_reported_health(
+            state,
+            evidence,
+            decision_at,
+            correlation_id,
+            events,
+        )
+    }
+
+    /// Lease/session-only helper: does not alter any field serialized in `ControlCheckpoint`.
+    #[allow(clippy::too_many_arguments)]
+    fn accept_received_heartbeat<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+        &mut self,
+        state: &mut S,
+        heartbeat: domain::NodeHeartbeat,
+        wire_sequence: u64,
+        received_at: TimestampMs,
+        decision_at: TimestampMs,
+        lease_duration_ms: u64,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<(), control::ControlError> {
+        std::sync::Arc::make_mut(&mut self.inner).accept_received_heartbeat(
+            state,
+            heartbeat,
+            wire_sequence,
+            received_at,
+            decision_at,
+            lease_duration_ms,
+            correlation_id,
+            events,
+        )
+    }
+
+    /// Lease/session-only helper: skips cloning when no reachable lease is expired and preserves `ControlCheckpoint`.
+    fn expire_leases<S: ports::SharedNodeStateReader + ports::SharedNodeStateWriter, E: EventSink>(
+        &mut self,
+        state: &mut S,
+        now: TimestampMs,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<Vec<NodeId>, control::ControlError> {
+        if !self.inner.has_expired_leases(state, now) {
+            return Ok(Vec::new());
+        }
+        std::sync::Arc::make_mut(&mut self.inner).expire_leases(state, now, correlation_id, events)
+    }
+}
+
+impl std::ops::Deref for CachedControl {
+    type Target = ControlPlane;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for CachedControl {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.checkpoint_cache = std::sync::Arc::new(std::sync::OnceLock::new());
+        std::sync::Arc::make_mut(&mut self.inner)
+    }
+}
+
+/// Copy-on-write Runtime projection whose cached checkpoint JSON resets on any mutation.
+#[derive(Debug, Clone)]
+struct CachedRuntime {
+    /// Shared live Runtime authority; mutated exclusively via DerefMut.
+    inner: std::sync::Arc<RuntimeExecutionManager>,
+    /// Exact serialized RuntimeExecutionCheckpoint JSON and its pre-escaped inner representation.
+    checkpoint_cache:
+        std::sync::Arc<std::sync::OnceLock<(Box<serde_json::value::RawValue>, String)>>,
+}
+
+impl CachedRuntime {
+    /// Wraps one RuntimeExecutionManager with an empty lazy checkpoint cache.
+    fn new(runtime: RuntimeExecutionManager) -> Self {
+        Self {
+            inner: std::sync::Arc::new(runtime),
+            checkpoint_cache: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Populates or borrows `(raw_json, escaped_inner)` for `RuntimeExecutionManager::checkpoint()`.
+    fn cached_entry(
+        &self,
+    ) -> Result<&(Box<serde_json::value::RawValue>, String), IntegrationRuntimeError> {
+        if let Some(cached) = self.checkpoint_cache.get() {
+            return Ok(cached);
+        }
+        let encoded = serde_json::to_string(&self.inner.checkpoint())
+            .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+        let escaped = escape_json_inner(&encoded)?;
+        let raw = serde_json::value::RawValue::from_string(encoded)
+            .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+        let _ = self.checkpoint_cache.set((raw, escaped));
+        Ok(self
+            .checkpoint_cache
+            .get()
+            .expect("cached runtime checkpoint initialized"))
+    }
+
+    /// Returns borrowed pre-serialized Runtime checkpoint JSON for byte-identical embedding.
+    fn checkpoint_raw(&self) -> Result<&serde_json::value::RawValue, IntegrationRuntimeError> {
+        Ok(self.cached_entry()?.0.as_ref())
+    }
+
+    /// Borrows pre-escaped inner JSON bytes of RuntimeExecutionCheckpoint.
+    fn checkpoint_escaped_inner(&self) -> Result<&str, IntegrationRuntimeError> {
+        Ok(self.cached_entry()?.1.as_str())
+    }
+}
+
+impl std::ops::Deref for CachedRuntime {
+    type Target = RuntimeExecutionManager;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for CachedRuntime {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.checkpoint_cache = std::sync::Arc::new(std::sync::OnceLock::new());
+        std::sync::Arc::make_mut(&mut self.inner)
+    }
+}
+
+/// Borrowed write view of `ControllerCheckpoint` with exact field order and zero-copy Control/Runtime JSON.
+#[derive(serde::Serialize)]
+struct ControllerCheckpointView<'a, Record = StateRecord> {
+    /// Exact schema marker validated before any state is restored.
+    schema: &'a str,
+    /// Control-owned commitments, bindings, and Group lifecycle.
+    control: &'a serde_json::value::RawValue,
+    /// Shared reported node facts; health receive times persist while liveness is rebased on restore.
+    nodes: Vec<domain::NodeStateSnapshot>,
+    /// Independently attributed State channels, preserving their original receive times.
+    state_records: Vec<Record>,
+    /// Independently attributed Task satisfaction evidence, preserving source and receive times.
+    task_satisfaction: Vec<domain::TaskSatisfactionEvidence>,
+    /// Runtime-owned live execution contexts and continuity state.
+    runtime: &'a serde_json::value::RawValue,
+}
+
+/// Dynamic middle fields of `ControllerCheckpoint` serialized between cached `control` and `runtime`.
+#[derive(serde::Serialize)]
+struct ControllerCheckpointDynamicFields<Record = StateRecord> {
+    /// Shared reported node facts.
+    nodes: Vec<domain::NodeStateSnapshot>,
+    /// Independently attributed State channels.
+    state_records: Vec<Record>,
+    /// Independently attributed Task satisfaction evidence.
+    task_satisfaction: Vec<domain::TaskSatisfactionEvidence>,
 }
 
 /// Complete durable projection required to reconstruct the controller process.
