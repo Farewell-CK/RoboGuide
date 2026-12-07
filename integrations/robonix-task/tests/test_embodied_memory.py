@@ -254,5 +254,73 @@ class EmbodiedMemoryStoreTests(unittest.TestCase):
                 store.close()
 
 
+class ConditionalFailureTests(unittest.TestCase):
+    """Exercise terminal-only distillation and stable bindings over restart."""
+
+    def test_distillation_and_cold_replay(self) -> None:
+        """Only a matched measured terminal refusal creates one durable failure episode."""
+        from robonix_task.embodied_memory import SCOPED_FAILURE_PROVIDER_ID
+
+        request = {
+            "attempt_id": "attempt-1",
+            "invocation": {
+                "mission_id": "mission",
+                "task_id": "task",
+                "operation": "object.relocate@v1",
+                "parameters": {"route_id": "near_door"},
+            },
+        }
+        receipt = dict(
+            attempt_id="attempt-1",
+            door_id="near_door",
+            refusal="LOADED_CRATE_REFUSED",
+            crate_welded=True,
+            stop_span_seconds=4,
+            robot_speed_mps=0.001,
+            stop_displacement_m=0.001,
+            unix_ns=555000000,
+        )
+        profile = dict(
+            scene_id="warehouse",
+            world_digest="sha256:" + "0" * 64,
+            robot_kind="wheeled",
+            region_id="pickup",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EmbodiedMemoryStore(Path(tmp), "a")
+            try:
+                for field, invalid in [
+                    ("crate_welded", False),
+                    ("robot_speed_mps", float("nan")),
+                    ("stop_span_seconds", 1),
+                ]:
+                    with self.assertRaises(ValueError):
+                        store.distill_attempt_failure(
+                            request, {**receipt, field: invalid}, **profile
+                        )
+                self.assertEqual(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"], [])
+                result = store.settle_delivery_workflow(
+                    request, {"state": "FAILED", "refusal_receipt": receipt}, **profile
+                )
+                self.assertEqual(result["state"], "FAILED")
+            finally:
+                store.close()
+            store = EmbodiedMemoryStore(Path(tmp), "a")
+            try:
+                self.assertEqual(
+                    store.distill_attempt_failure(request, receipt, **profile)["detail"],
+                    "idempotent replay",
+                )
+                self.assertEqual(store.status(result["handle"])["state"], "FAILED")
+                changed = dict(
+                    request, invocation={**request["invocation"], "task_id": "another-task"}
+                )
+                with self.assertRaises(Conflict):
+                    store.distill_attempt_failure(changed, receipt, **profile)
+                self.assertEqual(len(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"]), 1)
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

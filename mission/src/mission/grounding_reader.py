@@ -6,19 +6,21 @@ import hashlib
 import http.client
 import json
 import math
+import re
 import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from email.message import Message
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from mission.embodied_evidence import (
     EMBODIED_MEMORY_CONTENT_SCHEMAS,
+    FAILURE_EPISODE_V2_SCHEMA,
     MAX_EMBODIED_MEMORY_BYTES,
     MAX_SCENE_TOPOLOGY_BYTES,
     PASSAGE_STATE_SCHEMA,
@@ -222,6 +224,22 @@ class UrllibGroundingJsonTransport:
         return cast(bytes, raw)
 
 
+@dataclass(slots=True)
+class GroundingCaptureMetrics:
+    """Per-capture transport measurements, outside the frozen evidence document."""
+
+    request_id: str = ""
+    catalog_requests: int = 0
+    catalog_latency_ms: float = 0
+    body_requests: int = 0
+    body_bytes: int = 0
+    memory_retrieval_latency_ms: float = 0
+    body_latency_ms: float = 0
+    state_requests: int = 0
+    total_capture_latency_ms: float = 0
+    excluded_candidates_count: int = 0
+
+
 class HttpMissionGroundingReader:
     """Build a fail-soft snapshot from World State and Global Memory catalog metadata."""
 
@@ -245,6 +263,8 @@ class HttpMissionGroundingReader:
         content_transport: GroundingContentTransport | None = None,
         scene_topology_path: Path | None = None,
         memory_query_limit: int | None = None,
+        admitted_memory_providers: frozenset[str] | None = None,
+        expected_world_digest: str | None = None,
     ) -> None:
         """Bind fixed origins and positive evidence budgets without accepting query injection."""
         self._controller_endpoint = _endpoint(controller_endpoint, "Controller")
@@ -272,6 +292,13 @@ class HttpMissionGroundingReader:
             raise GroundingReadError("grounding memory_query_limit must be between 1 and 512")
         self._admitted_memory_content_schemas = admitted_memory_content_schemas
         self._scene_topology_path = scene_topology_path
+        if expected_world_digest is not None and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", expected_world_digest
+        ):
+            raise GroundingReadError("invalid grounding expected world digest")
+        self._expected_world_digest = expected_world_digest
+        self._admitted_memory_providers = admitted_memory_providers
+        self._last_metrics = GroundingCaptureMetrics()
         self._memory_query_limit = memory_query_limit
         self._content_transport = content_transport or (
             self._transport if isinstance(self._transport, UrllibGroundingJsonTransport) else None
@@ -296,6 +323,22 @@ class HttpMissionGroundingReader:
                 sorted(admitted_memory_content_schemas)
             )
 
+        if admitted_memory_providers is not None or expected_world_digest is not None:
+            policy = [
+                sorted(admitted_memory_providers)
+                if admitted_memory_providers is not None
+                else None,
+                expected_world_digest,
+            ]
+            self._selection_policy_ref += (
+                "#isolation=" + hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+            )
+
+    @property
+    def last_metrics(self) -> GroundingCaptureMetrics:
+        """Return a detached copy of the latest completed capture measurements."""
+        return replace(self._last_metrics)
+
     def capture(
         self,
         request_id: str,
@@ -303,10 +346,14 @@ class HttpMissionGroundingReader:
         captured_at_ms: int,
     ) -> GroundingContextSnapshot:
         """Capture independent State and Memory reads while retaining partial-failure gaps."""
+        started = time.perf_counter_ns()
+        metrics = GroundingCaptureMetrics(request_id=request_id)
         gaps = _GroundingGapCollector(self._max_gaps)
         scene_topology = self._read_scene_topology(gaps)
-        state, state_read_clock = self._read_state(gaps)
-        memory = self._read_memory(gaps, dialogue=dialogue, scene_topology=scene_topology)
+        state, state_read_clock = self._read_state(gaps, metrics)
+        memory_started = time.perf_counter_ns()
+        memory = self._read_memory(gaps, metrics, dialogue=dialogue, scene_topology=scene_topology)
+        metrics.memory_retrieval_latency_ms = (time.perf_counter_ns() - memory_started) / 1e6
         semantic_evidence = self._read_semantic_evidence(gaps)
         planning_world_evidence = self._read_planning_world_evidence(gaps)
         entity_planning = None
@@ -320,7 +367,7 @@ class HttpMissionGroundingReader:
                     f"required entity planning evidence unavailable: {error}"
                 ) from error
         state = _physical_state_before_freeze(state, state_read_clock, gaps)
-        return self._bounded_snapshot(
+        snapshot = self._bounded_snapshot(
             entity_planning=entity_planning,
             scene_topology=scene_topology,
             request_id=request_id,
@@ -332,6 +379,10 @@ class HttpMissionGroundingReader:
             semantic_evidence=semantic_evidence,
             planning_world_evidence=planning_world_evidence,
         )
+
+        metrics.total_capture_latency_ms = (time.perf_counter_ns() - started) / 1e6
+        self._last_metrics = metrics
+        return snapshot
 
     def _read_scene_topology(self, gaps: _GroundingGapCollector) -> SceneTopologyEvidence | None:
         """Read optional deployment scene topology without allowing query-time path overrides."""
@@ -406,13 +457,13 @@ class HttpMissionGroundingReader:
             return None
 
     def _read_state(
-        self, gaps: _GroundingGapCollector
+        self, gaps: _GroundingGapCollector, metrics: GroundingCaptureMetrics
     ) -> tuple[tuple[StateGroundingEvidence, ...], tuple[JSONValue, int] | None]:
         """Read only World records and preserve the Controller's freshness assessment."""
         path = "/v1/state/records?" + urllib.parse.urlencode({"object_class": "world"})
         started_ns = time.monotonic_ns()
         try:
-            response = self._get_json(f"{self._controller_endpoint}{path}")
+            response = self._get_json(f"{self._controller_endpoint}{path}", metrics)
             if response.get("schema") != "roboguide.state-query/v0.1":
                 raise GroundingReadError("unsupported State query schema")
             records = _array(response, "records")
@@ -448,8 +499,12 @@ class HttpMissionGroundingReader:
         return tuple(evidence), (response.get("observed_at_ms"), started_ns)
 
     def _read_memory_content(
-        self, item: MemoryGroundingEvidence, gaps: _GroundingGapCollector
-    ) -> MemoryGroundingEvidence:
+        self,
+        item: MemoryGroundingEvidence,
+        gaps: _GroundingGapCollector,
+        metrics: GroundingCaptureMetrics,
+        topology: SceneTopologyEvidence | None,
+    ) -> MemoryGroundingEvidence | None:
         """Read admitted JSON content bytes, verify SHA-256, and retain metadata on failure."""
         if item.payload_schema not in self._admitted_memory_content_schemas:
             return item
@@ -478,9 +533,15 @@ class HttpMissionGroundingReader:
                 or not 0 < size <= max_bytes
             ):
                 raise GroundingReadError("Memory Artifact identity or byte bound is invalid")
-            raw = self._content_transport.get_bytes(
-                self._artifact_endpoint + "/v1/artifacts/" + digest[7:], self._timeout_seconds
-            )
+            start = time.perf_counter_ns()
+            metrics.body_requests += 1
+            try:
+                raw = self._content_transport.get_bytes(
+                    self._artifact_endpoint + "/v1/artifacts/" + digest[7:], self._timeout_seconds
+                )
+                metrics.body_bytes += len(raw)
+            finally:
+                metrics.body_latency_ms += (time.perf_counter_ns() - start) / 1e6
             if len(raw) != size or "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
                 raise GroundingReadError("Memory Artifact bytes differ from manifest")
             decoded: object = json.loads(raw.decode("utf-8"))
@@ -504,12 +565,33 @@ class HttpMissionGroundingReader:
             updated = item.to_json()
             updated.pop("evidence_id")
             updated.update(content=content, content_status=target_status.value)
-            return replace(
+            verified = replace(
                 item,
                 content=content,
                 content_status=target_status,
                 evidence_id=evidence_id("memory", updated),
             )
+            if item.payload_schema == FAILURE_EPISODE_V2_SCHEMA:
+                reason = None
+                if self._scene_topology_path is not None and topology is None:
+                    reason = "scene_unavailable"
+                elif topology is not None and content["scene_id"] != topology.scene_id:
+                    reason = "scene_mismatch"
+                elif (
+                    self._expected_world_digest is not None
+                    and content.get("world_digest") is not None
+                    and content.get("world_digest") != self._expected_world_digest
+                ):
+                    reason = "world_digest_mismatch"
+                if reason:
+                    gaps.add(
+                        "memory_candidate_excluded",
+                        "memory-isolation",
+                        f"{item.memory_id}@{item.revision_id}: {reason}",
+                    )
+                    metrics.excluded_candidates_count += 1
+                    return None
+            return verified
         except (
             GroundingReadError,
             GroundingContextError,
@@ -524,6 +606,7 @@ class HttpMissionGroundingReader:
     def _read_memory(
         self,
         gaps: _GroundingGapCollector,
+        metrics: GroundingCaptureMetrics,
         *,
         dialogue: tuple[DialogueTurn, ...] = (),
         scene_topology: SceneTopologyEvidence | None = None,
@@ -533,7 +616,7 @@ class HttpMissionGroundingReader:
         if self._memory_query_limit is not None:
             url += "?" + urllib.parse.urlencode({"limit": self._memory_query_limit})
         try:
-            response = self._get_json(url)
+            response = self._get_json(url, metrics)
             if response.get("schema") != "roboguide.memory-catalog/v0.1":
                 raise GroundingReadError("unsupported Memory catalog schema")
             manifests = _array(response, "memories")
@@ -543,6 +626,31 @@ class HttpMissionGroundingReader:
         evidence: list[MemoryGroundingEvidence] = []
         for index, raw in enumerate(manifests):
             try:
+                manifest = _object(raw, "Memory candidate")
+                selector = _object(manifest.get("selector"), "selector")
+                scope = _object(manifest.get("scope"), "scope")
+                reason = None
+                if scope.get("kind") != "global":
+                    reason = "scope_not_global"
+                elif manifest.get("visibility") != "exchangeable" and (
+                    manifest.get("visibility") != "discoverable"
+                    or self._admitted_memory_providers is not None
+                    or _text(manifest, "payload_schema") in self._admitted_memory_content_schemas
+                ):
+                    reason = "visibility_not_exchangeable"
+                elif (
+                    self._admitted_memory_providers is not None
+                    and _text(manifest, "provider_id") not in self._admitted_memory_providers
+                ):
+                    reason = "provider_not_admitted"
+                if reason:
+                    gaps.add(
+                        "memory_candidate_excluded",
+                        "memory-isolation",
+                        f"{selector.get('memory_id')}@{selector.get('revision_id')}: {reason}",
+                    )
+                    metrics.excluded_candidates_count += 1
+                    continue
                 item = _memory_evidence(raw)
             except (GroundingContextError, KeyError) as error:
                 gaps.add(
@@ -581,18 +689,33 @@ class HttpMissionGroundingReader:
                 "memory-catalog",
                 f"retained at most {self._max_memory_evidence} Global Memory manifests",
             )
-        resolved = [self._read_memory_content(item, gaps) for item in evidence]
+        resolved = [
+            result
+            for item in evidence
+            if (result := self._read_memory_content(item, gaps, metrics, scene_topology))
+            is not None
+        ]
         resolved.sort(key=lambda item: item.evidence_id)
         return tuple(resolved)
 
-    def _get_json(self, url: str) -> JSONObject:
+    def _get_json(self, url: str, metrics: GroundingCaptureMetrics | None = None) -> JSONObject:
         """Retry only transient acquisition failures before preserving one final source gap."""
         failure: GroundingAcquisitionError | None = None
         for _attempt in range(self._max_acquisition_attempts):
+            start = time.perf_counter_ns()
+            catalog = url.startswith(self._artifact_endpoint + "/v1/memories")
+            if metrics is not None:
+                if catalog:
+                    metrics.catalog_requests += 1
+                else:
+                    metrics.state_requests += 1
             try:
                 return self._transport.get_json(url, self._timeout_seconds)
             except GroundingAcquisitionError as error:
                 failure = error
+            finally:
+                if metrics is not None and catalog:
+                    metrics.catalog_latency_ms += (time.perf_counter_ns() - start) / 1e6
         if failure is None:  # pragma: no cover - constructor guarantees one or more attempts
             raise AssertionError("grounding acquisition attempts must be positive")
         raise GroundingAcquisitionError(

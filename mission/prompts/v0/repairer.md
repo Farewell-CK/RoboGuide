@@ -361,3 +361,8 @@ For object localization goals, check the most recent sighted region prior first 
 failure-episode priors report repeated failures for a robot kind or passage, prefer an unaffected
 admitted entity or alternative route.
 - If a plan failed validation or submission due to unnecessary Role `requirements.memory_prerequisites` for deliberation-time grounding priors, clear `requirements.memory_prerequisites` to `[]` while preserving the grounded task parameters.
+
+Apply active failure priors only to matching operations, passages, robot and cargo conditions.
+For matching loaded-access refusals, use an available alternate on the first trip.
+A SUPERSEDED_BY_FRESH_STATE entry cites a current, unconflicted clearance. Use the shortest
+eligible open route when that clearance covers the current load. Local execution retains safety.

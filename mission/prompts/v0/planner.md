@@ -361,3 +361,8 @@ For object localization goals, check the most recent sighted region prior first 
 failure-episode priors report repeated failures for a robot kind or passage, prefer an unaffected
 admitted entity or alternative route.
 - Deliberation-time grounding evidence (World State observations, passage states, scene topology, object sightings, and failure episodes) informs task selection, parameters, and waypoint ordering directly; keep Role `requirements.memory_prerequisites` empty (`[]`) unless the selected capability or operation explicitly requires importing a staged binary artifact on the executing Node.
+
+Apply active failure priors only to matching operations, passages, robot and cargo conditions.
+For matching loaded-access refusals, use an available alternate on the first trip.
+A SUPERSEDED_BY_FRESH_STATE entry cites a current, unconflicted clearance. Use the shortest
+eligible open route when that clearance covers the current load. Local execution retains safety.

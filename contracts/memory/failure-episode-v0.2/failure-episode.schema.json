@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roboguide.local/contracts/memory/failure-episode-v0.2/failure-episode.schema.json",
+  "title": "RoboGuide Embodied Failure Episode Memory v0.2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "memory_id",
+    "episode_id",
+    "region_id",
+    "operation_contract",
+    "executor_entity_id",
+    "robot_kind",
+    "failure_category",
+    "summary",
+    "source_mission_id",
+    "source_task_id",
+    "recorded_at_ms",
+    "scene_id",
+    "source_execution_id",
+    "motion_authorized",
+    "localization_verified"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "roboguide.memory.failure-episode/v0.2"
+    },
+    "memory_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "episode_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "region_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "passage_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "operation_contract": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "executor_entity_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "robot_kind": {
+      "enum": [
+        "quadruped",
+        "wheeled",
+        "drone",
+        "manipulator",
+        "other"
+      ]
+    },
+    "failure_category": {
+      "enum": [
+        "passage_blocked",
+        "localization_lost",
+        "terrain_slip",
+        "clearance_insufficient",
+        "timeout",
+        "access_refused",
+        "payload_constraint"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "source_mission_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "source_task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "recorded_at_ms": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "scene_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+    },
+    "source_execution_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "world_digest": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "applicable_conditions": {
+      "type": "object",
+      "maxProperties": 8,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]{1,128}$"
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "maxLength": 64
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "integer"
+          }
+        ]
+      }
+    },
+    "physical_stop_verified": {
+      "type": "boolean"
+    },
+    "motion_authorized": {
+      "const": false
+    },
+    "localization_verified": {
+      "const": false
+    }
+  }
+}

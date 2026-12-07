@@ -13,6 +13,10 @@ from mission.models import JSONObject, JSONValue
 PASSAGE_STATE_SCHEMA = "roboguide.world.passage-state/v0.1"
 OBJECT_SIGHTING_SCHEMA = "roboguide.memory.object-sighting/v0.1"
 FAILURE_EPISODE_SCHEMA = "roboguide.memory.failure-episode/v0.1"
+FAILURE_EPISODE_V2_SCHEMA = "roboguide.memory.failure-episode/v0.2"
+PASSAGE_CLEARANCE_REASONS = frozenset(
+    {"restriction_cleared", "active_inspection_open_all", "open_all_traffic"}
+)
 SCENE_TOPOLOGY_SCHEMA = "roboguide.world.scene-topology/v0.1"
 
 EMBODIED_MEMORY_CONTENT_SCHEMAS: frozenset[str] = frozenset(
@@ -20,6 +24,7 @@ EMBODIED_MEMORY_CONTENT_SCHEMAS: frozenset[str] = frozenset(
         PASSAGE_STATE_SCHEMA,
         OBJECT_SIGHTING_SCHEMA,
         FAILURE_EPISODE_SCHEMA,
+        FAILURE_EPISODE_V2_SCHEMA,
     }
 )
 
@@ -269,6 +274,31 @@ def validate_object_sighting(value: object, *, memory_id: str) -> JSONObject:
 
 def validate_failure_episode(value: object, *, memory_id: str) -> JSONObject:
     """Validate a `roboguide.memory.failure-episode/v0.1` Memory content payload."""
+    return _failure_episode(value, memory_id, scoped=False)
+
+
+def validate_failure_episode_v2(
+    value: object,
+    *,
+    memory_id: str,
+    manifest_mission_id: str | None = None,
+    manifest_task_id: str | None = None,
+    manifest_execution_id: str | None = None,
+) -> JSONObject:
+    """Validate the scoped failure and any independently supplied original identities."""
+    doc = _failure_episode(value, memory_id, scoped=True)
+    for key, expected in (
+        ("source_mission_id", manifest_mission_id),
+        ("source_task_id", manifest_task_id),
+        ("source_execution_id", manifest_execution_id),
+    ):
+        if expected is not None and doc[key] != expected:
+            raise EmbodiedEvidenceError(f"{key} differs from manifest")
+    return doc
+
+
+def _failure_episode(value: object, memory_id: str, *, scoped: bool) -> JSONObject:
+    """Validate shared fields and enforce the selected closed generation."""
     doc = _require_object(value, "failure episode")
     required = {
         "schema_version",
@@ -285,9 +315,46 @@ def validate_failure_episode(value: object, *, memory_id: str) -> JSONObject:
         "recorded_at_ms",
     }
     optional = {"passage_id"}
+    categories = {
+        "passage_blocked",
+        "localization_lost",
+        "terrain_slip",
+        "clearance_insufficient",
+        "timeout",
+    }
+    if scoped:
+        categories.update({"access_refused", "payload_constraint"})
+        required.update(
+            {"scene_id", "source_execution_id", "localization_verified", "motion_authorized"}
+        )
+        optional.update({"world_digest", "applicable_conditions", "physical_stop_verified"})
+        scene = _require_nonblank_text(doc.get("scene_id"), "scene_id")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", scene):
+            raise EmbodiedEvidenceError("invalid scene_id")
+        _require_nonblank_text(
+            doc.get("source_execution_id"), "source_execution_id", max_length=1024
+        )
+        _optional_digest(doc.get("world_digest"), "world_digest")
+        if (
+            doc.get("motion_authorized") is not False
+            or doc.get("localization_verified") is not False
+        ):
+            raise EmbodiedEvidenceError("failure does not grant authority")
+        if "physical_stop_verified" in doc and type(doc["physical_stop_verified"]) is not bool:
+            raise EmbodiedEvidenceError("invalid physical stop flag")
+        conditions = _require_object(doc.get("applicable_conditions", {}), "applicable_conditions")
+        if len(conditions) > 8:
+            raise EmbodiedEvidenceError("too many applicable conditions")
+        for key, scalar in conditions.items():
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", key):
+                raise EmbodiedEvidenceError("invalid condition key")
+            if type(scalar) not in (str, bool, int) or isinstance(scalar, str) and len(scalar) > 64:
+                raise EmbodiedEvidenceError("invalid condition value")
     if not required <= set(doc) <= (required | optional):
         raise EmbodiedEvidenceError("failure episode fields do not match schema v0.1")
-    if doc.get("schema_version") != FAILURE_EPISODE_SCHEMA:
+    if doc.get("schema_version") != (
+        FAILURE_EPISODE_V2_SCHEMA if scoped else FAILURE_EPISODE_SCHEMA
+    ):
         raise EmbodiedEvidenceError("unsupported failure episode schema_version")
     if _require_nonblank_text(doc.get("memory_id"), "memory_id") != memory_id:
         raise EmbodiedEvidenceError("failure episode memory_id differs from manifest")
@@ -296,7 +363,7 @@ def validate_failure_episode(value: object, *, memory_id: str) -> JSONObject:
     _optional_id(doc.get("passage_id"), "passage_id")
     _require_nonblank_text(doc.get("operation_contract"), "operation_contract")
     _require_id(doc.get("executor_entity_id"), "executor_entity_id")
-    if doc.get("robot_kind") not in {
+    if not isinstance(doc.get("robot_kind"), str) or doc.get("robot_kind") not in {
         "quadruped",
         "wheeled",
         "drone",
@@ -304,13 +371,10 @@ def validate_failure_episode(value: object, *, memory_id: str) -> JSONObject:
         "other",
     }:
         raise EmbodiedEvidenceError("unsupported failure episode robot_kind")
-    if doc.get("failure_category") not in {
-        "passage_blocked",
-        "localization_lost",
-        "terrain_slip",
-        "clearance_insufficient",
-        "timeout",
-    }:
+    if (
+        not isinstance(doc.get("failure_category"), str)
+        or doc["failure_category"] not in categories
+    ):
         raise EmbodiedEvidenceError("unsupported failure episode category")
     _require_nonblank_text(doc.get("summary"), "summary", max_length=256)
     _require_nonblank_text(doc.get("source_mission_id"), "source_mission_id")
@@ -337,6 +401,8 @@ def validate_embodied_memory_content(
                 "object sighting Memory requires semantic or experience kind"
             )
         return validate_object_sighting(value, memory_id=memory_id)
+    if payload_schema == FAILURE_EPISODE_V2_SCHEMA and kind == "experience":
+        return validate_failure_episode_v2(value, memory_id=memory_id)
     if payload_schema == FAILURE_EPISODE_SCHEMA:
         if kind != "experience":
             raise EmbodiedEvidenceError("failure episode Memory requires kind=experience")

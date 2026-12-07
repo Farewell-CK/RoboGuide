@@ -1,0 +1,109 @@
+{
+  "schema_version": "roboguide.capability-catalog/v0.3",
+  "capabilities": [
+    {
+      "contract": {
+        "namespace": "mobility",
+        "name": "navigate",
+        "version": "v1"
+      },
+      "description": "Navigate the robot sequentially to a named region or waypoint. RESOURCE REQUIREMENT (mandatory): every Role invoking this operation MUST set requirements.resources = [{\"kind\": \"compute\", \"units\": 1, \"allocation_mode\": \"divisible\", \"resource_class\": \"embodied.slots/v1\"}] and resource_scope = \"task\".",
+      "attributes": [
+        {
+          "name": "locomotion",
+          "type": "string",
+          "description": "Chassis locomotion class such as quadruped or wheeled."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "passage",
+        "name": "inspect",
+        "version": "v1"
+      },
+      "description": "Perform a bounded read-only observation of a named passage's open/closed status. RESOURCE REQUIREMENT (mandatory): every Role invoking this operation MUST set requirements.resources = [{\"kind\": \"compute\", \"units\": 1, \"allocation_mode\": \"divisible\", \"resource_class\": \"embodied.slots/v1\"}] and resource_scope = \"task\".",
+      "attributes": []
+    },
+    {
+      "contract": {
+        "namespace": "object",
+        "name": "relocate",
+        "version": "v1"
+      },
+      "description": "Deliver the welded crate to loading using exactly one named passage from scene topology. Use the assigned carrier. Resource requirement: every Role invoking this operation MUST set requirements.resources = [{\"kind\": \"compute\", \"units\": 1, \"allocation_mode\": \"divisible\", \"resource_class\": \"embodied.slots/v1\"}] and resource_scope = \"task\".",
+      "attributes": []
+    }
+  ],
+  "operations": [
+    {
+      "operation": {
+        "namespace": "mobility",
+        "name": "navigate",
+        "version": "v1"
+      },
+      "description": "Move the selected robot to one target `destination` region or waypoint. To follow a specific detour route from `scene_topology`, sequence one task per intermediate waypoint in `waypoints` using `depends_on`. RESOURCE REQUIREMENT (mandatory): every Role invoking this operation MUST set requirements.resources = [{\"kind\": \"compute\", \"units\": 1, \"allocation_mode\": \"divisible\", \"resource_class\": \"embodied.slots/v1\"}] and resource_scope = \"task\".",
+      "parameters": [
+        {
+          "name": "destination",
+          "type": "string",
+          "required": true,
+          "description": "Target region_id or waypoint identifier."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "mobility",
+          "name": "navigate",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "passage",
+        "name": "inspect",
+        "version": "v1"
+      },
+      "description": "Read-only check of whether `passage_id` is currently open, closed, or blocked. Records a fresh passage observation without assuming traversal. When a passage prior is Stale with volatile history or has conflicting Fresh observations, emit ONLY this inspection task in the current mission without chaining speculative navigation behind it. RESOURCE REQUIREMENT (mandatory): every Role invoking this operation MUST set requirements.resources = [{\"kind\": \"compute\", \"units\": 1, \"allocation_mode\": \"divisible\", \"resource_class\": \"embodied.slots/v1\"}] and resource_scope = \"task\".",
+      "parameters": [
+        {
+          "name": "passage_id",
+          "type": "string",
+          "required": true,
+          "description": "Canonical passage_id from scene_topology."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "passage",
+          "name": "inspect",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "object",
+        "name": "relocate",
+        "version": "v1"
+      },
+      "description": "Deliver the welded crate to loading using exactly one named passage from scene topology. Use the assigned carrier. Resource requirement: every Role invoking this operation MUST set requirements.resources = [{\"kind\": \"compute\", \"units\": 1, \"allocation_mode\": \"divisible\", \"resource_class\": \"embodied.slots/v1\"}] and resource_scope = \"task\".",
+      "parameters": [
+        {
+          "name": "route_id",
+          "type": "string",
+          "required": true,
+          "description": "near_door or far_door"
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "object",
+          "name": "relocate",
+          "version": "v1"
+        }
+      ]
+    }
+  ]
+}

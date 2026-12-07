@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import ssl
 import tomllib
 from collections.abc import Mapping
@@ -48,6 +49,8 @@ class MissionServiceSettings:
     execution_planning_evidence_required: bool
     max_request_bytes: int
     approval_policy: ApprovalPolicy
+    grounding_admitted_memory_providers: frozenset[str] | None = None
+    grounding_expected_world_digest: str | None = None
     grounding_memory_content_schemas: frozenset[str] = frozenset()
     entity_planning_enabled: bool = False
     controller_preflight_enabled: bool = False
@@ -200,7 +203,20 @@ def load_service_settings(
     connection_timeout = _optional_positive_number(service, "connection_timeout_seconds", 35.0)
     if connection_timeout > 900:
         raise MissionServiceConfigError("service.connection_timeout_seconds must be at most 900")
+    world_digest = (
+        _optional_text(service, "grounding_expected_world_digest", "")
+        if "grounding_expected_world_digest" in service
+        else None
+    )
+    if world_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", world_digest):
+        raise MissionServiceConfigError("invalid grounding_expected_world_digest")
     return MissionServiceSettings(
+        grounding_expected_world_digest=world_digest,
+        grounding_admitted_memory_providers=_optional_text_set(
+            service, "grounding_admitted_memory_providers"
+        )
+        if "grounding_admitted_memory_providers" in service
+        else None,
         listen_host=host,
         listen_port=port,
         state_db=(root / _text(service, "state_db")).resolve(),
