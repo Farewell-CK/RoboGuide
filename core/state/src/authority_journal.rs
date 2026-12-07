@@ -125,6 +125,77 @@ pub(super) fn validate(
     Ok(())
 }
 
+/// A process-local midstate bound to the original bytes in the containing immutable snapshot.
+pub(super) struct JournalPrefix {
+    /// Number of exact input bytes absorbed by this SHA-256 context.
+    length: usize,
+    /// Journal hash before appending the changing suffix and final SHA-256 padding.
+    context: ring::digest::Context,
+}
+
+impl JournalPrefix {
+    /// Reuses a SHA-256 midstate only after directly comparing the original and candidate bytes.
+    pub(super) fn bind(
+        previous: Option<&StoredCheckpoint>,
+        bytes: &[u8],
+    ) -> (String, Option<Arc<Self>>) {
+        const CHUNK: usize = 64 * 1024;
+        let Some(previous) = previous else {
+            return (
+                ControlCommandJournalEntry::state_digest_for_bytes(bytes),
+                None,
+            );
+        };
+        let length = previous
+            .snapshot
+            .checkpoint_json
+            .as_bytes()
+            .as_chunks::<CHUNK>()
+            .0
+            .iter()
+            .zip(bytes.as_chunks::<CHUNK>().0)
+            .take_while(|(left, right)| left == right)
+            .count()
+            * CHUNK;
+        if length == 0 {
+            return (
+                ControlCommandJournalEntry::state_digest_for_bytes(bytes),
+                None,
+            );
+        }
+        let cached = previous
+            .journal_prefix
+            .as_ref()
+            .filter(|prefix| prefix.length <= length);
+        let prefix = match cached {
+            Some(prefix) if prefix.length == length => Arc::clone(prefix),
+            _ => {
+                let (mut context, offset) = cached.map_or_else(
+                    || (ring::digest::Context::new(&ring::digest::SHA256), 0),
+                    |prefix| (prefix.context.clone(), prefix.length),
+                );
+                context.update(&bytes[offset..length]);
+                Arc::new(Self { context, length })
+            }
+        };
+        let mut hash = prefix.context.clone();
+        hash.update(&bytes[length..]);
+        (format_state_digest(hash.finish()), Some(prefix))
+    }
+}
+
+/// Encodes the legacy journal digest exactly as a sha256-prefixed lowercase hex string.
+fn format_state_digest(digest: ring::digest::Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(71);
+    out.push_str("sha256:");
+    for &byte in digest.as_ref() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
 impl ControlCommandJournalEntry {
     /// Confirms that the journal head describes these exact authority bytes and codec.
     pub fn validate_checkpoint(
@@ -140,15 +211,7 @@ impl ControlCommandJournalEntry {
 
     /// Computes the canonical `sha256:<hex>` digest of raw checkpoint bytes.
     pub(crate) fn state_digest_for_bytes(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-        let mut out = String::with_capacity(7 + 64);
-        out.push_str("sha256:");
-        for &b in digest.as_ref() {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
+        format_state_digest(ring::digest::digest(&ring::digest::SHA256, bytes))
     }
 
     /// Confirms exact authority bytes and codec without cloning the checkpoint buffer.

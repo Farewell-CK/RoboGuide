@@ -1068,17 +1068,22 @@ impl SqliteEventLog {
             .as_ref()
             .and_then(|port| port.controller_epoch())
             .or_else(|| Some("standalone".into()));
-        if derive_state_digest {
+        let journal_prefix = if derive_state_digest {
             if !command.resulting_state_digest.is_empty() {
                 return Err(SqliteEventLogError::Codec(
                     "binding state digest requires an empty resulting_state_digest".into(),
                 ));
             }
-            command.resulting_state_digest =
-                ControlCommandJournalEntry::state_digest_for_bytes(checkpoint_json.as_bytes());
+            let (digest, prefix) = authority_journal::JournalPrefix::bind(
+                previous.as_ref(),
+                checkpoint_json.as_bytes(),
+            );
+            command.resulting_state_digest = digest;
+            prefix
         } else {
             command.validate_checkpoint_parts(schema, event_sequence, &checkpoint_json)?;
-        }
+            None
+        };
         let before = connection.total_changes();
         let existed = authority_journal::existing(&connection, &command.command_id)?.is_some();
         let verified_continuation = self
@@ -1111,7 +1116,7 @@ impl SqliteEventLog {
                 params![command.command_id, class.as_str()],
             )?;
         }
-        let candidate = checkpoint_store::write(
+        let mut candidate = checkpoint_store::write(
             &connection,
             previous.as_ref(),
             self.checkpoint_policy,
@@ -1120,6 +1125,7 @@ impl SqliteEventLog {
             event_sequence,
             verified_continuation,
         )?;
+        candidate.journal_prefix = journal_prefix;
         {
             let mut clean = self
                 .batch_clean_state

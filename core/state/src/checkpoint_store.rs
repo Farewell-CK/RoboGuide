@@ -42,6 +42,8 @@ pub struct CheckpointWriteStats {
 pub(super) struct StoredCheckpoint {
     /// Complete result reconstructed from the exact storage chain.
     pub(super) snapshot: Arc<PersistedCheckpoint>,
+    /// Optional SHA-256 state of a whole leading region of this snapshot's exact journal input.
+    pub(super) journal_prefix: Option<Arc<authority_journal::JournalPrefix>>,
     /// Original baseline bytes available for an atomic bounded-chain rollover after verification.
     baseline: Option<Arc<PersistedCheckpoint>>,
     /// Current durable chain revision; plain compatibility storage uses zero.
@@ -89,6 +91,7 @@ impl StoredCheckpoint {
         Ok(Some(Self {
             snapshot: baseline.clone(),
             baseline: Some(baseline.clone()),
+            journal_prefix: None,
             revision,
             base_revision: revision,
             base_digest: digest.clone(),
@@ -332,6 +335,7 @@ pub(super) fn read(
             digest: String::new(),
             base_bytes: baseline.checkpoint_json.len(),
             baseline: None,
+            journal_prefix: None,
             snapshot: Arc::new(baseline),
             revision: 0,
             base_revision: 0,
@@ -416,6 +420,7 @@ pub(super) fn read(
     }
     Ok(Some(StoredCheckpoint {
         baseline: None,
+        journal_prefix: None,
         snapshot: Arc::new(baseline),
         revision,
         base_revision: head.base_revision,
@@ -543,6 +548,7 @@ pub(super) fn write(
         )?;
         return Ok(StoredCheckpoint {
             baseline: previous.baseline.clone(),
+            journal_prefix: None,
             snapshot,
             revision,
             base_revision: previous.base_revision,
@@ -582,6 +588,7 @@ pub(super) fn write(
     let base_bytes = json.len();
     Ok(StoredCheckpoint {
         baseline: chain.then(|| snapshot.clone()),
+        journal_prefix: None,
         snapshot,
         revision,
         base_revision: revision,
