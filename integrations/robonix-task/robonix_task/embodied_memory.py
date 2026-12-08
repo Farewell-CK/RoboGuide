@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -24,9 +25,15 @@ FAILURE_EPISODE_SCHEMA = "roboguide.memory.failure-episode/v0.1"
 PASSAGE_PROVIDER_ID = "embodied-passages"
 SIGHTING_PROVIDER_ID = "embodied-sightings"
 FAILURE_PROVIDER_ID = "embodied-failures"
+SCOPED_FAILURE_PROVIDER_ID = "embodied-conditional-failures"
+SCOPED_FAILURE_SCHEMA = "roboguide.memory.failure-episode/v0.2"
 OWNER_ID = "robot-observer"
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+
+
+class UnqualifiedRefusal(ValueError):
+    """The bound physical report supplies insufficient evidence for a failure prior."""
 
 
 def _identifier(value: object, label: str = "identifier") -> str:
@@ -174,7 +181,12 @@ class EmbodiedMemoryStore:
 
     def _export_file(self, provider_id: str, memory_id: str, revision_id: str) -> Path:
         """Locate an immutable provider export from its local selector components."""
-        if provider_id not in {PASSAGE_PROVIDER_ID, SIGHTING_PROVIDER_ID, FAILURE_PROVIDER_ID}:
+        if provider_id not in {
+            PASSAGE_PROVIDER_ID,
+            SIGHTING_PROVIDER_ID,
+            FAILURE_PROVIDER_ID,
+            SCOPED_FAILURE_PROVIDER_ID,
+        }:
             raise Conflict("unknown embodied provider")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", memory_id) or not re.fullmatch(
             r"r[1-9][0-9]*", revision_id
@@ -184,10 +196,22 @@ class EmbodiedMemoryStore:
 
     def _verify_record(self, record: dict[str, Any]) -> Path:
         """Verify content digest and manifest integrity on startup and export."""
-        if set(record) != {"schema", "handle", "provider_id", "manifest", "content"}:
-            raise Conflict("invalid embodied receipt fields")
-        if record["schema"] != "roboguide.embodied-receipt/v0.1":
-            raise Conflict("unsupported embodied receipt schema")
+        fields = {"schema", "handle", "provider_id", "manifest", "content"}
+        scoped = record.get("provider_id") == SCOPED_FAILURE_PROVIDER_ID
+        if scoped:
+            fields.update({"refusal_receipt", "refusal_sha256"})
+        generation = "v0.2" if scoped else "v0.1"
+        if set(record) != fields or record["schema"] != f"roboguide.embodied-receipt/{generation}":
+            raise Conflict("invalid embodied receipt fields or schema")
+        if scoped:
+            refusal = record["refusal_receipt"]
+            if (
+                not isinstance(refusal, dict)
+                or refusal.get("attempt_id") != record["manifest"].get("source_execution_id")
+                or hashlib.sha256(canonical(refusal).encode()).hexdigest()
+                != record["refusal_sha256"]
+            ):
+                raise Conflict("original refusal receipt mismatch")
         raw = canonical(record["content"]).encode("utf-8")
         digest = "sha256:" + hashlib.sha256(raw).hexdigest()
         manifest = record["manifest"]
@@ -235,6 +259,7 @@ class EmbodiedMemoryStore:
         attempt_id: str | None,
         created_at_ms: int,
         content: dict[str, Any],
+        refusal_receipt: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist one immutable receipt and exportable payload under `self.lock`."""
         safe_handle = _safe_handle(handle)
@@ -285,6 +310,12 @@ class EmbodiedMemoryStore:
             "manifest": manifest,
             "content": content,
         }
+        if refusal_receipt is not None:
+            receipt.update(
+                schema="roboguide.embodied-receipt/v0.2",
+                refusal_receipt=refusal_receipt,
+                refusal_sha256=hashlib.sha256(canonical(refusal_receipt).encode()).hexdigest(),
+            )
         self._publish(rec_path, canonical(receipt).encode("utf-8"))
         return {
             "handle": handle,
@@ -305,6 +336,7 @@ class EmbodiedMemoryStore:
         attempt_id: str | None = None,
         reason: str | None = None,
         publish_memory: bool = True,
+        artifact_digest: str | None = None,
     ) -> dict[str, Any]:
         """Update live monotonic passage state and optionally publish Experience Memory."""
         with self.lock:
@@ -314,6 +346,10 @@ class EmbodiedMemoryStore:
             if max_age_ms <= 0 or initial_sample_age_ms < 0:
                 raise ValueError("invalid age bounds")
             now_ms = observed_at_ms if observed_at_ms is not None else (time.time_ns() // 1_000_000)
+            if artifact_digest is not None and not re.fullmatch(
+                r"sha256:[0-9a-f]{64}", artifact_digest
+            ):
+                raise ValueError("invalid observation artifact digest")
             mono_anchor_ns = time.monotonic_ns() - (initial_sample_age_ms * 1_000_000)
             memory_id = f"passage-{pid}-{self.entity_id}"
             base_doc: dict[str, Any] = {
@@ -329,7 +365,7 @@ class EmbodiedMemoryStore:
                 "sample_age_ms": initial_sample_age_ms,
                 "max_age_ms": max_age_ms,
                 "reason": reason,
-                "artifact_digest": None,
+                "artifact_digest": artifact_digest,
                 "localization_verified": False,
                 "motion_authorized": False,
             }
@@ -532,6 +568,196 @@ class EmbodiedMemoryStore:
                 content=content,
             )
 
+    def distill_attempt_failure(
+        self,
+        request: dict[str, Any],
+        failure_receipt: dict[str, Any],
+        *,
+        scene_id: str,
+        world_digest: str,
+        robot_kind: str,
+        region_id: str,
+    ) -> dict[str, Any]:
+        """Settle an attributed terminal refusal and persist its measured, conditional prior."""
+        with self.lock:
+            attempt = _attempt_text(request["attempt_id"])
+            invocation = request["invocation"]
+            mission = _identifier(invocation["mission_id"])
+            task = _identifier(invocation["task_id"])
+            intent = invocation.get("intent", invocation)
+            operation = intent["operation"]
+            if isinstance(operation, dict):
+                operation = f"{operation['namespace']}.{operation['name']}@{operation['version']}"
+            if (
+                not isinstance(operation, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+@[A-Za-z0-9_-]+", operation)
+                or len(operation) > 128
+            ):
+                raise ValueError("invalid operation contract")
+            receipt = failure_receipt
+            if receipt.get("attempt_id") != attempt:
+                raise Conflict("refusal differs from original attempt")
+            handle = _safe_handle(attempt)
+            path = self.root / f"record-{handle}.json"
+            record = self._read(path) if path.exists() else None
+            original_door = None
+            if record is not None:
+                self._verify_record(record)
+                if record["provider_id"] != SCOPED_FAILURE_PROVIDER_ID:
+                    raise Conflict("attempt already settled for a different failure binding")
+                original_door = _identifier(record["content"]["passage_id"])
+            try:
+                door = _identifier(receipt.get("door_id", receipt.get("passage_id")))
+            except ValueError as error:
+                if original_door is None:
+                    raise UnqualifiedRefusal("missing or invalid refusal door ID") from error
+                door = original_door
+            selected = intent["parameters"].get("route_id", intent["parameters"].get("passage_id"))
+            if selected != door or (original_door is not None and door != original_door):
+                raise Conflict("refusal differs from original passage")
+            _identifier(scene_id)
+            _identifier(region_id)
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", world_digest) or robot_kind not in {
+                "quadruped",
+                "wheeled",
+                "drone",
+                "manipulator",
+                "other",
+            }:
+                raise ValueError("invalid deployment binding")
+            identity = [
+                self.entity_id,
+                scene_id,
+                world_digest,
+                mission,
+                task,
+                attempt,
+                door,
+                region_id,
+                operation,
+                robot_kind,
+            ]
+            memory_id = "failure-" + hashlib.sha256(canonical(identity).encode()).hexdigest()
+            if record is not None:
+                if record["manifest"]["selector"]["memory_id"] != memory_id:
+                    raise Conflict("attempt already settled for a different failure binding")
+                return {
+                    "handle": handle,
+                    "state": "FAILED",
+                    "detail": "idempotent replay",
+                    "refusal_receipt": record["refusal_receipt"],
+                }
+            code = receipt.get("refusal", receipt.get("refusal_code"))
+            categories = {
+                "LOADED_CRATE_REFUSED": "payload_constraint",
+                "ACCESS_REFUSED": "access_refused",
+                "PASSAGE_BLOCKED": "passage_blocked",
+            }
+            loaded = receipt.get("crate_welded", receipt.get("cargo_loaded"))
+            if (
+                not isinstance(code, str)
+                or code not in categories
+                or type(loaded) is not bool
+                or (code == "LOADED_CRATE_REFUSED" and not loaded)
+            ):
+                raise UnqualifiedRefusal("unqualified physical refusal")
+            for key in ("stop_span_seconds", "stop_displacement_m", "robot_speed_mps"):
+                v = receipt.get(key)
+                if (
+                    isinstance(v, bool)
+                    or not isinstance(v, (float, int))
+                    or (isinstance(v, float) and not math.isfinite(v))
+                    or v < 0
+                ):
+                    raise UnqualifiedRefusal("invalid stop observation")
+            if (
+                receipt["stop_span_seconds"] < 4
+                or receipt["stop_displacement_m"] > 0.01
+                or receipt["robot_speed_mps"] > 0.01
+            ):
+                raise UnqualifiedRefusal("stop observation outside declared bounds")
+            timestamp = receipt.get("unix_ns")
+            if type(timestamp) is not int or timestamp < 1_000_000:
+                raise UnqualifiedRefusal("missing original observation time")
+            try:
+                refusal_bytes = canonical(receipt).encode()
+            except (ValueError, TypeError) as error:
+                raise UnqualifiedRefusal("refusal has no finite JSON representation") from error
+            if len(refusal_bytes) > 16384:
+                raise UnqualifiedRefusal("original refusal exceeds local receipt bound")
+            recorded = timestamp // 1_000_000
+            content = dict(
+                schema_version=SCOPED_FAILURE_SCHEMA,
+                memory_id=memory_id,
+                episode_id=memory_id,
+                scene_id=scene_id,
+                world_digest=world_digest,
+                region_id=region_id,
+                passage_id=door,
+                operation_contract=operation,
+                executor_entity_id=self.entity_id,
+                robot_kind=robot_kind,
+                failure_category=categories[code],
+                summary=(
+                    f"{door}: {code}; cargo_loaded={loaded}; "
+                    f"stopped over {receipt['stop_span_seconds']} s."
+                )[:256],
+                source_mission_id=mission,
+                source_task_id=task,
+                source_execution_id=attempt,
+                recorded_at_ms=recorded,
+                applicable_conditions={"cargo_loaded": loaded, "refusal_code": code},
+                physical_stop_verified=True,
+                motion_authorized=False,
+                localization_verified=False,
+            )
+            self._store_manifest_and_content(
+                handle=handle,
+                provider_id=SCOPED_FAILURE_PROVIDER_ID,
+                kind="experience",
+                payload_schema=SCOPED_FAILURE_SCHEMA,
+                memory_id=memory_id,
+                revision_id=self._next_revision(memory_id, SCOPED_FAILURE_PROVIDER_ID),
+                mission_id=mission,
+                task_id=task,
+                attempt_id=attempt,
+                created_at_ms=recorded,
+                content=content,
+                refusal_receipt=receipt,
+            )
+            return {
+                "handle": handle,
+                "state": "FAILED",
+                "detail": content["summary"],
+                "refusal_receipt": receipt,
+            }
+
+    def settle_delivery_workflow(
+        self,
+        request: dict[str, Any],
+        terminal: dict[str, Any],
+        *,
+        scene_id: str,
+        world_digest: str,
+        robot_kind: str,
+        region_id: str,
+    ) -> dict[str, Any]:
+        """Consume the local executor's terminal result without initiating another execution."""
+        if terminal.get("state") == "FAILED" and isinstance(terminal.get("refusal_receipt"), dict):
+            try:
+                return self.distill_attempt_failure(
+                    request,
+                    terminal["refusal_receipt"],
+                    scene_id=scene_id,
+                    world_digest=world_digest,
+                    robot_kind=robot_kind,
+                    region_id=region_id,
+                )
+            except UnqualifiedRefusal:
+                # The local terminal and the eligibility of its Memory prior are independent.
+                return terminal
+        return terminal
+
     def status(self, handle: str) -> dict[str, Any]:
         """Return completion state for a previously admitted local workflow handle."""
         with self.lock:
@@ -543,7 +769,9 @@ class EmbodiedMemoryStore:
             sel = rec["manifest"]["selector"]
             return {
                 "handle": handle,
-                "state": "SUCCEEDED",
+                "state": "FAILED"
+                if rec["provider_id"] == SCOPED_FAILURE_PROVIDER_ID
+                else "SUCCEEDED",
                 "detail": f"verified {sel['memory_id']}/{sel['revision_id']}",
             }
 

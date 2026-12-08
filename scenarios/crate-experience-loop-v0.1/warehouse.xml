@@ -1,0 +1,20 @@
+<mujoco model="conditional-crate-delivery">
+  <option timestep="0.005" integrator="implicitfast"/>
+  <worldbody>
+    <geom type="plane" size="8 8 0.1"/>
+    <geom name="partition" type="box" pos="1.5 0.9 0.3" size="0.03 0.65 0.3"/>
+    <site name="near_door" pos="1.5 0 0.1"/>
+    <site name="far_door" pos="1.5 2 0.1"/>
+    <site name="loading" pos="3 0 0.1"/>
+    <body name="carrier" pos="0 0 0.2">
+      <joint name="x" type="slide" axis="1 0 0" damping="14"/>
+      <joint name="y" type="slide" axis="0 1 0" damping="14"/>
+      <geom type="box" size=".14 .12 .09" mass="3" contype="2" conaffinity="1"/>
+    </body>
+    <body name="crate" pos="0 0 0.4">
+      <freejoint/><geom type="box" size=".1 .1 .1" mass=".5" contype="4" conaffinity="1"/>
+    </body>
+  </worldbody>
+  <equality><weld name="load" body1="carrier" body2="crate"/></equality>
+  <actuator><position joint="x" kp="50"/><position joint="y" kp="50"/></actuator>
+</mujoco>

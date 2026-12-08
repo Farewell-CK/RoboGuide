@@ -752,30 +752,31 @@ class _ResponsesClient:
 
     def _grounding_payload(self, grounding_context: GroundingContextSnapshot) -> JSONObject:
         """Select raw snapshot, compact grounding view, or bounded embodied briefing."""
-        if self._settings.llm.enable_memory_briefing:
-            projected = project_grounding_for_llm(grounding_context)
-            briefing = build_memory_briefing(grounding_context)
-            projected["memory_briefing"] = briefing.to_json()
-            mem_list = projected.get("memory_evidence")
-            if isinstance(mem_list, list):
-                projected["memory_evidence"] = [
-                    item
-                    for item in mem_list
-                    if isinstance(item, dict) and item.get("content_status") != "MetadataOnly"
-                ]
-            gaps_list = projected.get("gaps")
-            if isinstance(gaps_list, list):
-                projected["gaps"] = [
-                    gap
-                    for gap in gaps_list
-                    if isinstance(gap, dict) and gap.get("code") != "memory_content_not_admitted"
-                ]
-            return projected
-        return (
+        briefing_enabled = self._settings.llm.enable_memory_briefing
+        projected = (
             project_grounding_for_llm(grounding_context)
-            if self._settings.llm.compact_grounding_for_llm
+            if briefing_enabled or self._settings.llm.compact_grounding_for_llm
             else grounding_context.to_json()
         )
+        if briefing_enabled:
+            projected["memory_briefing"] = build_memory_briefing(grounding_context).to_json()
+            memories = projected.get("memory_evidence")
+            if isinstance(memories, list):
+                projected["memory_evidence"] = [
+                    item
+                    for item in memories
+                    if isinstance(item, dict) and item.get("content_status") != "MetadataOnly"
+                ]
+        gaps = projected.get("gaps")
+        if isinstance(gaps, list):
+            projected["gaps"] = [
+                gap
+                for gap in gaps
+                if isinstance(gap, dict)
+                and gap.get("source") != "memory-isolation"
+                and not (briefing_enabled and gap.get("code") == "memory_content_not_admitted")
+            ]
+        return projected
 
     def _request(
         self,

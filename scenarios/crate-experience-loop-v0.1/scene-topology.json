@@ -1,0 +1,63 @@
+{
+  "schema_version": "roboguide.world.scene-topology/v0.1",
+  "scene_id": "outer-warehouse",
+  "regions": [
+    {
+      "region_id": "pickup",
+      "label": "Pickup"
+    },
+    {
+      "region_id": "loading",
+      "label": "Loading area"
+    },
+    {
+      "region_id": "far_apron",
+      "label": "Far apron"
+    }
+  ],
+  "passages": [
+    {
+      "passage_id": "near_door",
+      "connects": [
+        "pickup",
+        "loading"
+      ],
+      "inspect_target": "near_door"
+    },
+    {
+      "passage_id": "far_door",
+      "connects": [
+        "pickup",
+        "far_apron"
+      ],
+      "inspect_target": "far_door"
+    }
+  ],
+  "routes": [
+    {
+      "route_id": "short",
+      "from_region": "pickup",
+      "to_region": "loading",
+      "via_passages": [
+        "near_door"
+      ],
+      "waypoints": [
+        "loading"
+      ],
+      "distance_m": 3.0
+    },
+    {
+      "route_id": "detour",
+      "from_region": "pickup",
+      "to_region": "loading",
+      "via_passages": [
+        "far_door"
+      ],
+      "waypoints": [
+        "far_apron",
+        "loading"
+      ],
+      "distance_m": 7.0
+    }
+  ]
+}
