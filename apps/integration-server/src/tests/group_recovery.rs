@@ -180,7 +180,7 @@ impl Fixture {
             federation: Default::default(),
             bridge: IntegrationRuntimeBridge::new(control, state, events.clone(), router),
             orchestrator,
-            mission_admissions: BTreeMap::new(),
+            mission_admissions: Default::default(),
             memory_imports: BTreeMap::new(),
             memory_preparation: Default::default(),
             memory_use: Default::default(),

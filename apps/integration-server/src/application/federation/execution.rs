@@ -836,7 +836,7 @@ fn prepare(
     }
     let receipt = serde_json::json!({"schema_version":SCHEMA,"phase":"prepared","transaction_id":id,"domain":domain,"manifest_digest":digest(&probe.manifest)?,
         "epoch":probe.epoch,"nonce":probe.nonce,"mission_id":mission,"group_id":group,"plan_digest":orchestration::mission_plan_digest(&plan),"bindings":bindings,"goal_contract_digest":goal.digest});
-    controller.mission_admissions.insert(
+    Arc::make_mut(&mut controller.mission_admissions).insert(
         mission.as_str().into(),
         controller_http::MissionAdmission::new(
             mission.clone(),

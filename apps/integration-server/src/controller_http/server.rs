@@ -2837,8 +2837,7 @@ where
                         application::semantic_verifier::monitor_active(&mut candidate, now)
                     })
                     .and_then(|_| {
-                        candidate
-                            .mission_admissions
+                        Arc::make_mut(&mut candidate.mission_admissions)
                             .entry(mission_id.as_str().to_string())
                             .or_insert_with(|| {
                                 controller_http::MissionAdmission::new(

@@ -15,7 +15,9 @@ async fn disabled_authority_preserves_queries_and_requires_global_recovery_admin
     log.begin_batch().unwrap();
     save_controller_checkpoint(&log, &original).unwrap();
     log.commit_batch().unwrap();
+    assert!(application::timer_writer_enabled(&log));
     log.disable_writes("original SQL outage", false).unwrap();
+    assert!(!application::timer_writer_enabled(&log));
     let status = log.write_status().unwrap();
     let command = state::WriteRecoveryCommand {
         schema_version: "roboguide.authority-write-recovery/v0.1".into(),

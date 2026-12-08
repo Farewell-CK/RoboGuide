@@ -235,12 +235,11 @@ fn relocation_status(
         .map_err(|_| SqliteEventLogError::LockPoisoned)?;
     retention::validate(&connection)?;
     let policy = retention::policy(&connection)?;
-    let checkpoint = checkpoint_store::read(&connection)?;
-    if let Some(checkpoint) = &checkpoint {
-        authority_journal::validate(&connection, Some(&checkpoint.snapshot))?;
-        if checkpoint.snapshot.schema != crate::CONTROLLER_AUTHORITY_CHECKPOINT_SCHEMA {
-            return Err(invalid("current complete checkpoint schema is required"));
-        }
+    let checkpoint = log.verified_or_read_checkpoint(&connection)?;
+    if let Some(checkpoint) = &checkpoint
+        && checkpoint.schema != crate::CONTROLLER_AUTHORITY_CHECKPOINT_SCHEMA
+    {
+        return Err(invalid("current complete checkpoint schema is required"));
     }
     let floor: Option<String> = connection
         .query_row(
@@ -264,7 +263,7 @@ fn relocation_status(
         history_floor: floor,
         checkpoint_sequence: checkpoint
             .as_ref()
-            .map_or(0, |checkpoint| checkpoint.snapshot.event_sequence),
+            .map_or(0, |checkpoint| checkpoint.event_sequence),
         start_sequence: None,
         end_sequence: None,
         event_count: 0,

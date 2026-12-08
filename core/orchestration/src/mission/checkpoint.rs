@@ -11,14 +11,15 @@ impl MissionOrchestrator {
     pub fn new() -> Self {
         Self {
             admission_limits: MissionAdmissionLimits::default(),
-            executions: BTreeMap::new(),
+            executions: CachedMissionExecutions::new(),
         }
     }
 
-    /// Serializes accepted Mission plans and orchestration lifecycle for process recovery.
-    pub fn checkpoint_json(&self) -> Result<String, OrchestrationError> {
-        let executions = self
-            .executions
+    /// Encodes the orchestration checkpoint array once for lazy copy-on-write caching.
+    fn encode_executions_json(
+        map: &BTreeMap<MissionId, MissionExecution>,
+    ) -> Result<String, OrchestrationError> {
+        let executions = map
             .values()
             .map(|execution| {
                 serde_json::json!({
@@ -48,6 +49,35 @@ impl MissionOrchestrator {
                 "cannot serialize orchestration checkpoint: {error}"
             ))
         })
+    }
+
+    /// Serializes accepted Mission plans and orchestration lifecycle for process recovery.
+    pub fn checkpoint_json(&self) -> Result<String, OrchestrationError> {
+        Ok(self
+            .executions
+            .cached_entry(Self::encode_executions_json)?
+            .0
+            .clone())
+    }
+
+    /// Borrows the exact cached orchestration checkpoint JSON string without cloning.
+    pub fn checkpoint_json_str(&self) -> Result<&str, OrchestrationError> {
+        Ok(self
+            .executions
+            .cached_entry(Self::encode_executions_json)?
+            .0
+            .as_str())
+    }
+
+    /// Borrows the pre-escaped JSON string token for embedding inside a wrapper checkpoint.
+    pub fn checkpoint_json_escaped_raw(
+        &self,
+    ) -> Result<&serde_json::value::RawValue, OrchestrationError> {
+        Ok(self
+            .executions
+            .cached_entry(Self::encode_executions_json)?
+            .1
+            .as_ref())
     }
 
     /// Restores accepted Mission plans and rejects malformed orchestration evidence.
@@ -394,7 +424,7 @@ impl MissionOrchestrator {
                 )
             })
             .collect::<BTreeSet<_>>();
-        for (mission_id, execution) in &self.executions {
+        for (mission_id, execution) in self.executions.iter() {
             super::goal::validate_goal_authority(execution, control)?;
             if execution.goal_gate.as_deref()
                 != control

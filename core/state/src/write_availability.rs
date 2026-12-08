@@ -141,9 +141,7 @@ impl SqliteEventLog {
             generation: availability.generation,
             write_enabled: availability.failure.is_none(),
             failure: availability.failure.clone(),
-            checkpoint_identity: checkpoint
-                .as_ref()
-                .map(|value| checkpoint_identity(&value.snapshot)),
+            checkpoint_identity: checkpoint.as_ref().map(|value| value.identity()),
             checkpoint_event_sequence: checkpoint
                 .as_ref()
                 .map(|value| value.snapshot.event_sequence),
@@ -374,6 +372,7 @@ impl SqliteEventLog {
             &original.snapshot.schema,
             &original.snapshot.checkpoint_json,
             original.snapshot.event_sequence,
+            false,
         )?;
         transaction.execute("INSERT INTO event_log_metadata(key,value) VALUES ('journal_committed_revision',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [revision.to_string()])?;
         transaction.commit()?;

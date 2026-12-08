@@ -1,7 +1,6 @@
 //! Transport-neutral quorum acceptance and exact materialized event/checkpoint import.
 
 use super::*;
-use sha2::Sha256;
 #[cfg(test)]
 #[path = "application_replication/tests.rs"]
 mod tests;
@@ -67,15 +66,22 @@ pub trait ApplicationBatchReplicator: Send + Sync {
 
 /// Hashes the complete application identity without coupling it to local storage representation.
 pub fn checkpoint_identity(checkpoint: &PersistedCheckpoint) -> String {
-    let mut hash = Sha256::new();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     // This hash domain is immutable across DTO versions so old accepted identities remain valid.
     hash.update(b"roboguide.application-commit/v1");
-    hash.update((checkpoint.schema.len() as u64).to_le_bytes());
+    hash.update(&(checkpoint.schema.len() as u64).to_le_bytes());
     hash.update(checkpoint.schema.as_bytes());
-    hash.update(checkpoint.event_sequence.to_le_bytes());
-    hash.update((checkpoint.checkpoint_json.len() as u64).to_le_bytes());
+    hash.update(&checkpoint.event_sequence.to_le_bytes());
+    hash.update(&(checkpoint.checkpoint_json.len() as u64).to_le_bytes());
     hash.update(checkpoint.checkpoint_json.as_bytes());
-    format!("{:x}", hash.finalize())
+    let digest = hash.finish();
+    let mut out = String::with_capacity(64);
+    for &b in digest.as_ref() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 impl ApplicationCommitBatch {

@@ -46,7 +46,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
     ) -> Self {
         Self {
             diagnostics: ports::DiagnosticHandle::default(),
-            control,
+            control: CachedControl::new(control),
             state,
             state_records: StateRecordProjection::new(),
             telemetry_persistence: Default::default(),
@@ -55,7 +55,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             events,
             router,
             node_lease_policy,
-            runtime: RuntimeExecutionManager::new(),
+            runtime: CachedRuntime::new(RuntimeExecutionManager::new()),
             runtime_events: VecDeque::new(),
             restored_recovery_pending: false,
         }
@@ -66,18 +66,23 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         self.checkpoint_json_for_schema(CONTROLLER_CHECKPOINT_SCHEMA)
     }
 
+    /// Borrows the exact cached `ControlCheckpoint` JSON slice without cloning or re-serializing.
+    pub fn control_checkpoint_raw_json(&self) -> Result<&str, IntegrationRuntimeError> {
+        Ok(self.control.checkpoint_raw()?.get())
+    }
+
     /// Verifies the wrapper's expected schema on the exact typed value sent to the serializer.
     pub fn checkpoint_json_for_schema(
         &self,
         expected: &str,
     ) -> Result<String, IntegrationRuntimeError> {
-        let checkpoint = ControllerCheckpoint {
-            schema: CONTROLLER_CHECKPOINT_SCHEMA.to_string(),
-            control: self.control.checkpoint(),
+        let checkpoint = ControllerCheckpointView {
+            schema: CONTROLLER_CHECKPOINT_SCHEMA,
+            control: self.control.checkpoint_raw()?,
             nodes: self.state.checkpoint_snapshots(),
             state_records: self.checkpoint_state_records(),
             task_satisfaction: self.task_satisfaction.snapshots(),
-            runtime: self.runtime.checkpoint(),
+            runtime: self.runtime.checkpoint_raw()?,
         };
         if checkpoint.schema != expected {
             return Err(IntegrationRuntimeError::Checkpoint(
@@ -85,6 +90,63 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             ));
         }
         serde_json::to_string(&checkpoint)
+            .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))
+    }
+
+    /// Appends the exact JSON-escaped string token `""{...}""` for `checkpoint_json_for_schema`
+    /// directly into `out`, avoiding intermediate multi-MB buffers and redundant JSON validation scans.
+    pub fn write_checkpoint_json_escaped(
+        &self,
+        expected: &str,
+        out: &mut String,
+    ) -> Result<(), IntegrationRuntimeError> {
+        if CONTROLLER_CHECKPOINT_SCHEMA != expected {
+            return Err(IntegrationRuntimeError::Checkpoint(
+                "Integration checkpoint schema changed unexpectedly".into(),
+            ));
+        }
+        let schema_quoted = serde_json::to_string(CONTROLLER_CHECKPOINT_SCHEMA)
+            .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+        let prefix = escape_json_inner(&format!(r#"{{"schema":{schema_quoted},"control":"#))?;
+        let control_escaped = self.control.checkpoint_escaped_inner()?;
+        let dynamic = serde_json::to_string(&ControllerCheckpointDynamicFields {
+            nodes: self.state.checkpoint_snapshots(),
+            state_records: self.checkpoint_state_records(),
+            task_satisfaction: self.task_satisfaction.snapshots(),
+        })
+        .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
+        let dynamic_inner = dynamic
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+            .ok_or_else(|| {
+                IntegrationRuntimeError::Checkpoint(
+                    "integration checkpoint dynamic fields encoding malformed".into(),
+                )
+            })?;
+        let middle = escape_json_inner(&format!(r#",{dynamic_inner},"runtime":"#))?;
+        let runtime_escaped = self.runtime.checkpoint_escaped_inner()?;
+        out.reserve(
+            3 + prefix.len() + control_escaped.len() + middle.len() + runtime_escaped.len(),
+        );
+        out.push('"');
+        out.push_str(&prefix);
+        out.push_str(control_escaped);
+        out.push_str(&middle);
+        out.push_str(runtime_escaped);
+        out.push('}');
+        out.push('"');
+        Ok(())
+    }
+
+    /// Builds the pre-escaped JSON string token for `checkpoint_json_for_schema` without re-escaping cached Control/Runtime.
+    #[cfg(test)]
+    pub fn checkpoint_json_escaped_raw(
+        &self,
+        expected: &str,
+    ) -> Result<Box<serde_json::value::RawValue>, IntegrationRuntimeError> {
+        let mut out = String::new();
+        self.write_checkpoint_json_escaped(expected, &mut out)?;
+        serde_json::value::RawValue::from_string(out)
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))
     }
 
@@ -220,7 +282,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
         Ok(Self {
             diagnostics: ports::DiagnosticHandle::default(),
-            control,
+            control: CachedControl::new(control),
             state,
             state_records,
             telemetry_persistence: Default::default(),
@@ -229,7 +291,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             events,
             router,
             node_lease_policy,
-            runtime,
+            runtime: CachedRuntime::new(runtime),
             runtime_events: VecDeque::new(),
             restored_recovery_pending: true,
         })
@@ -259,7 +321,12 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             ));
         }
         self.refresh_node_evidence(decision_at, correlation_id)?;
-        self.runtime.refresh_peer_channel_deadlines(decision_at);
+        if self
+            .runtime
+            .needs_peer_channel_deadline_refresh(decision_at)
+        {
+            self.runtime.refresh_peer_channel_deadlines(decision_at);
+        }
         match event {
             GrpcNodeEvent::Registered {
                 certificate_expires_at_ms,
@@ -463,5 +530,74 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod escaped_checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn escaped_raw_checkpoint_matches_serde_json_string_byte_for_byte() {
+        let bridge = IntegrationRuntimeBridge::new(
+            ControlPlane::new(),
+            InMemorySharedNodeState::new(),
+            testkit::InMemoryEventLog::new(),
+            GrpcNodeRouter::default(),
+        );
+        let plain = bridge
+            .checkpoint_json_for_schema(CONTROLLER_CHECKPOINT_SCHEMA)
+            .unwrap();
+        let expected_quoted = serde_json::to_string(&plain).unwrap();
+        let escaped_raw = bridge
+            .checkpoint_json_escaped_raw(CONTROLLER_CHECKPOINT_SCHEMA)
+            .unwrap();
+        assert_eq!(escaped_raw.get(), expected_quoted);
+    }
+
+    #[test]
+    fn cached_control_survives_liveness_and_invalidates_on_durable_mutation() {
+        let mut bridge = IntegrationRuntimeBridge::new(
+            ControlPlane::new(),
+            InMemorySharedNodeState::new(),
+            testkit::InMemoryEventLog::new(),
+            GrpcNodeRouter::default(),
+        );
+        let initial_control = serde_json::to_string(&bridge.control().checkpoint()).unwrap();
+        assert_eq!(
+            bridge.control_checkpoint_raw_json().unwrap(),
+            initial_control
+        );
+
+        // Lease-expiry check (no-op and lease/liveness paths) must preserve exact cached ControlCheckpoint.
+        let correlation = CorrelationId::new("corr-cached-control").unwrap();
+        let expired = bridge.tick(TimestampMs::new(1_000), &correlation).unwrap();
+        assert!(expired.is_empty());
+        assert_eq!(
+            bridge.control_checkpoint_raw_json().unwrap(),
+            initial_control
+        );
+
+        // Durable ControlPlane mutation via control_mut() must immediately invalidate the cache.
+        let mission_id = domain::MissionId::new("mission-cache-invalidation").unwrap();
+        bridge
+            .control_mut()
+            .register_mission_tenant(mission_id, "tenant-a")
+            .unwrap();
+        let updated_control = serde_json::to_string(&bridge.control().checkpoint()).unwrap();
+        assert_ne!(updated_control, initial_control);
+        assert_eq!(
+            bridge.control_checkpoint_raw_json().unwrap(),
+            updated_control
+        );
+
+        let plain = bridge
+            .checkpoint_json_for_schema(CONTROLLER_CHECKPOINT_SCHEMA)
+            .unwrap();
+        let expected_quoted = serde_json::to_string(&plain).unwrap();
+        let escaped_raw = bridge
+            .checkpoint_json_escaped_raw(CONTROLLER_CHECKPOINT_SCHEMA)
+            .unwrap();
+        assert_eq!(escaped_raw.get(), expected_quoted);
     }
 }

@@ -1,3 +1,13 @@
+    /// A private writer can remove a group without changing the live checkpoint or membership.
+    #[test]
+    fn group_candidate_rollback_preserves_authority() {
+        let fixture = recovery_fixture(true);
+        let mut candidate = fixture.control.clone();
+        assert!(std::ptr::eq(candidate.group(&fixture.group_id).unwrap(), fixture.control.group(&fixture.group_id).unwrap()));
+        assert!(candidate.groups.remove(&fixture.group_id).is_some());
+        assert!(fixture.control.group(&fixture.group_id).is_some());
+    }
+
     /// A Group role cannot own two simultaneous pending recovery commitments.
     #[test]
     fn second_recovery_commit_for_same_group_role_is_rejected() {

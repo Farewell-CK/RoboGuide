@@ -281,6 +281,9 @@ pub(crate) fn flush_unisolated_dispatch(
     controller: &mut ControllerState,
     clock: &impl Clock,
 ) -> Result<usize, IntegrationRuntimeError> {
+    if !controller.bridge.has_pending_dispatch_intents() {
+        return Ok(0);
+    }
     let mut held = controller
         .orchestrator
         .mission_ids()

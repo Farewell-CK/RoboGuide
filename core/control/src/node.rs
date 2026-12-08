@@ -266,6 +266,20 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Returns whether any reachable node lease has expired at `now`.
+    pub fn has_expired_leases<S: SharedNodeStateReader>(
+        &self,
+        state: &S,
+        now: TimestampMs,
+    ) -> bool {
+        self.leases.iter().any(|(node_id, lease)| {
+            !lease.is_active_at(now)
+                && state.node(node_id).is_some_and(|snapshot| {
+                    snapshot.liveness().liveness() == NodeLiveness::Reachable
+                })
+        })
+    }
+
     /// Expires leases and records affected nodes as unreachable without changing reported health.
     pub fn expire_leases<S: SharedNodeStateReader + SharedNodeStateWriter, E: EventSink>(
         &mut self,

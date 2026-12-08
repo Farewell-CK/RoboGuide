@@ -557,7 +557,7 @@ mod tests {
             schema: SERVER_CHECKPOINT_SCHEMA.to_string(),
             integration_json: String::new(),
             orchestration_json: String::new(),
-            mission_admissions: BTreeMap::new(),
+            mission_admissions: Default::default(),
             memory_imports: BTreeMap::new(),
             memory_preparation: Default::default(),
             memory_use: Default::default(),

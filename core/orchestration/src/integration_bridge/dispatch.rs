@@ -203,6 +203,11 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         Ok(())
     }
 
+    /// Returns whether any Execute intent has not yet been durably delivered.
+    pub fn has_pending_dispatch_intents(&self) -> bool {
+        self.runtime.has_pending_dispatch_intents()
+    }
+
     /// Exposes existing durable intents for application-owned prerequisite orchestration.
     pub fn pending_dispatch_intents(&self) -> Vec<runtime::DispatchIntent> {
         self.runtime.pending_dispatch_intents()
@@ -383,6 +388,9 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         preparations: Option<&BTreeMap<String, super::MemoryDispatchPermit>>,
     ) -> Result<usize, IntegrationRuntimeError> {
         let intents = self.runtime.pending_dispatch_intents();
+        if intents.is_empty() {
+            return Ok(0);
+        }
         let state = self.decision_state();
         let mut delivered = 0;
         let mut first_error = None;
@@ -694,7 +702,9 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         now: TimestampMs,
         correlation_id: CorrelationId,
     ) -> Result<ExecutionCommand, IntegrationRuntimeError> {
-        self.runtime.refresh_peer_channel_deadlines(now);
+        if self.runtime.needs_peer_channel_deadline_refresh(now) {
+            self.runtime.refresh_peer_channel_deadlines(now);
+        }
         let group = self.control.group(group_id).ok_or_else(|| {
             IntegrationRuntimeError::Protocol("execution group is unknown".to_string())
         })?;
@@ -1080,11 +1090,11 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
     }
 
     /// Returns current Control authority.
-    pub const fn control(&self) -> &ControlPlane {
+    pub fn control(&self) -> &ControlPlane {
         &self.control
     }
     /// Returns mutable Control authority for composition-level Group lifecycle.
-    pub const fn control_mut(&mut self) -> &mut ControlPlane {
+    pub fn control_mut(&mut self) -> &mut ControlPlane {
         &mut self.control
     }
     /// Returns current Shared Node State.
@@ -1135,6 +1145,11 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
     /// Exposes existing Runtime cancellation authority for final side-effect admission.
     pub fn attempt_cancellation_pending(&self, execution_id: &str) -> bool {
         self.runtime.cancellation_pending(execution_id)
+    }
+
+    /// Returns the ExecutionGroup owning one retained physical attempt without cloning history.
+    pub fn attempt_group_id(&self, execution_id: &str) -> Option<&domain::ExecutionGroupId> {
+        self.runtime.attempt_group_id(execution_id)
     }
 
     /// Returns every retained physical attempt in deterministic identity order.
