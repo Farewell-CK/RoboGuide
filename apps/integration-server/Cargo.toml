@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+bench-checkpoint-bytes = ["state/bench-checkpoint-bytes"]
+
 [dependencies]
 controller-replication = { path = "../../core/controller-replication" }
 integration = { path = "../../core/integration" }

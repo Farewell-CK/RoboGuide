@@ -3,14 +3,14 @@ use super::*;
 use std::time::Instant;
 
 /// Completes synthetic one-role work through the actual reducer before measuring any samples.
-fn seed(f: &Fixture) {
+fn seed(f: &Fixture, history: usize) {
     let now = domain::TimestampMs::new(2);
     let corr = domain::CorrelationId::new("history").unwrap();
     let mut c = f.controller.lock().unwrap();
     let mut events = f.events.clone();
     let input = "x".repeat(5250);
     events.begin_batch().unwrap();
-    for i in 0..222 {
+    for i in 0..history {
         let name = format!("history-{i:03}");
         let id = domain::MissionId::new(&name).unwrap();
         let group = domain::ExecutionGroupId::new(format!("group-{name}")).unwrap();
@@ -84,12 +84,30 @@ fn seed(f: &Fixture) {
         }
         assert_eq!(
             c.orchestrator.execution(&id).unwrap().lifecycle(),
-            orchestration::MissionExecutionLifecycle::Completed
+            orchestration::MissionExecutionLifecycle::Completed,
+            "seed {id}, isolation={:?}, group={:?}, attempt={:?}, task={:?}",
+            c.orchestrator.execution(&id).unwrap().isolation(),
+            c.bridge.control().group(&group).unwrap().lifecycle(),
+            c.bridge
+                .attempt_history()
+                .iter()
+                .find(|a| a.execution_id() == attempt.execution_id())
+                .unwrap()
+                .status(),
+            c.bridge
+                .control()
+                .group(&group)
+                .unwrap()
+                .task_executions()
+                .map(|t| t.lifecycle())
+                .collect::<Vec<_>>(),
         );
     }
-    assert_eq!(c.bridge.attempt_history().len(), 222);
+    assert_eq!(c.bridge.attempt_history().len(), history);
     let raw = server_checkpoint_json(&c).unwrap();
-    assert!((4_450_000..4_550_000).contains(&raw.len()));
+    if history == 222 {
+        assert!((4_450_000..4_550_000).contains(&raw.len()));
+    }
     let wrapper: ServerCheckpoint = serde_json::from_str(&raw).unwrap();
     let inner: serde_json::Value = serde_json::from_str(&wrapper.integration_json).unwrap();
     println!(
@@ -164,7 +182,8 @@ async fn steady_history_writer() {
         f.run(vec![heartbeat]).unwrap();
         f.ack(i, 1).await;
     }
-    seed(&f);
+    let history = std::env::var("RG_BENCH_HISTORY").map_or(222, |s| s.parse().unwrap());
+    seed(&f, history);
     f.controller
         .lock()
         .unwrap()
@@ -192,6 +211,8 @@ async fn steady_history_writer() {
     let initial_sequence = f.events.verified_checkpoint_event_sequence().unwrap();
     let initial_commands = f.events.control_command_count().unwrap();
     let start = Instant::now();
+    #[cfg(feature = "bench-checkpoint-bytes")]
+    let initial_hash = state::checkpoint_hash_measurement::totals();
     let cpu = cpu_ticks();
     for b in 1..=batches {
         let ms = b * 465;
@@ -268,6 +289,15 @@ async fn steady_history_writer() {
     }
     let elapsed = start.elapsed().as_secs_f64();
     let cpu_pct = (cpu_ticks() - cpu) as f64 / hz / elapsed * 100.;
+    #[cfg(feature = "bench-checkpoint-bytes")]
+    {
+        let (journal, chain) = state::checkpoint_hash_measurement::totals();
+        println!(
+            "journal_bytes={} chain_bytes={}",
+            journal - initial_hash.0,
+            chain - initial_hash.1
+        );
+    }
     let event_count = f.events.verified_checkpoint_event_sequence().unwrap() - initial_sequence;
     let saves = f.events.control_command_count().unwrap() - initial_commands;
     assert_eq!(event_count, batches * 2 + batches / 11);
@@ -283,4 +313,36 @@ async fn steady_history_writer() {
         timers.get(timers.len() / 2)
     );
     println!("stage_total_us={:?}", stages.0.lock().unwrap());
+    let rss = std::fs::read_to_string("/proc/self/status").unwrap();
+    let rss_kib = rss
+        .lines()
+        .find(|line| line.starts_with("VmRSS:"))
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap();
+    let recovery = Instant::now();
+    let cold = state::SqliteEventLog::read_checkpoint(f.directory.path().join("events.sqlite3"))
+        .unwrap()
+        .unwrap();
+    let read_us = recovery.elapsed().as_micros();
+    assert_eq!(cold.event_sequence, initial_sequence + event_count);
+    let restored = restore_application_wrapper(
+        serde_json::from_str(&cold.checkpoint_json).unwrap(),
+        &f.events,
+        integration::GrpcNodeRouter::default(),
+        domain::TimestampMs::new(batches * 465 + 3),
+        NodeLeasePolicy::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let recover_us = recovery.elapsed().as_micros();
+    assert_eq!(restored.orchestrator.mission_ids().len(), history);
+    assert_eq!(restored.mission_admissions.len(), history);
+    assert_eq!(restored.bridge.attempt_history().len(), history);
+    println!(
+        "history={history} rss_kib={rss_kib} read_us={read_us} read_restore_us={recover_us} final_bytes={}",
+        cold.checkpoint_json.len()
+    );
 }

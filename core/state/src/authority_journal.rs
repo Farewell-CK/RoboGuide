@@ -174,11 +174,21 @@ impl JournalPrefix {
                     || (ring::digest::Context::new(&ring::digest::SHA256), 0),
                     |prefix| (prefix.context.clone(), prefix.length),
                 );
+                #[cfg(feature = "bench-checkpoint-bytes")]
+                crate::checkpoint_hash_measurement::JOURNAL.fetch_add(
+                    (length - offset) as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 context.update(&bytes[offset..length]);
                 Arc::new(Self { context, length })
             }
         };
         let mut hash = prefix.context.clone();
+        #[cfg(feature = "bench-checkpoint-bytes")]
+        crate::checkpoint_hash_measurement::JOURNAL.fetch_add(
+            (bytes.len() - length) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         hash.update(&bytes[length..]);
         (format_state_digest(hash.finish()), Some(prefix))
     }
@@ -211,6 +221,9 @@ impl ControlCommandJournalEntry {
 
     /// Computes the canonical `sha256:<hex>` digest of raw checkpoint bytes.
     pub(crate) fn state_digest_for_bytes(bytes: &[u8]) -> String {
+        #[cfg(feature = "bench-checkpoint-bytes")]
+        crate::checkpoint_hash_measurement::JOURNAL
+            .fetch_add((bytes.len()) as u64, std::sync::atomic::Ordering::Relaxed);
         format_state_digest(ring::digest::digest(&ring::digest::SHA256, bytes))
     }
 

@@ -4,6 +4,25 @@
 
 //! State & Memory Plane facade for implemented observable projections.
 
+/// Process-wide counters for isolated, single-test checkpoint measurements.
+#[cfg(feature = "bench-checkpoint-bytes")]
+pub mod checkpoint_hash_measurement {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Counts journal checkpoint bytes actually passed to SHA-256 after prefix reuse.
+    pub(crate) static JOURNAL: AtomicU64 = AtomicU64::new(0);
+    /// Counts chain digest input including its domain-separated header and any baseline rebinding.
+    pub(crate) static CHAIN: AtomicU64 = AtomicU64::new(0);
+
+    /// Reads cumulative byte counts; callers delimit their measurement outside fixture setup.
+    pub fn totals() -> (u64, u64) {
+        (
+            JOURNAL.load(Ordering::Relaxed),
+            CHAIN.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// Current composition authority wrapper, shared by Controller, replica supervisor and storage fences.
 pub const CONTROLLER_AUTHORITY_CHECKPOINT_SCHEMA: &str = "roboguide.controller-checkpoint/v60";
 

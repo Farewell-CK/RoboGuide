@@ -208,6 +208,11 @@ fn hex_digest(digest: ring::digest::Digest) -> String {
 /// Computes a length-delimited digest of all checkpoint chain identity fields and exact bytes.
 fn digest(schema: &str, sequence: u64, revision: u64, bytes: &[u8]) -> String {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    #[cfg(feature = "bench-checkpoint-bytes")]
+    crate::checkpoint_hash_measurement::CHAIN.fetch_add(
+        (CHAIN_SCHEMA.len() + schema.len() + 32 + bytes.len()) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     hash.update(CHAIN_SCHEMA.as_bytes());
     hash.update(&(schema.len() as u64).to_le_bytes());
     hash.update(schema.as_bytes());
