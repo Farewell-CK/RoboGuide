@@ -131,6 +131,8 @@ pub(crate) fn server_checkpoint_into(
     out.push_str(orchestration_escaped);
     out.push(',');
     out.push_str(tail_suffix);
+    #[cfg(all(test, target_os = "linux"))]
+    crate::tests::terminal_fields::project(&mut out);
     Ok(out)
 }
 

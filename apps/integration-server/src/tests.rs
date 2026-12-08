@@ -919,3 +919,6 @@ async fn controller_metrics_expose_durable_high_water() {
     .await
     .expect("metrics request completes");
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod terminal_fields;

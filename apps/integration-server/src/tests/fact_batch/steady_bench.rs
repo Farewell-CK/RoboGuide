@@ -117,6 +117,11 @@ fn seed(f: &Fixture, history: usize) {
         inner["runtime"].to_string().len(),
         inner["control"].to_string().len()
     );
+    let mut raw = raw;
+    if std::env::var_os("RG_BENCH_TERMINAL_PAIR").is_some() {
+        crate::tests::terminal_fields::install(&raw, f.directory.path(), history).unwrap();
+        crate::tests::terminal_fields::project(&mut raw);
+    }
     events
         .save_checkpoint(SERVER_CHECKPOINT_SCHEMA, &raw)
         .unwrap();
@@ -327,8 +332,16 @@ async fn steady_history_writer() {
         .unwrap();
     let read_us = recovery.elapsed().as_micros();
     assert_eq!(cold.event_sequence, initial_sequence + event_count);
+    let prototype = std::env::var_os("RG_BENCH_TERMINAL_PAIR").is_some();
+    crate::tests::terminal_fields::reset();
+    let file = f.directory.path().join("terminal-pair.json");
+    let decoded = if prototype {
+        crate::tests::terminal_fields::restore(&cold.checkpoint_json, &file).unwrap()
+    } else {
+        cold.checkpoint_json.clone()
+    };
     let restored = restore_application_wrapper(
-        serde_json::from_str(&cold.checkpoint_json).unwrap(),
+        serde_json::from_str(&decoded).unwrap(),
         &f.events,
         integration::GrpcNodeRouter::default(),
         domain::TimestampMs::new(batches * 465 + 3),
@@ -338,6 +351,18 @@ async fn steady_history_writer() {
     )
     .unwrap();
     let recover_us = recovery.elapsed().as_micros();
+    if prototype {
+        let expected = server_checkpoint_json(&f.controller.lock().unwrap()).unwrap();
+        assert!(
+            expected.as_bytes() == decoded.as_bytes(),
+            "original wrapper bytes differ"
+        );
+        assert!(restored.bridge.pending_dispatch_intents().is_empty());
+        std::fs::write(&file, b"damaged").unwrap();
+        assert!(crate::tests::terminal_fields::restore(&cold.checkpoint_json, &file).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(crate::tests::terminal_fields::restore(&cold.checkpoint_json, &file).is_err());
+    }
     assert_eq!(restored.orchestrator.mission_ids().len(), history);
     assert_eq!(restored.mission_admissions.len(), history);
     assert_eq!(restored.bridge.attempt_history().len(), history);
