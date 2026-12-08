@@ -264,3 +264,4 @@ Original records retain their status, date and language. / 原件保留原状态
 | [0260-scoped-scheduling-costs](0260-scoped-scheduling-costs.md) | ADR-0260: Role-scoped scheduling costs |
 | [0261-entity-planning-declarations](0261-entity-planning-declarations.md) | ADR-0261 Entity-scoped planning declarations |
 | [0262-embodied-memory-briefing-and-loop](0262-embodied-memory-briefing-and-loop.md) | ADR-0262: Embodied Memory Briefing, Physical-Age Freshness and Episodic Loop |
+| [0263-conditional-scoped-experience-and-auto-distillation](0263-conditional-scoped-experience-and-auto-distillation.md) | ADR-0263 Conditional scoped experience and automatic distillation |

@@ -26,7 +26,7 @@ from mission.deployment_recovery import (
     DeploymentRecoverySession,
     frozen_document,
 )
-from mission.embodied_evidence import PASSAGE_STATE_SCHEMA
+from mission.embodied_evidence import PASSAGE_CLEARANCE_REASONS, PASSAGE_STATE_SCHEMA
 from mission.grounding_context import (
     GroundingContextSnapshot,
     GroundingFreshness,
@@ -583,6 +583,8 @@ class MissionRequestEngine:
                 raise MissionRequestError(
                     "grounding evidence changed before approval; regenerate plan"
                 )
+        if not _fresh_recovery_bindings(original).issubset(_fresh_recovery_bindings(current)):
+            raise MissionRequestError("passage clearance changed before approval; regenerate plan")
         original_statuses = fresh_passage_statuses(original.state_evidence)
         for passage, statuses in fresh_passage_statuses(current.state_evidence).items():
             if len(statuses) > 1 and statuses != original_statuses.get(passage):
@@ -2021,3 +2023,32 @@ class MissionRequestEngine:
 def _plan_digest(plan: MissionPlan) -> str:
     """Compute the immutable approval identity of one canonical MissionPlan draft."""
     return canonical_plan_digest(plan.to_json())
+
+
+def _fresh_recovery_bindings(snapshot: GroundingContextSnapshot) -> set[tuple[str, str, str, str]]:
+    """Bind explicit loaded-access clearance to its attributed channel and verified prior."""
+    digests = {
+        item.artifact.get("content_digest")
+        for item in snapshot.memory_evidence
+        if item.content is not None
+        and item.artifact is not None
+        and isinstance(item.artifact.get("content_digest"), str)
+    }
+    result = set()
+    for state in snapshot.state_evidence:
+        if (
+            state.payload_schema != PASSAGE_STATE_SCHEMA
+            or state.freshness is not GroundingFreshness.FRESH
+        ):
+            continue
+        value = state.value
+        if (
+            not isinstance(value, dict)
+            or value.get("status") != "open"
+            or value.get("reason") not in PASSAGE_CLEARANCE_REASONS
+        ):
+            continue
+        digest = value.get("artifact_digest")
+        if isinstance(digest, str) and digest in digests:
+            result.add((state.object_id, state.source, state.channel_id, digest))
+    return result

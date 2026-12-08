@@ -712,7 +712,9 @@ def test_reader_excludes_valid_execution_group_memory_without_malformed_gap() ->
     snapshot = _reader(transport).capture("request-test", _dialogue(), 30)
 
     assert snapshot.memory_evidence == ()
-    assert snapshot.gaps == ()
+    assert [(g.code, g.detail.split()[-1]) for g in snapshot.gaps] == [
+        ("memory_candidate_excluded", "scope_not_global")
+    ]
 
 
 def test_reader_consumes_shared_rust_facade_contract_fixtures() -> None:
