@@ -56,8 +56,11 @@ fn hospital_node(f: &Fixture) -> LocalIntegrationEngine {
     }
     drop(journal);
     let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("ALTER TABLE execution_authority_v7 DROP COLUMN controller_acked_sequence")
-        .unwrap();
+    old.execute_batch(
+        "DROP INDEX node_execution_replay_pending;
+         ALTER TABLE execution_authority_v7 DROP COLUMN controller_acked_sequence",
+    )
+    .unwrap();
     drop(old);
     LocalIntegrationEngine::new(catalog, vec![Arc::new(Healthy) as Arc<dyn LocalDriver>]).unwrap()
 }

@@ -1535,3 +1535,73 @@ fn final_node_writer_explicitly_unlocks_duplicated_descriptors() {
     drop(inherited_inode);
     drop(reopened);
 }
+
+/// Upgrades a cursorless v15 file before indexing, keeps Unknown visible and removes only an ACKed terminal.
+#[test]
+fn replay_index_upgrades_cursorless_journal_and_tracks_exact_ack() {
+    let (_dir, path, journal) = journal();
+    let identity = spec("{}", "workflow", &["motor"]);
+    journal.prepare_dispatch("a", &identity).unwrap();
+    let terminal = journal
+        .record_status("a", 2, JournalStatus::Failed, "native error")
+        .unwrap();
+    journal.prepare_dispatch("b", &identity).unwrap();
+    let unknown = journal
+        .record_status(
+            "b",
+            3,
+            JournalStatus::ReconciliationRequired,
+            "original Unknown",
+        )
+        .unwrap();
+    drop(journal);
+    {
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "DROP INDEX node_execution_replay_pending;
+            ALTER TABLE execution_authority_v7 DROP COLUMN controller_acked_sequence",
+            )
+            .unwrap();
+    }
+    let reopened = ExecutionJournal::open(&path).unwrap();
+    let expected = [terminal.clone(), unknown.clone()];
+    assert_eq!(reopened.replay_records().unwrap(), expected);
+    {
+        let db = reopened.lock_connection().unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            15
+        );
+        let plan = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                authority::REPLAY_RECORDS_SQL
+            ))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("node_execution_replay_pending")),
+            "{plan:?}"
+        );
+    }
+    reopened
+        .acknowledge_terminal("a", 1, JournalStatus::Failed)
+        .unwrap();
+    reopened
+        .acknowledge_terminal("b", 3, JournalStatus::Completed)
+        .unwrap();
+    assert_eq!(reopened.replay_records().unwrap(), expected);
+    reopened
+        .acknowledge_terminal("a", 2, JournalStatus::Failed)
+        .unwrap();
+    drop(reopened);
+    let reopened = ExecutionJournal::open(&path).unwrap();
+    assert_eq!(reopened.replay_records().unwrap(), [unknown]);
+    assert_eq!(reopened.get("a").unwrap(), Some(terminal));
+}

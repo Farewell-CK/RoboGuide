@@ -174,6 +174,12 @@ pub(super) fn create_schema(connection: &mut Connection) -> Result<(), JournalEr
              NOT NULL DEFAULT 0 CHECK(controller_acked_sequence BETWEEN 0 AND sequence)",
         )?;
     }
+    // Install after the legacy ACK cursor upgrade so existing v15 journals are indexed atomically.
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS node_execution_replay_pending
+         ON execution_authority_v7(execution_id)
+         WHERE status NOT IN ('completed','failed','cancelled') OR controller_acked_sequence < sequence",
+    )?;
     if prior_version < 2 {
         // Rows created by v1 could already have called Local EAIOS. Migrate them conservatively.
         transaction.execute(

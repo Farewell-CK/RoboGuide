@@ -571,3 +571,6 @@ pub enum JournalError {
 #[cfg(test)]
 #[path = "../journal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod replay_bench;
