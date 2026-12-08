@@ -7,7 +7,7 @@ fn empty(events: state::SqliteEventLog) -> ControllerState {
     ControllerState {
         published_deployments: Default::default(),
         federation: Default::default(),
-        mission_admissions: BTreeMap::new(),
+        mission_admissions: Default::default(),
         memory_preparation: Default::default(),
         memory_use: Default::default(),
         memory_imports: BTreeMap::new(),

@@ -22,6 +22,40 @@ mod mission_binding;
 mod revision;
 mod task_lifecycle;
 
+/// Execution groups shared by speculative Control candidates until an actual group mutation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExecutionGroups(
+    Option<std::sync::Arc<BTreeMap<ExecutionGroupId, ExecutionGroup>>>,
+);
+
+impl ExecutionGroups {
+    /// Leaves an empty const-constructed ControlPlane allocation-free.
+    pub(super) const fn new() -> Self {
+        Self(None)
+    }
+}
+
+impl From<BTreeMap<ExecutionGroupId, ExecutionGroup>> for ExecutionGroups {
+    fn from(groups: BTreeMap<ExecutionGroupId, ExecutionGroup>) -> Self {
+        Self(Some(std::sync::Arc::new(groups)))
+    }
+}
+
+impl std::ops::Deref for ExecutionGroups {
+    type Target = BTreeMap<ExecutionGroupId, ExecutionGroup>;
+
+    fn deref(&self) -> &Self::Target {
+        static EMPTY: BTreeMap<ExecutionGroupId, ExecutionGroup> = BTreeMap::new();
+        self.0.as_deref().unwrap_or(&EMPTY)
+    }
+}
+
+impl std::ops::DerefMut for ExecutionGroups {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(self.0.get_or_insert_with(Default::default))
+    }
+}
+
 /// Runtime binding retained by a Mission Context independently of any one TaskExecution.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContextBinding {

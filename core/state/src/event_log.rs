@@ -341,6 +341,8 @@ pub struct SqliteEventLog {
     checkpoint_policy: CheckpointStoragePolicy,
     /// Last complete committed snapshot; shared copies never duplicate its byte buffer.
     checkpoint_cache: Arc<Mutex<Option<StoredCheckpoint>>>,
+    /// One empty serialization buffer recovered from a superseded snapshot.
+    checkpoint_buffer: Arc<Mutex<String>>,
     /// Original locally committed journal high-water, including revisions with no domain events.
     committed_authority_revision: Arc<Mutex<u64>>,
     /// Candidate cache installed only after the existing SQLite transaction commits.
@@ -654,6 +656,7 @@ impl SqliteEventLog {
             diagnostics: ports::DiagnosticHandle::default(),
             checkpoint_policy,
             checkpoint_cache: Arc::new(Mutex::new(checkpoint_cache)),
+            checkpoint_buffer: Default::default(),
             committed_authority_revision: Arc::new(Mutex::new(committed_authority_revision)),
             pending_checkpoint_cache: Arc::new(Mutex::new(None)),
             connection: Arc::new(Mutex::new(controller_storage::ManagedConnection::new(
@@ -777,8 +780,10 @@ impl SqliteEventLog {
             connection.query_row("SELECT COALESCE(MAX(sequence), 0) FROM events", [], |row| {
                 row.get(0)
             })?;
-        let checkpoint_sequence =
-            checkpoint_store::read(&connection)?.map_or(0, |stored| stored.snapshot.event_sequence);
+        let checkpoint_sequence = self
+            .cached_or_read_checkpoint(&connection)?
+            .0
+            .map_or(0, |snapshot| snapshot.event_sequence);
         Ok(max_sequence.max(checkpoint_sequence))
     }
 
@@ -805,6 +810,18 @@ impl SqliteEventLog {
         &self,
         connection: &Connection,
     ) -> Result<Option<Arc<PersistedCheckpoint>>, SqliteEventLogError> {
+        let (checkpoint, verified) = self.cached_or_read_checkpoint(connection)?;
+        if !verified {
+            authority_journal::validate(connection, checkpoint.as_deref())?;
+        }
+        Ok(checkpoint)
+    }
+
+    /// Reuses only a currently verified original snapshot; sequence-only callers also support events-only logs.
+    fn cached_or_read_checkpoint(
+        &self,
+        connection: &Connection,
+    ) -> Result<(Option<Arc<PersistedCheckpoint>>, bool), SqliteEventLogError> {
         let observed = timer_transaction::SqlWitness::observe(connection)?;
         let verified_match = connection.is_autocommit()
             && self
@@ -814,16 +831,17 @@ impl SqliteEventLog {
                 .as_ref()
                 .is_some_and(|w| w.is_verified() && w.sql == observed);
         if verified_match {
-            return Ok(self
-                .checkpoint_cache
-                .lock()
-                .map_err(|_| SqliteEventLogError::LockPoisoned)?
-                .as_ref()
-                .map(|stored| Arc::clone(&stored.snapshot)));
+            return Ok((
+                self.checkpoint_cache
+                    .lock()
+                    .map_err(|_| SqliteEventLogError::LockPoisoned)?
+                    .as_ref()
+                    .map(|stored| Arc::clone(&stored.snapshot)),
+                true,
+            ));
         }
         let checkpoint = checkpoint_store::read(connection)?.map(|stored| stored.snapshot);
-        authority_journal::validate(connection, checkpoint.as_deref())?;
-        Ok(checkpoint)
+        Ok((checkpoint, false))
     }
 
     /// Returns the verified committed checkpoint's event sequence without cloning its JSON payload.
@@ -930,6 +948,25 @@ impl SqliteEventLog {
         )
     }
 
+    /// Takes empty scratch space for the next application serialization. Capacity carries no authority.
+    pub fn take_checkpoint_buffer(&self) -> String {
+        self.checkpoint_buffer
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default()
+    }
+
+    /// Retains at most one empty checkpoint-sized allocation after rollback or replacement.
+    pub fn recycle_checkpoint_buffer(&self, mut buffer: String) {
+        if buffer.capacity() <= 64 * 1024 * 1024
+            && let Ok(mut slot) = self.checkpoint_buffer.lock()
+            && buffer.capacity() > slot.capacity()
+        {
+            buffer.clear();
+            *slot = buffer;
+        }
+    }
+
     /// Persists the actual producer's classification atomically with its original command receipt.
     pub fn save_checkpoint_with_class(
         &self,
@@ -941,7 +978,7 @@ impl SqliteEventLog {
         self.require_writes_enabled()?;
         self.observe_write_result(self.save_checkpoint_command_inner(
             schema,
-            checkpoint_json,
+            checkpoint_json.into(),
             command,
             class,
             false,
@@ -949,17 +986,17 @@ impl SqliteEventLog {
     }
 
     /// Binds `command.resulting_state_digest` directly from `checkpoint_json` once before persisting.
-    pub fn save_checkpoint_with_class_binding_digest(
+    pub fn save_checkpoint_with_class_binding_digest<'a>(
         &self,
         schema: &str,
-        checkpoint_json: &str,
+        checkpoint_json: impl Into<std::borrow::Cow<'a, str>>,
         command: ControlCommandJournalEntry,
         class: CommandJournalClass,
     ) -> Result<(), SqliteEventLogError> {
         self.require_writes_enabled()?;
         self.observe_write_result(self.save_checkpoint_command_inner(
             schema,
-            checkpoint_json,
+            checkpoint_json.into(),
             command,
             class,
             true,
@@ -970,7 +1007,7 @@ impl SqliteEventLog {
     fn save_checkpoint_command_inner(
         &self,
         schema: &str,
-        checkpoint_json: &str,
+        checkpoint_json: std::borrow::Cow<'_, str>,
         mut command: ControlCommandJournalEntry,
         class: CommandJournalClass,
         derive_state_digest: bool,
@@ -1031,30 +1068,33 @@ impl SqliteEventLog {
             .as_ref()
             .and_then(|port| port.controller_epoch())
             .or_else(|| Some("standalone".into()));
-        if derive_state_digest {
+        let journal_prefix = if derive_state_digest {
             if !command.resulting_state_digest.is_empty() {
                 return Err(SqliteEventLogError::Codec(
                     "binding state digest requires an empty resulting_state_digest".into(),
                 ));
             }
-            command.resulting_state_digest =
-                ControlCommandJournalEntry::state_digest_for_bytes(checkpoint_json.as_bytes());
+            let (digest, prefix) = authority_journal::JournalPrefix::bind(
+                previous.as_ref(),
+                checkpoint_json.as_bytes(),
+            );
+            command.resulting_state_digest = digest;
+            prefix
         } else {
-            command.validate_checkpoint_parts(schema, event_sequence, checkpoint_json)?;
-        }
-        {
-            let mut clean = self
-                .batch_clean_state
-                .lock()
-                .map_err(|_| SqliteEventLogError::LockPoisoned)?;
-            if clean
-                .as_ref()
-                .is_some_and(|state| state.expected_changes != connection.total_changes())
-            {
-                *clean = None;
-            }
-        }
+            command.validate_checkpoint_parts(schema, event_sequence, &checkpoint_json)?;
+            None
+        };
+        let before = connection.total_changes();
         let existed = authority_journal::existing(&connection, &command.command_id)?.is_some();
+        let verified_continuation = self
+            .batch_clean_state
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?
+            .as_ref()
+            .is_some_and(|state| state.expected_changes == before && state.continuation)
+            && !existed
+            && self.replicator.is_none()
+            && timer_transaction::has_no_triggers(&connection)?;
         authority_journal::insert(&connection, &command)?;
         if self.events_table == "controller_v3_events" {
             let prior: Option<String> = connection
@@ -1076,24 +1116,32 @@ impl SqliteEventLog {
                 params![command.command_id, class.as_str()],
             )?;
         }
-        let candidate = checkpoint_store::write(
+        let mut candidate = checkpoint_store::write(
             &connection,
             previous.as_ref(),
             self.checkpoint_policy,
             schema,
-            checkpoint_json,
+            checkpoint_json.into_owned(),
             event_sequence,
+            verified_continuation,
         )?;
+        candidate.journal_prefix = journal_prefix;
         {
-            let is_chain_delta =
-                previous.as_ref().is_some_and(|prev| prev.chain) && candidate.write_stats.delta;
             let mut clean = self
                 .batch_clean_state
                 .lock()
                 .map_err(|_| SqliteEventLogError::LockPoisoned)?;
             if let Some(state) = clean.as_mut() {
+                let journal_rows = 1 + u64::from(self.events_table == "controller_v3_events");
+                let accounted = previous.as_ref().is_some_and(|prior| {
+                    prior.chain
+                        && candidate.chain
+                        && prior.snapshot.schema == schema
+                        && before.checked_add(journal_rows + prior.continuation_changes(&candidate))
+                            == Some(connection.total_changes())
+                });
+                state.continuation &= state.expected_changes == before && !existed && accounted;
                 state.expected_changes = connection.total_changes();
-                state.delta_only &= is_chain_delta && !existed;
                 state.wrote_checkpoint = true;
             }
         }
@@ -1306,7 +1354,7 @@ impl SqliteEventLog {
             Some(timer_transaction::BatchCleanState {
                 expected_changes: start_witness.changes,
                 start: start_witness,
-                delta_only: true,
+                continuation: true,
                 wrote_checkpoint: false,
             })
         } else {
@@ -1425,7 +1473,7 @@ impl SqliteEventLog {
         let sql_witness = timer_transaction::SqlWitness::observe(&connection)?;
         let preserve_verified = clean.is_some_and(|state| {
             state.wrote_checkpoint
-                && state.delta_only
+                && state.continuation
                 && state.start.same_metadata_as(&sql_witness)
                 && state.expected_changes.checked_add(rev_changed as u64)
                     == Some(sql_witness.changes)
@@ -1441,10 +1489,16 @@ impl SqliteEventLog {
             .map_err(|_| SqliteEventLogError::LockPoisoned)?
             .take()
         {
-            *self
+            let retired = self
                 .checkpoint_cache
                 .lock()
-                .map_err(|_| SqliteEventLogError::LockPoisoned)? = Some(candidate);
+                .map_err(|_| SqliteEventLogError::LockPoisoned)?
+                .replace(candidate);
+            if let Some(retired) = retired
+                && let Ok(snapshot) = Arc::try_unwrap(retired.snapshot)
+            {
+                self.recycle_checkpoint_buffer(snapshot.checkpoint_json);
+            }
             true
         } else {
             false

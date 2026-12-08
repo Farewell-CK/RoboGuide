@@ -15,6 +15,8 @@ pub(super) struct SqlWitness {
     data_version: u64,
     /// Own DDL cannot borrow the prior authority snapshot.
     schema_version: u64,
+    /// TEMP DDL also fences a trigger created and removed within one writer transaction.
+    temp_schema_version: u64,
     /// Explicit storage generation remains independently sampled.
     user_version: u64,
     /// Journal locking cannot change under an unchanged witness.
@@ -28,6 +30,8 @@ impl SqlWitness {
             changes: connection.total_changes(),
             data_version: connection.query_row("PRAGMA data_version", [], |r| r.get(0))?,
             schema_version: connection.query_row("PRAGMA schema_version", [], |r| r.get(0))?,
+            temp_schema_version: connection
+                .query_row("PRAGMA temp.schema_version", [], |r| r.get(0))?,
             user_version: connection.query_row("PRAGMA user_version", [], |r| r.get(0))?,
             journal_mode: connection.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
         })
@@ -37,6 +41,7 @@ impl SqlWitness {
     pub(super) fn same_metadata_as(&self, other: &Self) -> bool {
         self.data_version == other.data_version
             && self.schema_version == other.schema_version
+            && self.temp_schema_version == other.temp_schema_version
             && self.user_version == other.user_version
             && self.journal_mode == other.journal_mode
     }
@@ -59,8 +64,8 @@ pub(super) struct BatchCleanState {
     pub(super) start: SqlWitness,
     /// Expected connection.total_changes() immediately before each own SQL write in this batch.
     pub(super) expected_changes: u64,
-    /// Remains true only while every checkpoint write in this batch appends a delta onto an existing chain.
-    pub(super) delta_only: bool,
+    /// Every checkpoint continued a verified same-schema chain with exactly accounted row writes.
+    pub(super) continuation: bool,
     /// Becomes true once at least one checkpoint write succeeds in this batch.
     pub(super) wrote_checkpoint: bool,
 }
@@ -70,7 +75,7 @@ pub(super) struct BatchCleanState {
 pub(super) struct CommittedSqlWitness {
     /// Observed inside the original transaction before unlocking the SQLite writer.
     pub(super) sql: SqlWitness,
-    /// Set only by a full checkpoint reread or a strictly trigger-free clean incremental delta continuation.
+    /// Set only by a full checkpoint reread or a strictly trigger-free clean incremental chain continuation.
     verified: bool,
 }
 

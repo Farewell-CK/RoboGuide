@@ -77,6 +77,15 @@ struct CheckpointTailView<'a> {
 pub(crate) fn server_checkpoint_json(
     controller: &ControllerState,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    server_checkpoint_into(controller, String::new())
+}
+
+/// Appends the current candidate into exclusively owned scratch space reclaimed after Commit.
+pub(crate) fn server_checkpoint_into(
+    controller: &ControllerState,
+    mut out: String,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    out.clear();
     let orchestration_escaped = controller
         .orchestrator
         .checkpoint_json_escaped_raw()
@@ -108,7 +117,7 @@ pub(crate) fn server_checkpoint_json(
     let tail_suffix = tail
         .strip_prefix('{')
         .ok_or("controller checkpoint wrapper tail encoding malformed")?;
-    let mut out = String::with_capacity(head.len() + orchestration_escaped.len() + tail.len() + 64);
+    out.reserve(head.len() + orchestration_escaped.len() + tail.len() + 64);
     out.push_str(head_prefix);
     out.push_str(r#","integration_json":"#);
     controller
@@ -153,7 +162,7 @@ mod checkpoint_serialization_tests {
             hazards: application::hazards::HazardState::default(),
             federation: application::federation::FederationState::default(),
             runtime_revisions: BTreeMap::new(),
-            mission_admissions: BTreeMap::new(),
+            mission_admissions: Default::default(),
             memory_preparation: application::memory_preparation::MemoryPreparationState::default(),
             memory_use: application::memory_use::MemoryUseState::default(),
             memory_handoffs: BTreeMap::new(),
@@ -191,7 +200,7 @@ mod checkpoint_serialization_tests {
                 .event_sink()
                 .replication_profile()
                 .map(str::to_string),
-            mission_admissions: controller.mission_admissions.clone(),
+            mission_admissions: (*controller.mission_admissions).clone(),
             memory_preparation: controller.memory_preparation.clone(),
             memory_use: controller.memory_use.clone(),
             memory_handoffs: controller.memory_handoffs.clone(),

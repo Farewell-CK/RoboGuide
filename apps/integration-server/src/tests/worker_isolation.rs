@@ -16,7 +16,7 @@ fn controller(events: &state::SqliteEventLog) -> Arc<Mutex<ControllerState>> {
             integration::GrpcNodeRouter::default(),
         ),
         orchestrator: MissionOrchestrator::new(),
-        mission_admissions: BTreeMap::new(),
+        mission_admissions: Default::default(),
         memory_imports: BTreeMap::new(),
         memory_preparation: Default::default(),
         memory_use: Default::default(),

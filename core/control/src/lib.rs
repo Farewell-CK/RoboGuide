@@ -565,7 +565,7 @@ pub struct ControlPlane {
     pub(crate) mission_binding_semantics:
         BTreeMap<domain::MissionId, domain::MissionBindingSemantics>,
     /// Dynamic Execution Groups owned by Group Manager.
-    pub(crate) groups: BTreeMap<ExecutionGroupId, ExecutionGroup>,
+    pub(crate) groups: group::ExecutionGroups,
     /// Committed replacement assignments awaiting Consume or Abort.
     pub(crate) pending_recovery_commitments:
         BTreeMap<(ExecutionGroupId, TaskRef, RoleId), CommittedRecoveryAssignment>,
@@ -965,7 +965,7 @@ impl ControlPlane {
             physical_entity_registry: None,
             registry_provenance: None,
             mission_binding_semantics: BTreeMap::new(),
-            groups: BTreeMap::new(),
+            groups: group::ExecutionGroups::new(),
             pending_recovery_commitments: BTreeMap::new(),
             max_status_age_ms,
             quota_ledger: QuotaLedger::new(),
@@ -1318,7 +1318,7 @@ impl ControlPlane {
             physical_entity_registry: None,
             registry_provenance: checkpoint.registry_provenance,
             mission_binding_semantics,
-            groups,
+            groups: groups.into(),
             pending_recovery_commitments,
             max_status_age_ms: checkpoint.max_status_age_ms,
             quota_ledger: checkpoint.quota_ledger,

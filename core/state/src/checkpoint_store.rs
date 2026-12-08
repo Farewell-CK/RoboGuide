@@ -42,6 +42,10 @@ pub struct CheckpointWriteStats {
 pub(super) struct StoredCheckpoint {
     /// Complete result reconstructed from the exact storage chain.
     pub(super) snapshot: Arc<PersistedCheckpoint>,
+    /// Optional SHA-256 state of a whole leading region of this snapshot's exact journal input.
+    pub(super) journal_prefix: Option<Arc<authority_journal::JournalPrefix>>,
+    /// Original baseline bytes available for an atomic bounded-chain rollover after verification.
+    baseline: Option<Arc<PersistedCheckpoint>>,
     /// Current durable chain revision; plain compatibility storage uses zero.
     revision: u64,
     /// Revision of the retained complete baseline.
@@ -65,6 +69,52 @@ pub(super) struct StoredCheckpoint {
 }
 
 impl StoredCheckpoint {
+    /// Rebinds the original baseline at a fresh storage revision for a new, one-delta chain.
+    /// The caller installs it atomically and only after validating the prior committed SQL witness.
+    fn rollover_base(&self) -> Result<Option<Self>, SqliteEventLogError> {
+        let Some(baseline) = self.baseline.as_ref() else {
+            return Ok(None);
+        };
+        if self.delta_rows < MAX_DELTAS {
+            return Ok(None);
+        }
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| SqliteEventLogError::Codec("checkpoint revision exhausted".into()))?;
+        let digest = digest(
+            &baseline.schema,
+            baseline.event_sequence,
+            revision,
+            baseline.checkpoint_json.as_bytes(),
+        );
+        Ok(Some(Self {
+            snapshot: baseline.clone(),
+            baseline: Some(baseline.clone()),
+            journal_prefix: None,
+            revision,
+            base_revision: revision,
+            base_digest: digest.clone(),
+            digest,
+            base_bytes: self.base_bytes,
+            delta_rows: 0,
+            delta_bytes: 0,
+            chain: true,
+            write_stats: CheckpointWriteStats::default(),
+            identity_cache: Default::default(),
+        }))
+    }
+
+    /// Number of physical row mutations expected from the original checkpoint writer alone.
+    pub(super) fn continuation_changes(&self, next: &Self) -> u64 {
+        let discarded = if self.base_revision == next.base_revision {
+            0
+        } else {
+            self.delta_rows as u64
+        };
+        2 + discarded
+    }
+
     /// Returns the exact immutable `checkpoint_identity(&self.snapshot)`, computing it at most once.
     pub(super) fn identity(&self) -> String {
         self.identity_cache
@@ -284,6 +334,8 @@ pub(super) fn read(
             base_digest: String::new(),
             digest: String::new(),
             base_bytes: baseline.checkpoint_json.len(),
+            baseline: None,
+            journal_prefix: None,
             snapshot: Arc::new(baseline),
             revision: 0,
             base_revision: 0,
@@ -367,6 +419,8 @@ pub(super) fn read(
         ));
     }
     Ok(Some(StoredCheckpoint {
+        baseline: None,
+        journal_prefix: None,
         snapshot: Arc::new(baseline),
         revision,
         base_revision: head.base_revision,
@@ -387,9 +441,16 @@ pub(super) fn write(
     previous: Option<&StoredCheckpoint>,
     policy: CheckpointStoragePolicy,
     schema: &str,
-    json: &str,
+    json: impl Into<String>,
     sequence: u64,
+    verified_continuation: bool,
 ) -> Result<StoredCheckpoint, SqliteEventLogError> {
+    let snapshot = Arc::new(PersistedCheckpoint {
+        schema: schema.into(),
+        checkpoint_json: json.into(),
+        event_sequence: sequence,
+    });
+    let json = snapshot.checkpoint_json.as_str();
     validate_snapshot(schema, json.as_bytes())?;
     if schema == crate::CONTROLLER_AUTHORITY_CHECKPOINT_SCHEMA {
         super::archive_operation::initialize(
@@ -404,6 +465,16 @@ pub(super) fn write(
     }
     let chain = policy == CheckpointStoragePolicy::Incremental
         || previous.is_some_and(|previous| previous.chain);
+    let rollover = if verified_continuation && policy == CheckpointStoragePolicy::Incremental {
+        previous
+            .filter(|previous| previous.chain && previous.snapshot.schema == schema)
+            .map(StoredCheckpoint::rollover_base)
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let previous = rollover.as_ref().or(previous);
     let revision = if chain {
         previous
             .map_or(Some(1), |previous| previous.revision.checked_add(1))
@@ -416,11 +487,6 @@ pub(super) fn write(
     } else {
         String::new()
     };
-    let snapshot = Arc::new(PersistedCheckpoint {
-        schema: schema.into(),
-        checkpoint_json: json.into(),
-        event_sequence: sequence,
-    });
     let delta = if chain && policy == CheckpointStoragePolicy::Incremental {
         previous
             .filter(|previous| {
@@ -463,6 +529,9 @@ pub(super) fn write(
             )?;
             (plain_digest.clone(), plain_digest)
         };
+        if rollover.is_some() {
+            connection.execute("DELETE FROM controller_checkpoint_deltas", [])?;
+        }
         connection.execute("INSERT INTO controller_checkpoint_deltas(revision, previous_revision, event_sequence, schema, base_digest, digest, delta_json)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![revision, previous.revision, sequence, schema, previous_digest, current_digest, encoded])?;
@@ -478,6 +547,8 @@ pub(super) fn write(
             },
         )?;
         return Ok(StoredCheckpoint {
+            baseline: previous.baseline.clone(),
+            journal_prefix: None,
             snapshot,
             revision,
             base_revision: previous.base_revision,
@@ -514,18 +585,21 @@ pub(super) fn write(
     } else {
         connection.execute("DELETE FROM controller_checkpoint_head", [])?;
     }
+    let base_bytes = json.len();
     Ok(StoredCheckpoint {
+        baseline: chain.then(|| snapshot.clone()),
+        journal_prefix: None,
         snapshot,
         revision,
         base_revision: revision,
         base_digest: current_digest.clone(),
         digest: current_digest,
-        base_bytes: json.len(),
+        base_bytes,
         delta_rows: 0,
         delta_bytes: 0,
         chain,
         write_stats: CheckpointWriteStats {
-            encoded_bytes: json.len() as u64,
+            encoded_bytes: base_bytes as u64,
             delta: false,
         },
         identity_cache: Arc::new(std::sync::OnceLock::new()),

@@ -318,7 +318,7 @@ fn restore_controller_from_log(
         federation: Default::default(),
         bridge,
         orchestrator,
-        mission_admissions: BTreeMap::new(),
+        mission_admissions: Default::default(),
         memory_imports: BTreeMap::new(),
         memory_preparation: Default::default(),
         memory_use: Default::default(),

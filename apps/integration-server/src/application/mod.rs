@@ -269,6 +269,11 @@ pub(crate) fn save_controller_checkpoint(
     log.save_checkpoint_with_command(crate::SERVER_CHECKPOINT_SCHEMA, checkpoint, command)
 }
 
+/// Checks the original write availability latch before scheduling a timer turn.
+pub(crate) fn timer_writer_enabled(log: &state::SqliteEventLog) -> bool {
+    log.require_writes_enabled().is_ok()
+}
+
 #[cfg(test)]
 mod journal_digest_tests {
     use super::*;

@@ -160,6 +160,15 @@ pub(crate) fn monitor(
     controller: &mut ControllerState,
     now: domain::TimestampMs,
 ) -> Result<(), String> {
+    if controller.hazards.watches.is_empty()
+        && controller
+            .bridge
+            .control()
+            .decision_policy_registry()
+            .is_none()
+    {
+        return Ok(());
+    }
     let commands = active_commands(controller);
     for (id, command) in &commands {
         if controller.hazards.watches.contains_key(id.as_str()) {
