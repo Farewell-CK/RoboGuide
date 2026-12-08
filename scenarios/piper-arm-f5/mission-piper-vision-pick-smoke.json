@@ -1,0 +1,130 @@
+{
+  "schema_version": "roboguide.mission-plan/v0.3",
+  "mission": {
+    "id": "mission-piper-vision-pick-smoke-001",
+    "objective": "Verify AgileX PiPER Cartesian IK (move_cartesian@v1) and Gemini 336L RGB-D vision-guided grasp (pick_object@v1) end-to-end"
+  },
+  "contexts": [
+    {
+      "id": "piper-vision-workbench-context",
+      "roles": [
+        {
+          "id": "manipulator",
+          "actor": "piper-arm"
+        }
+      ],
+      "relations": []
+    }
+  ],
+  "tasks": [
+    {
+      "id": "home-arm",
+      "description": "Move PiPER arm safely to home pose before vision capture",
+      "context_id": "piper-vision-workbench-context",
+      "depends_on": [],
+      "roles": [
+        {
+          "id": "arm-home",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "home",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "home",
+              "version": "v1"
+            },
+            "parameters": {
+              "pose": "home",
+              "speed_percent": 15
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "move-cartesian-hover",
+      "description": "Move gripper tip to a Cartesian tabletop hover point via 6-DoF DLS IK",
+      "context_id": "piper-vision-workbench-context",
+      "depends_on": [
+        "home-arm"
+      ],
+      "roles": [
+        {
+          "id": "arm-cartesian",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "move_cartesian",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "move_cartesian",
+              "version": "v1"
+            },
+            "parameters": {
+              "x": 0.32,
+              "y": 0.0,
+              "z": 0.16,
+              "yaw_rad": 0.0,
+              "speed_percent": 15
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "vision-pick-red-cube",
+      "description": "Localize `red cube` via RGB-D camera, solve top-down grasp IK, pick and place to tray, and retract home",
+      "context_id": "piper-vision-workbench-context",
+      "depends_on": [
+        "move-cartesian-hover"
+      ],
+      "roles": [
+        {
+          "id": "arm-vision-pick",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "pick_object",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "pick_object",
+              "version": "v1"
+            },
+            "parameters": {
+              "target_object": "red cube",
+              "approach_height_m": 0.09,
+              "place_above_pose": "place_above",
+              "place_pose": "place",
+              "return_pose": "home",
+              "open_width_m": 0.08,
+              "effort_nm": 0.8,
+              "speed_percent": 15
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

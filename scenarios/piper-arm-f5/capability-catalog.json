@@ -1,0 +1,667 @@
+{
+  "schema_version": "roboguide.capability-catalog/v0.3",
+  "capabilities": [
+    {
+      "contract": {
+        "namespace": "manipulation",
+        "name": "gripper",
+        "version": "v1"
+      },
+      "description": "Actuate the parallel gripper on an AgileX PiPER robotic arm within configured width and effort limits.",
+      "attributes": [
+        {
+          "name": "arm-model",
+          "type": "string",
+          "description": "Deployment-declared manipulator hardware model."
+        },
+        {
+          "name": "dof",
+          "type": "integer",
+          "description": "Number of articulated arm degrees of freedom."
+        },
+        {
+          "name": "has-gripper",
+          "type": "boolean",
+          "description": "Whether the arm carries an actuated parallel gripper."
+        },
+        {
+          "name": "stationary-base",
+          "type": "boolean",
+          "description": "Whether the manipulator base is fixed to a workbench."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "manipulation",
+        "name": "home",
+        "version": "v1"
+      },
+      "description": "Move the robotic arm to a validated semantic home or park pose from poses.yaml.",
+      "attributes": [
+        {
+          "name": "arm-model",
+          "type": "string",
+          "description": "Deployment-declared manipulator hardware model."
+        },
+        {
+          "name": "dof",
+          "type": "integer",
+          "description": "Number of articulated arm degrees of freedom."
+        },
+        {
+          "name": "has-gripper",
+          "type": "boolean",
+          "description": "Whether the arm carries an actuated parallel gripper."
+        },
+        {
+          "name": "stationary-base",
+          "type": "boolean",
+          "description": "Whether the manipulator base is fixed to a workbench."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "manipulation",
+        "name": "move_cartesian",
+        "version": "v1"
+      },
+      "description": "Move the manipulator tool tip to a validated Cartesian pose in base_link using fail-closed 6-DoF DLS IK.",
+      "attributes": [
+        {
+          "name": "arm-model",
+          "type": "string",
+          "description": "Deployment-declared manipulator hardware model."
+        },
+        {
+          "name": "cartesian-ik",
+          "type": "boolean",
+          "description": "Whether the node supports Cartesian inverse kinematics."
+        },
+        {
+          "name": "dof",
+          "type": "integer",
+          "description": "Number of articulated arm degrees of freedom."
+        },
+        {
+          "name": "has-gripper",
+          "type": "boolean",
+          "description": "Whether the arm carries an actuated parallel gripper."
+        },
+        {
+          "name": "stationary-base",
+          "type": "boolean",
+          "description": "Whether the manipulator base is fixed to a workbench."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "manipulation",
+        "name": "move_joint",
+        "version": "v1"
+      },
+      "description": "Move the 6-DoF manipulator to a named pose or explicit joint-angle vector validated against soft limits and the 3-D geofence.",
+      "attributes": [
+        {
+          "name": "arm-model",
+          "type": "string",
+          "description": "Deployment-declared manipulator hardware model."
+        },
+        {
+          "name": "dof",
+          "type": "integer",
+          "description": "Number of articulated arm degrees of freedom."
+        },
+        {
+          "name": "has-gripper",
+          "type": "boolean",
+          "description": "Whether the arm carries an actuated parallel gripper."
+        },
+        {
+          "name": "stationary-base",
+          "type": "boolean",
+          "description": "Whether the manipulator base is fixed to a workbench."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "manipulation",
+        "name": "pick_and_place",
+        "version": "v1"
+      },
+      "description": "Execute a validated multi-stage pick-and-place handover cycle using semantic poses.",
+      "attributes": [
+        {
+          "name": "arm-model",
+          "type": "string",
+          "description": "Deployment-declared manipulator hardware model."
+        },
+        {
+          "name": "dof",
+          "type": "integer",
+          "description": "Number of articulated arm degrees of freedom."
+        },
+        {
+          "name": "has-gripper",
+          "type": "boolean",
+          "description": "Whether the arm carries an actuated parallel gripper."
+        },
+        {
+          "name": "stationary-base",
+          "type": "boolean",
+          "description": "Whether the manipulator base is fixed to a workbench."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "manipulation",
+        "name": "pick_object",
+        "version": "v1"
+      },
+      "description": "Localize a semantic target object via RGB-D vision and execute a fail-closed top-down grasp and placement workflow.",
+      "attributes": [
+        {
+          "name": "arm-model",
+          "type": "string",
+          "description": "Deployment-declared manipulator hardware model."
+        },
+        {
+          "name": "camera-model",
+          "type": "string",
+          "description": "Calibrated RGB-D camera model used for localization."
+        },
+        {
+          "name": "dof",
+          "type": "integer",
+          "description": "Number of articulated arm degrees of freedom."
+        },
+        {
+          "name": "has-gripper",
+          "type": "boolean",
+          "description": "Whether the arm carries an actuated parallel gripper."
+        },
+        {
+          "name": "stationary-base",
+          "type": "boolean",
+          "description": "Whether the manipulator base is fixed to a workbench."
+        },
+        {
+          "name": "vision-guided",
+          "type": "boolean",
+          "description": "Whether eye-to-hand RGB-D vision localization is active."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "mobility",
+        "name": "navigate",
+        "version": "v1"
+      },
+      "description": "Navigate a mobile carrier to a semantic destination.",
+      "attributes": [
+        {
+          "name": "base-type",
+          "type": "string",
+          "description": "Deployment-declared platform category such as legged, wheeled or flying."
+        },
+        {
+          "name": "supports-floor-transition",
+          "type": "boolean",
+          "description": "Whether this deployment supports navigation between floors."
+        }
+      ]
+    },
+    {
+      "contract": {
+        "namespace": "task",
+        "name": "delegate",
+        "version": "v1"
+      },
+      "description": "Delegate one local goal to a mobile robot task runtime admitted under its deployment profile.",
+      "attributes": [
+        {
+          "name": "task-profile",
+          "type": "string",
+          "description": "Deployment profile of the receiving local task runtime."
+        }
+      ]
+    }
+  ],
+  "operations": [
+    {
+      "operation": {
+        "namespace": "manipulation",
+        "name": "gripper",
+        "version": "v1"
+      },
+      "description": "Open, close, or set a target width on the PiPER parallel gripper.",
+      "parameters": [
+        {
+          "name": "action",
+          "type": "string",
+          "required": false,
+          "description": "Semantic gripper action such as open or close."
+        },
+        {
+          "name": "effort_nm",
+          "type": "number",
+          "required": false,
+          "description": "Target gripping torque in N*m within configured bounds."
+        },
+        {
+          "name": "speed_percent",
+          "type": "integer",
+          "required": false,
+          "description": "Optional speed percentage cap."
+        },
+        {
+          "name": "width_m",
+          "type": "number",
+          "required": false,
+          "description": "Explicit target gripper opening width in metres."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "manipulation",
+          "name": "gripper",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "manipulation",
+        "name": "home",
+        "version": "v1"
+      },
+      "description": "Move the PiPER arm to a validated semantic pose (defaults to home).",
+      "parameters": [
+        {
+          "name": "pose",
+          "type": "string",
+          "required": false,
+          "description": "Named semantic pose in poses.yaml (e.g. home, ready, rest)."
+        },
+        {
+          "name": "speed_percent",
+          "type": "integer",
+          "required": false,
+          "description": "Motion speed percentage capped by safety configuration."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "manipulation",
+          "name": "home",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "manipulation",
+        "name": "move_cartesian",
+        "version": "v1"
+      },
+      "description": "Move the PiPER gripper tip to a target (x, y, z) coordinate in base_link.",
+      "parameters": [
+        {
+          "name": "max_radial_tilt_deg",
+          "type": "number",
+          "required": false,
+          "description": "Maximum allowed wrist radial tilt in degrees during IK search."
+        },
+        {
+          "name": "speed_percent",
+          "type": "integer",
+          "required": false,
+          "description": "Motion speed percentage capped by safety configuration."
+        },
+        {
+          "name": "x",
+          "type": "number",
+          "required": true,
+          "description": "Target gripper tip X coordinate in base_link (metres)."
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "required": true,
+          "description": "Target gripper tip Y coordinate in base_link (metres)."
+        },
+        {
+          "name": "yaw_rad",
+          "type": "number",
+          "required": false,
+          "description": "Desired top-down gripper yaw angle in radians."
+        },
+        {
+          "name": "z",
+          "type": "number",
+          "required": true,
+          "description": "Target gripper tip Z coordinate in base_link (metres)."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "manipulation",
+          "name": "move_cartesian",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "manipulation",
+        "name": "move_joint",
+        "version": "v1"
+      },
+      "description": "Move the PiPER arm to a named pose or explicit 6-DoF joint angles in radians.",
+      "parameters": [
+        {
+          "name": "j1",
+          "type": "number",
+          "required": false,
+          "description": "Joint 1 target angle in radians."
+        },
+        {
+          "name": "j2",
+          "type": "number",
+          "required": false,
+          "description": "Joint 2 target angle in radians."
+        },
+        {
+          "name": "j3",
+          "type": "number",
+          "required": false,
+          "description": "Joint 3 target angle in radians."
+        },
+        {
+          "name": "j4",
+          "type": "number",
+          "required": false,
+          "description": "Joint 4 target angle in radians."
+        },
+        {
+          "name": "j5",
+          "type": "number",
+          "required": false,
+          "description": "Joint 5 target angle in radians."
+        },
+        {
+          "name": "j6",
+          "type": "number",
+          "required": false,
+          "description": "Joint 6 target angle in radians."
+        },
+        {
+          "name": "pose",
+          "type": "string",
+          "required": false,
+          "description": "Named semantic pose in poses.yaml."
+        },
+        {
+          "name": "speed_percent",
+          "type": "integer",
+          "required": false,
+          "description": "Motion speed percentage capped by safety configuration."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "manipulation",
+          "name": "move_joint",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "manipulation",
+        "name": "pick_and_place",
+        "version": "v1"
+      },
+      "description": "Execute a semantic pick-and-place transfer cycle with fail-closed trajectory validation.",
+      "parameters": [
+        {
+          "name": "effort_nm",
+          "type": "number",
+          "required": false,
+          "description": "Gripping torque in N*m."
+        },
+        {
+          "name": "grasp_width_m",
+          "type": "number",
+          "required": false,
+          "description": "Closed gripper grasp width in metres."
+        },
+        {
+          "name": "open_width_m",
+          "type": "number",
+          "required": false,
+          "description": "Open gripper clearance width in metres."
+        },
+        {
+          "name": "pick_above_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named pre-grasp hover pose."
+        },
+        {
+          "name": "pick_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named grasp pose."
+        },
+        {
+          "name": "place_above_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named pre-release hover pose."
+        },
+        {
+          "name": "place_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named release pose."
+        },
+        {
+          "name": "return_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named safe return pose after release."
+        },
+        {
+          "name": "speed_percent",
+          "type": "integer",
+          "required": false,
+          "description": "Motion speed percentage capped by safety configuration."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "manipulation",
+          "name": "pick_and_place",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "manipulation",
+        "name": "pick_object",
+        "version": "v1"
+      },
+      "description": "Localize a semantic target object via RGB-D vision and execute a fail-closed grasp and placement.",
+      "parameters": [
+        {
+          "name": "approach_height_m",
+          "type": "number",
+          "required": false,
+          "description": "Vertical pre-grasp approach clearance above the target in metres."
+        },
+        {
+          "name": "effort_nm",
+          "type": "number",
+          "required": false,
+          "description": "Gripping torque in N*m."
+        },
+        {
+          "name": "grasp_width_m",
+          "type": "number",
+          "required": false,
+          "description": "Explicit closed gripper grasp width in metres."
+        },
+        {
+          "name": "max_radial_tilt_deg",
+          "type": "number",
+          "required": false,
+          "description": "Maximum allowed wrist radial tilt in degrees."
+        },
+        {
+          "name": "open_width_m",
+          "type": "number",
+          "required": false,
+          "description": "Open gripper clearance width in metres."
+        },
+        {
+          "name": "place_above_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named pre-release hover pose."
+        },
+        {
+          "name": "place_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named release pose."
+        },
+        {
+          "name": "place_target",
+          "type": "string",
+          "required": false,
+          "description": "Dynamic vision-localized release target such as aruco:1."
+        },
+        {
+          "name": "place_x",
+          "type": "number",
+          "required": false,
+          "description": "Explicit release X coordinate in base_link (metres)."
+        },
+        {
+          "name": "place_y",
+          "type": "number",
+          "required": false,
+          "description": "Explicit release Y coordinate in base_link (metres)."
+        },
+        {
+          "name": "place_yaw_rad",
+          "type": "number",
+          "required": false,
+          "description": "Explicit release yaw angle in radians."
+        },
+        {
+          "name": "place_z",
+          "type": "number",
+          "required": false,
+          "description": "Explicit release Z coordinate in base_link (metres)."
+        },
+        {
+          "name": "place_z_offset_m",
+          "type": "number",
+          "required": false,
+          "description": "Vertical Z clearance above dynamic place_target in metres."
+        },
+        {
+          "name": "return_pose",
+          "type": "string",
+          "required": false,
+          "description": "Named safe return pose after release."
+        },
+        {
+          "name": "skip_place",
+          "type": "boolean",
+          "required": false,
+          "description": "If true, lift object and return without releasing."
+        },
+        {
+          "name": "speed_percent",
+          "type": "integer",
+          "required": false,
+          "description": "Motion speed percentage capped by safety configuration."
+        },
+        {
+          "name": "target_object",
+          "type": "string",
+          "required": true,
+          "description": "Natural-language label or aruco:<id> marker to localize and grasp."
+        },
+        {
+          "name": "z_offset_m",
+          "type": "number",
+          "required": false,
+          "description": "Optional Z adjustment offset applied to localized grasp height in metres."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "manipulation",
+          "name": "pick_object",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "mobility",
+        "name": "navigate",
+        "version": "v1"
+      },
+      "description": "Navigate a mobile carrier to a semantic destination while retaining Local How.",
+      "parameters": [
+        {
+          "name": "destination",
+          "type": "string",
+          "required": true,
+          "description": "Semantic destination reference."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "mobility",
+          "name": "navigate",
+          "version": "v1"
+        }
+      ]
+    },
+    {
+      "operation": {
+        "namespace": "task",
+        "name": "delegate",
+        "version": "v1"
+      },
+      "description": "Submit a bounded local outcome to a mobile task runtime under its deployed profile.",
+      "parameters": [
+        {
+          "name": "profile",
+          "type": "string",
+          "required": true,
+          "description": "Exact deployed task profile admitted by the receiving runtime."
+        }
+      ],
+      "required_capabilities": [
+        {
+          "namespace": "task",
+          "name": "delegate",
+          "version": "v1"
+        }
+      ]
+    }
+  ]
+}

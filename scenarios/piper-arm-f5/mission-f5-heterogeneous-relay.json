@@ -1,0 +1,130 @@
+{
+  "schema_version": "roboguide.mission-plan/v0.3",
+  "mission": {
+    "id": "mission-f5-heterogeneous-relay-001",
+    "objective": "F5 heterogeneous relay: mobile robot arrives at workbench, causally unlocking AgileX PiPER arm to pick and load item onto mobile carrier before delivery"
+  },
+  "contexts": [
+    {
+      "id": "f5-relay-context",
+      "roles": [
+        {
+          "id": "carrier",
+          "actor": "mobile-carrier"
+        },
+        {
+          "id": "workbench-arm",
+          "actor": "piper-arm"
+        }
+      ],
+      "relations": []
+    }
+  ],
+  "tasks": [
+    {
+      "id": "mobile-approach-workbench",
+      "description": "Mobile quadruped/UGV navigates to the PiPER workbench handover zone",
+      "context_id": "f5-relay-context",
+      "depends_on": [],
+      "roles": [
+        {
+          "id": "carrier-approach",
+          "actor": "mobile-carrier",
+          "capability": "mobility",
+          "contract": {
+            "namespace": "mobility",
+            "name": "navigate",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "carrier",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "mobility",
+              "name": "navigate",
+              "version": "v1"
+            },
+            "parameters": {
+              "destination": "piper-workbench-handover"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "piper-pick-and-handover",
+      "description": "Causally unlocked after mobile arrival: PiPER picks workpiece and places it onto carrier tray",
+      "context_id": "f5-relay-context",
+      "depends_on": [
+        "mobile-approach-workbench"
+      ],
+      "roles": [
+        {
+          "id": "arm-handover",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "pick_and_place",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "workbench-arm",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "pick_and_place",
+              "version": "v1"
+            },
+            "parameters": {
+              "pick_above_pose": "pick_above",
+              "pick_pose": "pick",
+              "place_above_pose": "place_above",
+              "place_pose": "place",
+              "return_pose": "home",
+              "open_width_m": 0.06,
+              "grasp_width_m": 0.015,
+              "effort_nm": 0.8,
+              "speed_percent": 15
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "mobile-deliver-payload",
+      "description": "Causally unlocked after PiPER returns safely to home: mobile carrier delivers payload to destination",
+      "context_id": "f5-relay-context",
+      "depends_on": [
+        "piper-pick-and-handover"
+      ],
+      "roles": [
+        {
+          "id": "carrier-deliver",
+          "actor": "mobile-carrier",
+          "capability": "mobility",
+          "contract": {
+            "namespace": "mobility",
+            "name": "navigate",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "carrier",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "mobility",
+              "name": "navigate",
+              "version": "v1"
+            },
+            "parameters": {
+              "destination": "f5-delivery-station"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
