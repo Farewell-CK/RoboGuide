@@ -1,4 +1,5 @@
 //! Isolated measurement of two exact Runtime fields from the all-terminal synthetic cohort.
+pub(in crate::tests) mod mission_plans;
 use crate::ServerCheckpoint;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -59,6 +60,9 @@ fn escaped(runtime: &str) -> Result<String> {
 /// Publishes a private, immutable pair of original JSON values before measuring any hot revisions.
 pub(super) fn install(wrapper: &str, dir: &Path, history: usize) -> Result<()> {
     let server: ServerCheckpoint = serde_json::from_str(wrapper)?;
+    if std::env::var_os("RG_BENCH_MISSION_PLANS").is_some() {
+        mission_plans::install(&server.orchestration_json, dir, history)?;
+    }
     let integration: Integration = serde_json::from_str(&server.integration_json)?;
     let runtime = integration.runtime.get();
     let fields: Fields = serde_json::from_str(runtime)?;
@@ -110,6 +114,7 @@ pub(super) fn install(wrapper: &str, dir: &Path, history: usize) -> Result<()> {
 
 /// The caller will keep the complete wrapper if even one original Runtime byte changed.
 pub(crate) fn project(wrapper: &mut String) {
+    mission_plans::project(wrapper);
     RUNTIME_FRAGMENTS.with_borrow(|words| {
         if let Some((full, hot)) = words
             && let Some(at) = wrapper
@@ -124,6 +129,7 @@ pub(crate) fn project(wrapper: &mut String) {
 
 /// Drops both process-local strings before exercising recovery from the stored reference and file.
 pub(super) fn reset() {
+    mission_plans::reset();
     RUNTIME_FRAGMENTS.with(|w| w.replace(None));
 }
 

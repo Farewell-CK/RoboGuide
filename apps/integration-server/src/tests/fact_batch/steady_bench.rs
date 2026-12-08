@@ -335,10 +335,17 @@ async fn steady_history_writer() {
     let prototype = std::env::var_os("RG_BENCH_TERMINAL_PAIR").is_some();
     crate::tests::terminal_fields::reset();
     let file = f.directory.path().join("terminal-pair.json");
+    let plan_file = f.directory.path().join("terminal-plans.json");
+    let with_plans = std::env::var_os("RG_BENCH_MISSION_PLANS").is_some();
     let decoded = if prototype {
         crate::tests::terminal_fields::restore(&cold.checkpoint_json, &file).unwrap()
     } else {
         cold.checkpoint_json.clone()
+    };
+    let decoded = if with_plans {
+        crate::tests::terminal_fields::mission_plans::restore(&decoded, &plan_file).unwrap()
+    } else {
+        decoded
     };
     let restored = restore_application_wrapper(
         serde_json::from_str(&decoded).unwrap(),
@@ -358,6 +365,28 @@ async fn steady_history_writer() {
             "original wrapper bytes differ"
         );
         assert!(restored.bridge.pending_dispatch_intents().is_empty());
+        if with_plans {
+            let original = std::fs::read(&plan_file).unwrap();
+            let mut changed = original.clone();
+            let i = changed.iter().position(|&b| b == b'x').unwrap();
+            changed[i] = b'y';
+            std::fs::write(&plan_file, changed).unwrap();
+            assert!(
+                crate::tests::terminal_fields::mission_plans::restore(
+                    &cold.checkpoint_json,
+                    &plan_file
+                )
+                .is_err()
+            );
+            std::fs::remove_file(&plan_file).unwrap();
+            assert!(
+                crate::tests::terminal_fields::mission_plans::restore(
+                    &cold.checkpoint_json,
+                    &plan_file
+                )
+                .is_err()
+            );
+        }
         std::fs::write(&file, b"damaged").unwrap();
         assert!(crate::tests::terminal_fields::restore(&cold.checkpoint_json, &file).is_err());
         std::fs::remove_file(&file).unwrap();
