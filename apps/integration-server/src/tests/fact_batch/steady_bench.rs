@@ -3,14 +3,14 @@ use super::*;
 use std::time::Instant;
 
 /// Completes synthetic one-role work through the actual reducer before measuring any samples.
-fn seed(f: &Fixture, history: usize) {
+fn seed(f: &Fixture, begin: usize, end: usize, report: bool) {
     let now = domain::TimestampMs::new(2);
     let corr = domain::CorrelationId::new("history").unwrap();
     let mut c = f.controller.lock().unwrap();
     let mut events = f.events.clone();
     let input = "x".repeat(5250);
     events.begin_batch().unwrap();
-    for i in 0..history {
+    for i in begin..end {
         let name = format!("history-{i:03}");
         let id = domain::MissionId::new(&name).unwrap();
         let group = domain::ExecutionGroupId::new(format!("group-{name}")).unwrap();
@@ -103,20 +103,22 @@ fn seed(f: &Fixture, history: usize) {
                 .collect::<Vec<_>>(),
         );
     }
-    assert_eq!(c.bridge.attempt_history().len(), history);
+    assert_eq!(c.bridge.attempt_history().len(), end);
     let raw = server_checkpoint_json(&c).unwrap();
-    if history == 222 {
+    if report && end == 222 {
         assert!((4_450_000..4_550_000).contains(&raw.len()));
     }
-    let wrapper: ServerCheckpoint = serde_json::from_str(&raw).unwrap();
-    let inner: serde_json::Value = serde_json::from_str(&wrapper.integration_json).unwrap();
-    println!(
-        "history bytes={} orchestration_raw={} runtime_raw={} control_raw={}",
-        raw.len(),
-        wrapper.orchestration_json.len(),
-        inner["runtime"].to_string().len(),
-        inner["control"].to_string().len()
-    );
+    if report {
+        let wrapper: ServerCheckpoint = serde_json::from_str(&raw).unwrap();
+        let inner: serde_json::Value = serde_json::from_str(&wrapper.integration_json).unwrap();
+        println!(
+            "history bytes={} orchestration_raw={} runtime_raw={} control_raw={}",
+            raw.len(),
+            wrapper.orchestration_json.len(),
+            inner["runtime"].to_string().len(),
+            inner["control"].to_string().len()
+        );
+    }
     events
         .save_checkpoint(SERVER_CHECKPOINT_SCHEMA, &raw)
         .unwrap();
@@ -183,7 +185,26 @@ async fn steady_history_writer() {
         f.ack(i, 1).await;
     }
     let history = std::env::var("RG_BENCH_HISTORY").map_or(222, |s| s.parse().unwrap());
-    seed(&f, history);
+    let mut seqs = [1; 3];
+    // Very large fixture construction spans several real transport leases. Service the same
+    // peers between setup transactions, then start all sample counters after the final seed.
+    if history > 222 {
+        for begin in (0..history).step_by(32) {
+            let end = (begin + 32).min(history);
+            seed(&f, begin, end, end == history);
+            let mut deliveries = Vec::new();
+            for (index, seq) in seqs.iter_mut().enumerate() {
+                *seq += 1;
+                deliveries.push(f.heartbeat(index, *seq, 2).await);
+            }
+            f.run(deliveries).unwrap();
+            for (index, seq) in seqs.iter().enumerate() {
+                f.ack(index, *seq).await;
+            }
+        }
+    } else {
+        seed(&f, 0, history, true);
+    }
     f.controller
         .lock()
         .unwrap()
@@ -201,7 +222,6 @@ async fn steady_history_writer() {
         .unwrap();
     let batches: u64 = std::env::var("RG_BENCH_BATCHES").map_or(72, |s| s.parse().unwrap());
     assert!(batches > 0);
-    let mut seqs = [1; 3];
     let mut facts = 0;
     let mut compactions = 0;
     let mut samples = Vec::new();
