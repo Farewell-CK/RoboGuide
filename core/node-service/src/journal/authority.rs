@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Ordered reconnect read supported by the partial index installed in storage::create_schema.
+pub(super) const REPLAY_RECORDS_SQL: &str =
+    "SELECT execution_id, invocation_content, invocation_digest, workflow_digest,
+                    resource_ids, local_handle, cancellation_requested, sequence, status, reason
+             FROM execution_authority_v7 WHERE status NOT IN ('completed','failed','cancelled')
+             OR controller_acked_sequence < sequence ORDER BY execution_id";
+
 impl ExecutionJournal {
     /// Durably admits one exact Controller-authorized Memory import before local side effects.
     pub fn prepare_memory_import(
@@ -762,12 +769,7 @@ impl ExecutionJournal {
 
     /// Returns active executions and terminal facts still awaiting Controller commit, in stable order.
     pub fn replay_records(&self) -> Result<Vec<JournalExecution>, JournalError> {
-        self.query_records(
-            "SELECT execution_id, invocation_content, invocation_digest, workflow_digest,
-                    resource_ids, local_handle, cancellation_requested, sequence, status, reason
-             FROM execution_authority_v7 WHERE status NOT IN ('completed','failed','cancelled')
-             OR controller_acked_sequence < sequence ORDER BY execution_id",
-        )
+        self.query_records(REPLAY_RECORDS_SQL)
     }
 
     /// Reads a bounded live producer set without reviving terminal execution history.
