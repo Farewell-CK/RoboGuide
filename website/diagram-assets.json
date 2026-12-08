@@ -60,9 +60,9 @@
       "evidence_sha256": {
         "mission/src/mission/request_engine.py": "b76e3856e81ded875fbc154e11c53d0c97eb9b89f4d5e04867c59e91c80afee0",
         "mission/src/roboguide_workbench/task_tools.py": "ba2829742295ed7e78f9c5dd3c2e533ead22173fa7d0cf75b372a0d3e7e5cbb5",
-        "apps/integration-server/src/main.rs": "b0d927ca5b70b24a8eeeb33b3eb82d33316815dbf3fccc15331938292dc904b0",
+        "apps/integration-server/src/main.rs": "6c76d319381a676e3cb4cc085c414b5ba2c7e111306019579727072430ad5543",
         "core/orchestration/src/lib.rs": "2aae4abdb3fee08c2a7740532b67675f12d691956c482aad6db2fd21cd7637ba",
-        "core/control/src/lib.rs": "12cbdc02d9f86fd0431a5ab99dc239ace89a7082e6bd5b0ce73fdcbd3a808f14",
+        "core/control/src/lib.rs": "9b3a32c50c00b376c0b854bc5a0adf494b6b3c66072a2f1821cee48f23bc9060",
         "core/runtime/src/lib.rs": "2e188e1188aa4d38ebbd9f29ba99ae42717d9d6183170ddbe02be8b8f6ea8dd7",
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
@@ -143,9 +143,9 @@
       "evidence_sha256": {
         "mission/src/mission/request_engine.py": "b76e3856e81ded875fbc154e11c53d0c97eb9b89f4d5e04867c59e91c80afee0",
         "mission/src/roboguide_workbench/task_tools.py": "ba2829742295ed7e78f9c5dd3c2e533ead22173fa7d0cf75b372a0d3e7e5cbb5",
-        "apps/integration-server/src/main.rs": "b0d927ca5b70b24a8eeeb33b3eb82d33316815dbf3fccc15331938292dc904b0",
+        "apps/integration-server/src/main.rs": "6c76d319381a676e3cb4cc085c414b5ba2c7e111306019579727072430ad5543",
         "core/orchestration/src/lib.rs": "2aae4abdb3fee08c2a7740532b67675f12d691956c482aad6db2fd21cd7637ba",
-        "core/control/src/lib.rs": "12cbdc02d9f86fd0431a5ab99dc239ace89a7082e6bd5b0ce73fdcbd3a808f14",
+        "core/control/src/lib.rs": "9b3a32c50c00b376c0b854bc5a0adf494b6b3c66072a2f1821cee48f23bc9060",
         "core/runtime/src/lib.rs": "2e188e1188aa4d38ebbd9f29ba99ae42717d9d6183170ddbe02be8b8f6ea8dd7",
         "core/integration/src/lib.rs": "2235bd15650360b7d9630c2effdc0063c24bfa589779b0f42b529bd7b6cb62ef",
         "core/state/src/state_record.rs": "6cf9b5bc36dea45570f4f08cb83687d570be1a8fc237e11baa95d6f9c4c80e1e",
@@ -647,7 +647,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "9a658fb67f46e011095487f87bf3050da4921208746fd8c67b764a7fdc56198e",
+        "apps/integration-server/src/controller_http/server.rs": "f4cc90b4fc91bf6227d2466114319191e239eec4f46802596e16939b0bd2ea1f",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },
@@ -694,7 +694,7 @@
       "height": 1024,
       "evidence_sha256": {
         "core/runtime/src/relation/manager.rs": "0afdb5c9a06525a78dfa6fac0e27c6e17153c78a1c35b926806f06cea9bcb857",
-        "apps/integration-server/src/controller_http/server.rs": "9a658fb67f46e011095487f87bf3050da4921208746fd8c67b764a7fdc56198e",
+        "apps/integration-server/src/controller_http/server.rs": "f4cc90b4fc91bf6227d2466114319191e239eec4f46802596e16939b0bd2ea1f",
         "integrations/sync-provider/roboguide_sync/sync_engine.py": "cfbdbb8cb8e0fd69e1d333c91024dd6f5b69c7e7a21a2304cf2ecd32314e9638",
         "integrations/sync-provider/roboguide_sync/choreography_engine.py": "dfb203c6575b540b9e8b9f37f31329ee5e13ddcb79c31070e4d8125e8fc26682"
       },
@@ -741,7 +741,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/main.rs": "b0d927ca5b70b24a8eeeb33b3eb82d33316815dbf3fccc15331938292dc904b0",
+        "apps/integration-server/src/main.rs": "6c76d319381a676e3cb4cc085c414b5ba2c7e111306019579727072430ad5543",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "apps/controller-replica/src/main.rs": "86e61ff2ff4353dec79819ca9e880f49640cecbcba147ecc40c9d613308f6af4",
         "apps/recovery-tool/roboguide_recovery/__main__.py": "11e2d48b9b47fe1f3afa49fc2a50695178df23f5b6767b0e1a98d6a3d32094bc"
@@ -789,7 +789,7 @@
       "width": 1536,
       "height": 1024,
       "evidence_sha256": {
-        "apps/integration-server/src/main.rs": "b0d927ca5b70b24a8eeeb33b3eb82d33316815dbf3fccc15331938292dc904b0",
+        "apps/integration-server/src/main.rs": "6c76d319381a676e3cb4cc085c414b5ba2c7e111306019579727072430ad5543",
         "core/controller-replication/src/lib.rs": "1f759e8a0334067390a3a2b779d7b3ca72d009842327f7da39b0dd6ccc9b17fe",
         "apps/controller-replica/src/main.rs": "86e61ff2ff4353dec79819ca9e880f49640cecbcba147ecc40c9d613308f6af4",
         "apps/recovery-tool/roboguide_recovery/__main__.py": "11e2d48b9b47fe1f3afa49fc2a50695178df23f5b6767b0e1a98d6a3d32094bc"
