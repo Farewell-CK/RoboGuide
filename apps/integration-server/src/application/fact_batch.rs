@@ -449,7 +449,10 @@ impl<C: Clock> NodeFactDriver<'_, C> {
         super::memory_preparation::prepare(&mut working, import_prepared_at)?;
         super::memory_use::prepare(&mut working, import_prepared_at)?;
         super::memory_import::prepare(&mut working, import_prepared_at);
-        let checkpoint = server_checkpoint_json(&working)?;
+        let checkpoint = super::persistence::server_checkpoint_into(
+            &working,
+            self.events.take_checkpoint_buffer(),
+        )?;
         drop(serialization);
         self.diagnostics.value(
             DiagnosticKind::Other,
@@ -469,16 +472,16 @@ impl<C: Clock> NodeFactDriver<'_, C> {
                 None,
             );
             let event_sequence = self.events.current_batch_event_sequence()?;
-            let command = control_command_journal_entry_with_digest(
+            let command = control_command_journal_entry_for_state(
                 format!("node-fact-batch:{event_sequence}:{input_digest}"),
                 Some("integration.node-fact-batch".to_string()),
                 input_digest,
-                &checkpoint,
+                &working,
                 event_sequence,
-            );
-            self.events.save_checkpoint_with_class(
+            )?;
+            self.events.save_checkpoint_with_class_binding_digest(
                 SERVER_CHECKPOINT_SCHEMA,
-                &checkpoint,
+                checkpoint,
                 command,
                 state::CommandJournalClass::NodeFacts,
             )?;
@@ -491,6 +494,8 @@ impl<C: Clock> NodeFactDriver<'_, C> {
             );
             self.events.commit_batch()?;
             drop(commit);
+        } else {
+            self.events.recycle_checkpoint_buffer(checkpoint);
         }
         for (node, session) in rejected_sessions {
             self.router.fence_current_session(&node, &session)?;

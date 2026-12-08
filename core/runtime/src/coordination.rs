@@ -394,6 +394,18 @@ impl RuntimeExecutionManager {
         Ok(())
     }
 
+    /// Returns whether `refresh_peer_channel_deadlines(now)` would transition any peer channel.
+    pub fn needs_peer_channel_deadline_refresh(&self, now: TimestampMs) -> bool {
+        self.peer_channels.values().any(|channel| {
+            channel.lifecycle != PeerChannelLifecycle::Closed
+                && channel.lifecycle != PeerChannelLifecycle::Fenced
+                && channel
+                    .readiness
+                    .iter()
+                    .any(|ack| ack.ready && ack.expires_at <= now)
+        })
+    }
+
     /// Fences channels whose receive-relative Local EAIOS readiness evidence has expired.
     pub fn refresh_peer_channel_deadlines(&mut self, now: TimestampMs) {
         for channel in self.peer_channels.values_mut() {

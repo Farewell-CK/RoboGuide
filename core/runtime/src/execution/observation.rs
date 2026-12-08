@@ -96,6 +96,14 @@ impl RuntimeExecutionManager {
             .collect()
     }
 
+    /// Returns the ExecutionGroup owning one retained physical attempt without cloning history.
+    pub fn attempt_group_id(&self, execution_id: &str) -> Option<&ExecutionGroupId> {
+        self.executions
+            .get(execution_id)
+            .filter(|_| self.execution_status(execution_id).is_some())
+            .map(|context| context.command.group_id())
+    }
+
     /// Exposes immutable attempt contexts and their status for audit without changing active slots.
     pub fn attempt_history(&self) -> Vec<ExecutionAttemptSnapshot> {
         self.executions

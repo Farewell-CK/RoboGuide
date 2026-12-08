@@ -253,13 +253,71 @@ impl From<ControlError> for OrchestrationError {
     }
 }
 
+/// Copy-on-write Mission map whose cached checkpoint JSON resets automatically on any mutation.
+#[derive(Debug, Default, Clone)]
+struct CachedMissionExecutions {
+    /// Shared accepted Mission map; mutated exclusively via DerefMut.
+    inner: std::sync::Arc<BTreeMap<MissionId, MissionExecution>>,
+    /// Exact serialized orchestration checkpoint JSON and its pre-escaped JSON string token.
+    checkpoint_json:
+        std::sync::Arc<std::sync::OnceLock<(String, Box<serde_json::value::RawValue>)>>,
+}
+
+impl CachedMissionExecutions {
+    /// Creates an empty cached Mission map.
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Populates or borrows `(plain_json, escaped_json_string_token)` for this immutable snapshot.
+    fn cached_entry(
+        &self,
+        encode: impl FnOnce(
+            &BTreeMap<MissionId, MissionExecution>,
+        ) -> Result<String, OrchestrationError>,
+    ) -> Result<&(String, Box<serde_json::value::RawValue>), OrchestrationError> {
+        if let Some(cached) = self.checkpoint_json.get() {
+            return Ok(cached);
+        }
+        let encoded = encode(&self.inner)?;
+        let quoted = serde_json::to_string(&encoded).map_err(|error| {
+            OrchestrationError::Mission(format!("cannot escape orchestration checkpoint: {error}"))
+        })?;
+        let escaped = serde_json::value::RawValue::from_string(quoted).map_err(|error| {
+            OrchestrationError::Mission(format!(
+                "cannot validate escaped orchestration checkpoint: {error}"
+            ))
+        })?;
+        let _ = self.checkpoint_json.set((encoded, escaped));
+        Ok(self
+            .checkpoint_json
+            .get()
+            .expect("cached orchestration checkpoint initialized"))
+    }
+}
+
+impl std::ops::Deref for CachedMissionExecutions {
+    type Target = BTreeMap<MissionId, MissionExecution>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for CachedMissionExecutions {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.checkpoint_json = std::sync::Arc::new(std::sync::OnceLock::new());
+        std::sync::Arc::make_mut(&mut self.inner)
+    }
+}
+
 /// Deterministic Phase 1 Mission execution authority.
 #[derive(Debug, Default, Clone)]
 pub struct MissionOrchestrator {
     /// Startup-owned limits for prospective admission, independent of committed resources.
     admission_limits: MissionAdmissionLimits,
     /// Accepted Missions keyed independently from Task-local identity.
-    executions: BTreeMap<MissionId, MissionExecution>,
+    executions: CachedMissionExecutions,
 }
 
 #[cfg(test)]

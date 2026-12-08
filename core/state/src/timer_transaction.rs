@@ -15,6 +15,8 @@ pub(super) struct SqlWitness {
     data_version: u64,
     /// Own DDL cannot borrow the prior authority snapshot.
     schema_version: u64,
+    /// TEMP DDL also fences a trigger created and removed within one writer transaction.
+    temp_schema_version: u64,
     /// Explicit storage generation remains independently sampled.
     user_version: u64,
     /// Journal locking cannot change under an unchanged witness.
@@ -28,10 +30,44 @@ impl SqlWitness {
             changes: connection.total_changes(),
             data_version: connection.query_row("PRAGMA data_version", [], |r| r.get(0))?,
             schema_version: connection.query_row("PRAGMA schema_version", [], |r| r.get(0))?,
+            temp_schema_version: connection
+                .query_row("PRAGMA temp.schema_version", [], |r| r.get(0))?,
             user_version: connection.query_row("PRAGMA user_version", [], |r| r.get(0))?,
             journal_mode: connection.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
         })
     }
+
+    /// Returns whether all non-row-count database state indicators remain unchanged.
+    pub(super) fn same_metadata_as(&self, other: &Self) -> bool {
+        self.data_version == other.data_version
+            && self.schema_version == other.schema_version
+            && self.temp_schema_version == other.temp_schema_version
+            && self.user_version == other.user_version
+            && self.journal_mode == other.journal_mode
+    }
+}
+
+/// Returns true only when neither main nor temp schema defines any SQLite trigger.
+pub(super) fn has_no_triggers(connection: &Connection) -> Result<bool, SqliteEventLogError> {
+    let has_trigger: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger')
+             OR EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type = 'trigger')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!has_trigger)
+}
+
+/// Strict per-batch proof state for preserving an already-verified incremental delta chain.
+pub(super) struct BatchCleanState {
+    /// Exact SQL witness observed immediately after BEGIN IMMEDIATE.
+    pub(super) start: SqlWitness,
+    /// Expected connection.total_changes() immediately before each own SQL write in this batch.
+    pub(super) expected_changes: u64,
+    /// Every checkpoint continued a verified same-schema chain with exactly accounted row writes.
+    pub(super) continuation: bool,
+    /// Becomes true once at least one checkpoint write succeeds in this batch.
+    pub(super) wrote_checkpoint: bool,
 }
 
 /// The writer's original commit counters and whether the stored bytes at that point were verified.
@@ -39,8 +75,23 @@ impl SqlWitness {
 pub(super) struct CommittedSqlWitness {
     /// Observed inside the original transaction before unlocking the SQLite writer.
     pub(super) sql: SqlWitness,
-    /// Set only by a full checkpoint reread and journal validation at these exact counters.
+    /// Set only by a full checkpoint reread or a strictly trigger-free clean incremental chain continuation.
     verified: bool,
+}
+
+impl CommittedSqlWitness {
+    /// Constructs an already-verified witness for a strictly trigger-free incremental delta continuation.
+    pub(super) fn verified(sql: SqlWitness) -> Self {
+        Self {
+            sql,
+            verified: true,
+        }
+    }
+
+    /// Returns whether stored checkpoint and journal bytes are already verified at `self.sql`.
+    pub(super) fn is_verified(&self) -> bool {
+        self.verified
+    }
 }
 
 impl From<SqlWitness> for CommittedSqlWitness {
@@ -160,6 +211,10 @@ impl SqliteEventLog {
             return Ok(false);
         }
         connection.execute_batch("ROLLBACK")?;
+        *self
+            .batch_clean_state
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)? = None;
         *changes = None;
         *batch = None;
         Ok(true)

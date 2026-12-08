@@ -147,6 +147,7 @@ fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
         "checkpoint/v1",
         &first,
         0,
+        false,
     )
     .unwrap();
     assert!(!warm_plain.chain && warm_plain.digest.is_empty() && warm_plain.base_digest.is_empty());
@@ -157,6 +158,7 @@ fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
         "checkpoint/v1",
         &next,
         0,
+        false,
     )
     .unwrap();
     tx.commit().unwrap();
@@ -177,8 +179,9 @@ fn warm_plain_write_promotes_and_empty_chain_digest_is_rejected() {
         Some(&broken_chain),
         CheckpointStoragePolicy::Incremental,
         "checkpoint/v1",
-        &snapshot(2),
+        snapshot(2),
         0,
+        false,
     )
     .err()
     .expect("chain append with empty cached digest must fail");
@@ -431,4 +434,115 @@ fn multiple_changed_fields_keep_exact_middle_reconstruction() {
         log.load_checkpoint().unwrap().unwrap().checkpoint_json,
         next
     );
+}
+
+/// Ownership transfers into the immutable cache; a later rollback preserves the prior allocation.
+#[test]
+fn owned_buffer_moves_to_pending_then_recycles_only_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = SqliteEventLog::open(dir.path().join("owned.sqlite3")).unwrap();
+    let text = snapshot(10);
+    let pointer = text.as_ptr();
+    let mut command = ControlCommandJournalEntry::checkpoint("unit", &text, 0);
+    command.resulting_state_digest.clear();
+    log.begin_batch().unwrap();
+    log.save_checkpoint_with_class_binding_digest(
+        "unit",
+        text,
+        command,
+        CommandJournalClass::Timer,
+    )
+    .unwrap();
+    assert_eq!(
+        log.pending_checkpoint_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .checkpoint_json
+            .as_ptr(),
+        pointer
+    );
+    log.commit_batch().unwrap();
+    log.begin_batch().unwrap();
+    log.save_checkpoint("unit", &snapshot(11)).unwrap();
+    log.rollback_batch().unwrap();
+    assert_eq!(
+        log.load_checkpoint().unwrap().unwrap().checkpoint_json,
+        snapshot(10)
+    );
+    assert_eq!(log.take_checkpoint_buffer().capacity(), 0);
+    save(&log, "unit", &snapshot(12));
+    let spare = log.take_checkpoint_buffer();
+    assert!(spare.is_empty());
+    assert_eq!(spare.as_ptr(), pointer);
+}
+
+/// Cached hash state follows exact candidate bytes through growth, shrinkage, rollback and cold reopen.
+#[test]
+fn journal_prefix_reuse_preserves_exact_state_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("prefix.sqlite3");
+    let mut log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    const CHUNK: usize = 64 * 1024;
+    let mut current = String::new();
+    for (i, (offset, marker, commit)) in [
+        (4 * CHUNK, "甲", true),
+        (4 * CHUNK, "乙", true),
+        (3 * CHUNK, "甲", true),
+        (3 * CHUNK, "乙", false),
+        (3 * CHUNK + 1, "丙", true),
+        (CHUNK - 1, "甲", true),
+        (0, "短", true),
+        (4 * CHUNK, "甲", true),
+        (4 * CHUNK, "乙", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let raw = format!("{}{marker}", "a".repeat(offset));
+        let mut command = ControlCommandJournalEntry::checkpoint("test/v1", &raw, 0);
+        command.command_id = format!("prefix-{i}");
+        let expected = std::mem::take(&mut command.resulting_state_digest);
+        log.begin_batch().unwrap();
+        log.save_checkpoint_with_class_binding_digest(
+            "test/v1",
+            raw.as_str(),
+            command,
+            CommandJournalClass::Timer,
+        )
+        .unwrap();
+        if commit {
+            log.commit_batch().unwrap();
+            assert_eq!(
+                log.control_command_journal()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .resulting_state_digest,
+                expected
+            );
+            current = raw;
+        } else {
+            log.rollback_batch().unwrap();
+        }
+        assert_eq!(
+            SqliteEventLog::read_checkpoint(&path)
+                .unwrap()
+                .unwrap()
+                .checkpoint_json,
+            current
+        );
+        if i == 4 {
+            drop(log);
+            log = SqliteEventLog::open_with_checkpoint_policy(
+                &path,
+                CheckpointStoragePolicy::Incremental,
+            )
+            .unwrap();
+        }
+    }
 }

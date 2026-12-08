@@ -33,7 +33,7 @@ impl ports::DiagnosticObserver for Sample {
 }
 
 /// Each node owns one independent channel carrying a nontrivial structured JSON payload.
-fn benchmark_registration(index: usize) -> wire::NodeRegistration {
+pub(super) fn benchmark_registration(index: usize) -> wire::NodeRegistration {
     let mut node = registration(index);
     node.state_exports.push(wire::StateExportDescriptor {
         export_id: "samples".into(),

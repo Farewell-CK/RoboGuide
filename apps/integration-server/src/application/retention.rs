@@ -9,10 +9,12 @@ pub(crate) fn assess(
     log: &state::SqliteEventLog,
     now: domain::TimestampMs,
 ) -> Result<state::RetentionStatus, String> {
-    let checkpoint = log.load_checkpoint().map_err(|error| error.to_string())?;
+    let checkpoint_sequence = log
+        .verified_checkpoint_event_sequence()
+        .map_err(|error| error.to_string())?;
     log.retention_status(
         now.as_millis(),
-        checkpoint.map_or(0, |checkpoint| checkpoint.event_sequence),
+        checkpoint_sequence,
         &state::RetentionProtection::default(),
     )
     .map_err(|error| error.to_string())

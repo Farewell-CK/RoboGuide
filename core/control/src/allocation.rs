@@ -140,7 +140,7 @@ impl ControlPlane {
         &self,
     ) -> Result<BTreeMap<(ExecutionGroupId, ResourceId), ExpectedOwnership>, ControlError> {
         let mut ownership = BTreeMap::new();
-        for (group_id, group) in &self.groups {
+        for (group_id, group) in self.groups.iter() {
             for assignment in group.assignments() {
                 for resource_id in assignment.resource_ids() {
                     let key = (group_id.clone(), resource_id.clone());

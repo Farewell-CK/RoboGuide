@@ -167,7 +167,7 @@ struct ControllerState {
     /// Original bounded runtime candidate/Review/stop-switch authority, separate from execution facts.
     runtime_revisions: BTreeMap<String, application::plan_revision::RevisionState>,
     /// Immutable HTTP receipts; Orchestration still owns complete plan and Mission lifecycle.
-    mission_admissions: BTreeMap<String, controller_http::MissionAdmission>,
+    mission_admissions: Arc<BTreeMap<String, controller_http::MissionAdmission>>,
     /// Memory prerequisite authority plus a startup-reacquired read-only catalog federation.
     memory_preparation: application::memory_preparation::MemoryPreparationState,
     /// Renewable current content permission, separate from immutable preparation/import budgets.
@@ -206,7 +206,7 @@ fn restore_application_wrapper(
     Ok(ControllerState {
         published_deployments: saved.published_deployments,
         federation: saved.federation,
-        mission_admissions: saved.mission_admissions,
+        mission_admissions: saved.mission_admissions.into(),
         memory_imports: saved.memory_imports,
         memory_preparation: saved.memory_preparation,
         memory_use: saved.memory_use,
@@ -1481,7 +1481,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => ControllerState {
             published_deployments: Default::default(),
             federation: Default::default(),
-            mission_admissions: BTreeMap::new(),
+            mission_admissions: Default::default(),
             memory_imports: BTreeMap::new(),
             memory_preparation: Default::default(),
             memory_use: Default::default(),
@@ -1569,7 +1569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 4096,
             )?)?,
         )?);
-    for (mission_id, admission) in &controller.mission_admissions {
+    for (mission_id, admission) in controller.mission_admissions.iter() {
         admission.validate(&controller, mission_id)?;
     }
     let mut restored_localization_evidence = false;
@@ -1875,10 +1875,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let scheduled = interval.tick().await;
-            if !timer_event_log
-                .write_status()
-                .is_ok_and(|status| status.write_enabled)
-            {
+            if !application::timer_writer_enabled(&timer_event_log) {
                 continue;
             }
             timer_diagnostics.timing(

@@ -547,3 +547,327 @@ fn actual_prior_auxiliary_and_external_sql_changes_cannot_borrow_an_old_checkpoi
             .unwrap()
     );
 }
+
+/// Clean incremental delta continuations keep the verified witness; triggers and unaccounted SQL still force full rereads.
+#[test]
+fn incremental_clean_deltas_keep_verified_witness_and_triggers_force_reread() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("inc-witness.sqlite3");
+    let mut log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let pad = "a".repeat(32 * 1024);
+    let snap = |n: u64| format!(r#"{{"pad":"{pad}","rev":{n}}}"#);
+
+    let s0 = snap(0);
+    log.begin_batch().unwrap();
+    save(&log, "baseline-0", &s0);
+    let reads = observe_authority_reads(&log);
+    log.readiness().unwrap();
+    let after_baseline = reads.each_ref().map(|c| c.load(Relaxed));
+    assert!(after_baseline.into_iter().all(|c| c > 0));
+
+    // Clean incremental deltas (including appended events) stay verified without re-reading the baseline chain.
+    for n in 1..=4 {
+        let raw = snap(n);
+        log.begin_batch().unwrap();
+        log.append(
+            TimestampMs::new(100 + n),
+            &CorrelationId::new(format!("inc-{n}")).unwrap(),
+            None,
+            EventPayload::MissionSchedulingPriorityChanged {
+                mission_id: domain::MissionId::new("inc-mission").unwrap(),
+                priority: n as u8,
+            },
+        );
+        assert!(log.take_error().unwrap().is_none());
+        save(&log, &format!("delta-{n}"), &raw);
+        assert!(log.checkpoint_write_stats().unwrap().delta);
+        let before_probe = reads.each_ref().map(|c| c.load(Relaxed));
+        log.readiness().unwrap();
+        log.begin_batch().unwrap();
+        assert!(
+            log.rollback_unchanged_internal_batch("timer-unit/v1", &raw)
+                .unwrap()
+        );
+        assert_eq!(reads.each_ref().map(|c| c.load(Relaxed)), before_probe);
+    }
+    assert_eq!(reads[0].load(Relaxed), after_baseline[0]);
+
+    // An unaccounted SQL write inside an open delta batch must force re-verification.
+    let s5 = snap(5);
+    log.begin_batch().unwrap();
+    log.connection
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO event_log_metadata(key,value) VALUES ('unaccounted-in-batch','1')",
+            [],
+        )
+        .unwrap();
+    save(&log, "delta-5", &s5);
+    log.readiness().unwrap();
+    let after_unaccounted = reads.each_ref().map(|c| c.load(Relaxed));
+    assert!(
+        after_unaccounted
+            .iter()
+            .zip(after_baseline)
+            .all(|(now, before)| *now > before)
+    );
+
+    // A trigger corrupting controller_checkpoint_deltas must never inherit a verified witness.
+    log.connection
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER corrupt_delta AFTER INSERT ON controller_checkpoint_deltas \
+             BEGIN UPDATE controller_checkpoint_deltas SET delta_json='{}' WHERE revision = NEW.revision; END",
+        )
+        .unwrap();
+    let s6 = snap(6);
+    log.begin_batch().unwrap();
+    save(&log, "delta-6", &s6);
+    assert!(log.readiness().is_err());
+    log.begin_batch().unwrap();
+    assert!(
+        log.rollback_unchanged_internal_batch("timer-unit/v1", &s6)
+            .is_err()
+    );
+    log.rollback_batch().unwrap();
+}
+
+/// A TEMP trigger on incremental delta tables also invalidates the clean continuation proof.
+#[test]
+fn temp_trigger_on_incremental_delta_is_caught_by_verify() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("inc-temp-trigger.sqlite3");
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let pad = "b".repeat(32 * 1024);
+    let s0 = format!(r#"{{"pad":"{pad}","rev":0}}"#);
+    let s1 = format!(r#"{{"pad":"{pad}","rev":1}}"#);
+    log.begin_batch().unwrap();
+    save(&log, "base", &s0);
+    log.readiness().unwrap();
+    log.connection
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER corrupt_temp_delta AFTER INSERT ON controller_checkpoint_deltas \
+             BEGIN UPDATE controller_checkpoint_deltas SET delta_json='{}' WHERE revision = NEW.revision; END",
+        )
+        .unwrap();
+    log.begin_batch().unwrap();
+    save(&log, "delta-temp", &s1);
+    assert!(log.readiness().is_err());
+}
+
+/// Verified autocommit checkpoint reads still fail closed when an external connection tampers with storage.
+#[test]
+fn verified_checkpoint_reads_detect_external_connection_tampering() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("external-tamper.sqlite3");
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let pad = "c".repeat(32 * 1024);
+    let s0 = format!(r#"{{"pad":"{pad}","rev":0}}"#);
+    let s1 = format!(r#"{{"pad":"{pad}","rev":1}}"#);
+    log.begin_batch().unwrap();
+    save(&log, "base", &s0);
+    log.readiness().unwrap();
+
+    let reads = observe_authority_reads(&log);
+    log.begin_batch().unwrap();
+    save(&log, "delta-1", &s1);
+    assert!(log.checkpoint_write_stats().unwrap().delta);
+    let before = reads.each_ref().map(|c| c.load(Relaxed));
+    assert_eq!(log.verified_checkpoint_event_sequence().unwrap(), 0);
+    assert_eq!(log.latest_sequence().unwrap(), 0);
+    assert_eq!(log.load_checkpoint().unwrap().unwrap().checkpoint_json, s1);
+    assert_eq!(reads.each_ref().map(|c| c.load(Relaxed)), before);
+
+    let external = rusqlite::Connection::open(&path).unwrap();
+    external
+        .execute(
+            "UPDATE control_command_journal SET resulting_state_digest = 'sha256:tampered' WHERE command_id = 'delta-1'",
+            [],
+        )
+        .unwrap();
+    assert!(log.verified_checkpoint_event_sequence().is_err());
+    let before_foreign = reads[0].load(Relaxed);
+    assert_eq!(log.latest_sequence().unwrap(), 0);
+    assert!(reads[0].load(Relaxed) > before_foreign);
+    external
+        .execute(
+            "UPDATE controller_checkpoint SET checkpoint_json='corrupt'",
+            [],
+        )
+        .unwrap();
+    assert!(log.latest_sequence().is_err());
+    assert!(log.load_checkpoint().is_err());
+}
+
+/// Savepoint rollback, duplicate command replay, and binding-digest misuse all fail closed or force re-verification.
+#[test]
+fn savepoint_rollback_duplicate_command_and_binding_digest_guards() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("edge-guards.sqlite3");
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let pad = "d".repeat(32 * 1024);
+    let s0 = format!(r#"{{"pad":"{pad}","rev":0}}"#);
+    let s1 = format!(r#"{{"pad":"{pad}","rev":1}}"#);
+    let s2 = format!(r#"{{"pad":"{pad}","rev":2}}"#);
+
+    // Non-empty resulting_state_digest must be rejected by save_checkpoint_with_class_binding_digest.
+    log.begin_batch().unwrap();
+    let non_empty = ControlCommandJournalEntry::checkpoint("timer-unit/v1", &s0, 0);
+    assert!(
+        log.save_checkpoint_with_class_binding_digest(
+            "timer-unit/v1",
+            &s0,
+            non_empty,
+            CommandJournalClass::External,
+        )
+        .is_err()
+    );
+    let mut unbound = ControlCommandJournalEntry::checkpoint("timer-unit/v1", &s0, 0);
+    unbound.command_id = "base".into();
+    unbound.resulting_state_digest.clear();
+    log.save_checkpoint_with_class_binding_digest(
+        "timer-unit/v1",
+        &s0,
+        unbound,
+        CommandJournalClass::External,
+    )
+    .unwrap();
+    log.commit_batch().unwrap();
+    log.readiness().unwrap();
+
+    let reads = observe_authority_reads(&log);
+
+    // Rolled-back savepoint after a checkpoint write clears clean continuation so next probe rereads.
+    log.begin_batch().unwrap();
+    let sp: Result<(), &'static str> = log
+        .with_input_savepoint(|| {
+            let mut cmd = ControlCommandJournalEntry::checkpoint("timer-unit/v1", &s1, 0);
+            cmd.command_id = "sp-aborted".into();
+            log.save_checkpoint_with_command("timer-unit/v1", &s1, cmd)
+                .unwrap();
+            Err("abort-savepoint")
+        })
+        .unwrap();
+    assert!(sp.is_err());
+    save(&log, "delta-1", &s1);
+    let before_sp_probe = reads.each_ref().map(|c| c.load(Relaxed));
+    log.readiness().unwrap();
+    assert!(reads[0].load(Relaxed) > before_sp_probe[0]);
+
+    // Advance to s2 cleanly, then replay an older command_id ("delta-1" with s1) which diverges from head ("delta-2").
+    log.begin_batch().unwrap();
+    save(&log, "delta-2", &s2);
+    log.readiness().unwrap();
+    log.begin_batch().unwrap();
+    save(&log, "delta-1", &s1);
+    assert!(
+        log.readiness().is_err(),
+        "replaying older command_id onto a newer journal head must not preserve verified witness"
+    );
+}
+
+/// A sparse rollover keeps the old baseline bytes, the old reader's bounds and the latest journal.
+#[test]
+fn sparse_rollover_reconstructs_with_original_codec_and_preserves_verified_witness() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sparse.sqlite3");
+    let log =
+        SqliteEventLog::open_with_checkpoint_policy(&path, CheckpointStoragePolicy::Incremental)
+            .unwrap();
+    let baseline = "immutable-证据".repeat(4096);
+    let initial = format!("{baseline}:0");
+    log.begin_batch().unwrap();
+    save(&log, "initial", &initial);
+    log.readiness().unwrap();
+    let reads = observe_authority_reads(&log);
+    for revision in 1..=65 {
+        let target = format!("{baseline}:{revision}");
+        log.begin_batch().unwrap();
+        save(&log, &format!("command-{revision}"), &target);
+        assert!(log.checkpoint_write_stats().unwrap().delta);
+        let before = reads[0].load(Relaxed);
+        log.readiness().unwrap();
+        assert_eq!(before, reads[0].load(Relaxed));
+        if revision == 33 || revision == 65 {
+            assert_eq!(
+                SqliteEventLog::read_checkpoint(&path)
+                    .unwrap()
+                    .unwrap()
+                    .checkpoint_json,
+                target
+            );
+            let sql = Connection::open(&path).unwrap();
+            assert_eq!(
+                sql.query_row(
+                    "SELECT checkpoint_json FROM controller_checkpoint",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+                initial
+            );
+            assert_eq!(
+                sql.query_row(
+                    "SELECT count(*) FROM controller_checkpoint_deltas",
+                    [],
+                    |row| row.get::<_, u64>(0)
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+    drop(log);
+    let reopened = SqliteEventLog::open(&path).unwrap();
+    reopened.readiness().unwrap();
+    assert_eq!(reopened.control_command_count().unwrap(), 66);
+}
+
+/// A full rewrite retains verification only when its original trigger-free statements are accounted.
+#[test]
+fn full_compaction_preserves_clean_witness_and_checks_trigger_modified_bytes() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for trigger in [None, Some(""), Some("TEMP ")] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("full.sqlite3");
+        let log = SqliteEventLog::open_with_checkpoint_policy(
+            &path,
+            CheckpointStoragePolicy::Incremental,
+        )
+        .unwrap();
+        log.begin_batch().unwrap();
+        save(&log, "base", "initial");
+        if let Some(namespace) = trigger {
+            log.connection.lock().unwrap().execute_batch(&format!("CREATE {namespace}TRIGGER alter_full AFTER UPDATE ON controller_checkpoint BEGIN UPDATE controller_checkpoint SET checkpoint_json='damaged'; END")).unwrap();
+        }
+        log.readiness().unwrap();
+        let reads = observe_authority_reads(&log);
+        log.begin_batch().unwrap();
+        save(&log, "full", "different");
+        assert!(!log.checkpoint_write_stats().unwrap().delta);
+        let before = reads[0].load(Relaxed);
+        if trigger.is_some() {
+            assert!(log.readiness().is_err());
+            assert!(reads[0].load(Relaxed) > before);
+        } else {
+            log.readiness().unwrap();
+            assert_eq!(reads[0].load(Relaxed), before);
+        }
+    }
+}

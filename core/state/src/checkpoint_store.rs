@@ -3,7 +3,6 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::collections::BTreeMap;
 
 /// Downgrade fence in the historical baseline table, including zero-event revisions.
@@ -43,6 +42,10 @@ pub struct CheckpointWriteStats {
 pub(super) struct StoredCheckpoint {
     /// Complete result reconstructed from the exact storage chain.
     pub(super) snapshot: Arc<PersistedCheckpoint>,
+    /// Optional SHA-256 state of a whole leading region of this snapshot's exact journal input.
+    pub(super) journal_prefix: Option<Arc<authority_journal::JournalPrefix>>,
+    /// Original baseline bytes available for an atomic bounded-chain rollover after verification.
+    baseline: Option<Arc<PersistedCheckpoint>>,
     /// Current durable chain revision; plain compatibility storage uses zero.
     revision: u64,
     /// Revision of the retained complete baseline.
@@ -58,9 +61,66 @@ pub(super) struct StoredCheckpoint {
     /// Total retained encoded delta bytes.
     delta_bytes: usize,
     /// Whether the historical row already carries the chain downgrade fence.
-    chain: bool,
+    pub(super) chain: bool,
     /// Last successful write observation, never an acceptance decision.
     pub(super) write_stats: CheckpointWriteStats,
+    /// Lazy cached `checkpoint_identity(&self.snapshot)` to avoid re-hashing 4.5 MB on every status probe.
+    identity_cache: Arc<std::sync::OnceLock<String>>,
+}
+
+impl StoredCheckpoint {
+    /// Rebinds the original baseline at a fresh storage revision for a new, one-delta chain.
+    /// The caller installs it atomically and only after validating the prior committed SQL witness.
+    fn rollover_base(&self) -> Result<Option<Self>, SqliteEventLogError> {
+        let Some(baseline) = self.baseline.as_ref() else {
+            return Ok(None);
+        };
+        if self.delta_rows < MAX_DELTAS {
+            return Ok(None);
+        }
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| SqliteEventLogError::Codec("checkpoint revision exhausted".into()))?;
+        let digest = digest(
+            &baseline.schema,
+            baseline.event_sequence,
+            revision,
+            baseline.checkpoint_json.as_bytes(),
+        );
+        Ok(Some(Self {
+            snapshot: baseline.clone(),
+            baseline: Some(baseline.clone()),
+            journal_prefix: None,
+            revision,
+            base_revision: revision,
+            base_digest: digest.clone(),
+            digest,
+            base_bytes: self.base_bytes,
+            delta_rows: 0,
+            delta_bytes: 0,
+            chain: true,
+            write_stats: CheckpointWriteStats::default(),
+            identity_cache: Default::default(),
+        }))
+    }
+
+    /// Number of physical row mutations expected from the original checkpoint writer alone.
+    pub(super) fn continuation_changes(&self, next: &Self) -> u64 {
+        let discarded = if self.base_revision == next.base_revision {
+            0
+        } else {
+            self.delta_rows as u64
+        };
+        2 + discarded
+    }
+
+    /// Returns the exact immutable `checkpoint_identity(&self.snapshot)`, computing it at most once.
+    pub(super) fn identity(&self) -> String {
+        self.identity_cache
+            .get_or_init(|| checkpoint_identity(&self.snapshot))
+            .clone()
+    }
 }
 
 /// Compact storage head binding one full baseline and its exact current result.
@@ -134,17 +194,28 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), SqliteEventLogEr
     Ok(())
 }
 
+/// Encodes a 32-byte SHA-256 digest as lowercase hexadecimal.
+fn hex_digest(digest: ring::digest::Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in digest.as_ref() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Computes a length-delimited digest of all checkpoint chain identity fields and exact bytes.
 fn digest(schema: &str, sequence: u64, revision: u64, bytes: &[u8]) -> String {
-    let mut hash = Sha256::new();
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(CHAIN_SCHEMA.as_bytes());
-    hash.update((schema.len() as u64).to_le_bytes());
+    hash.update(&(schema.len() as u64).to_le_bytes());
     hash.update(schema.as_bytes());
-    hash.update(sequence.to_le_bytes());
-    hash.update(revision.to_le_bytes());
-    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(&sequence.to_le_bytes());
+    hash.update(&revision.to_le_bytes());
+    hash.update(&(bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
-    format!("{:x}", hash.finalize())
+    hex_digest(hash.finish())
 }
 
 /// Rejects unbounded snapshots or an application schema trying to impersonate the storage codec.
@@ -263,6 +334,8 @@ pub(super) fn read(
             base_digest: String::new(),
             digest: String::new(),
             base_bytes: baseline.checkpoint_json.len(),
+            baseline: None,
+            journal_prefix: None,
             snapshot: Arc::new(baseline),
             revision: 0,
             base_revision: 0,
@@ -270,6 +343,7 @@ pub(super) fn read(
             delta_bytes: 0,
             chain: false,
             write_stats: CheckpointWriteStats::default(),
+            identity_cache: Arc::new(std::sync::OnceLock::new()),
         }));
     }
     let head =
@@ -345,6 +419,8 @@ pub(super) fn read(
         ));
     }
     Ok(Some(StoredCheckpoint {
+        baseline: None,
+        journal_prefix: None,
         snapshot: Arc::new(baseline),
         revision,
         base_revision: head.base_revision,
@@ -355,6 +431,7 @@ pub(super) fn read(
         delta_bytes: retained_bytes,
         chain: true,
         write_stats: CheckpointWriteStats::default(),
+        identity_cache: Arc::new(std::sync::OnceLock::new()),
     }))
 }
 
@@ -364,9 +441,16 @@ pub(super) fn write(
     previous: Option<&StoredCheckpoint>,
     policy: CheckpointStoragePolicy,
     schema: &str,
-    json: &str,
+    json: impl Into<String>,
     sequence: u64,
+    verified_continuation: bool,
 ) -> Result<StoredCheckpoint, SqliteEventLogError> {
+    let snapshot = Arc::new(PersistedCheckpoint {
+        schema: schema.into(),
+        checkpoint_json: json.into(),
+        event_sequence: sequence,
+    });
+    let json = snapshot.checkpoint_json.as_str();
     validate_snapshot(schema, json.as_bytes())?;
     if schema == crate::CONTROLLER_AUTHORITY_CHECKPOINT_SCHEMA {
         super::archive_operation::initialize(
@@ -381,6 +465,16 @@ pub(super) fn write(
     }
     let chain = policy == CheckpointStoragePolicy::Incremental
         || previous.is_some_and(|previous| previous.chain);
+    let rollover = if verified_continuation && policy == CheckpointStoragePolicy::Incremental {
+        previous
+            .filter(|previous| previous.chain && previous.snapshot.schema == schema)
+            .map(StoredCheckpoint::rollover_base)
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let previous = rollover.as_ref().or(previous);
     let revision = if chain {
         previous
             .map_or(Some(1), |previous| previous.revision.checked_add(1))
@@ -393,11 +487,6 @@ pub(super) fn write(
     } else {
         String::new()
     };
-    let snapshot = Arc::new(PersistedCheckpoint {
-        schema: schema.into(),
-        checkpoint_json: json.into(),
-        event_sequence: sequence,
-    });
     let delta = if chain && policy == CheckpointStoragePolicy::Incremental {
         previous
             .filter(|previous| {
@@ -440,6 +529,9 @@ pub(super) fn write(
             )?;
             (plain_digest.clone(), plain_digest)
         };
+        if rollover.is_some() {
+            connection.execute("DELETE FROM controller_checkpoint_deltas", [])?;
+        }
         connection.execute("INSERT INTO controller_checkpoint_deltas(revision, previous_revision, event_sequence, schema, base_digest, digest, delta_json)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![revision, previous.revision, sequence, schema, previous_digest, current_digest, encoded])?;
@@ -455,6 +547,8 @@ pub(super) fn write(
             },
         )?;
         return Ok(StoredCheckpoint {
+            baseline: previous.baseline.clone(),
+            journal_prefix: None,
             snapshot,
             revision,
             base_revision: previous.base_revision,
@@ -468,6 +562,7 @@ pub(super) fn write(
                 encoded_bytes: encoded.len() as u64,
                 delta: true,
             },
+            identity_cache: Arc::new(std::sync::OnceLock::new()),
         });
     }
     connection.execute("INSERT INTO controller_checkpoint(singleton, event_sequence, schema, checkpoint_json)
@@ -490,20 +585,24 @@ pub(super) fn write(
     } else {
         connection.execute("DELETE FROM controller_checkpoint_head", [])?;
     }
+    let base_bytes = json.len();
     Ok(StoredCheckpoint {
+        baseline: chain.then(|| snapshot.clone()),
+        journal_prefix: None,
         snapshot,
         revision,
         base_revision: revision,
         base_digest: current_digest.clone(),
         digest: current_digest,
-        base_bytes: json.len(),
+        base_bytes,
         delta_rows: 0,
         delta_bytes: 0,
         chain,
         write_stats: CheckpointWriteStats {
-            encoded_bytes: json.len() as u64,
+            encoded_bytes: base_bytes as u64,
             delta: false,
         },
+        identity_cache: Arc::new(std::sync::OnceLock::new()),
     })
 }
 
@@ -534,19 +633,38 @@ fn flush_literal(pieces: &mut Vec<Piece>, pending: &mut Vec<u8>) {
     }
 }
 
+/// Counts common prefix bytes using 64-byte word chunks before a byte tail.
+fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
+    let mut n = 0;
+    let max = left.len().min(right.len());
+    while n + 64 <= max && left[n..n + 64] == right[n..n + 64] {
+        n += 64;
+    }
+    while n < max && left[n] == right[n] {
+        n += 1;
+    }
+    n
+}
+
+/// Counts common suffix bytes using 64-byte word chunks before a byte tail.
+fn common_suffix_len(left: &[u8], right: &[u8]) -> usize {
+    let mut n = 0;
+    let max = left.len().min(right.len());
+    while n + 64 <= max
+        && left[left.len() - n - 64..left.len() - n] == right[right.len() - n - 64..right.len() - n]
+    {
+        n += 64;
+    }
+    while n < max && left[left.len() - 1 - n] == right[right.len() - 1 - n] {
+        n += 1;
+    }
+    n
+}
+
 /// Builds a deterministic linear scan with at most four exact comparisons per fingerprint bucket.
 fn encode_delta(previous: &[u8], target: &[u8]) -> Result<String, SqliteEventLogError> {
-    let prefix = previous
-        .iter()
-        .zip(target)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let suffix = previous[prefix..]
-        .iter()
-        .rev()
-        .zip(target[prefix..].iter().rev())
-        .take_while(|(left, right)| left == right)
-        .count();
+    let prefix = common_prefix_len(previous, target);
+    let suffix = common_suffix_len(&previous[prefix..], &target[prefix..]);
     let middle = &target[prefix..target.len() - suffix];
     let mut index: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (number, bytes) in previous[prefix..previous.len() - suffix]

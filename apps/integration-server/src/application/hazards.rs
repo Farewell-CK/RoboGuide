@@ -160,6 +160,15 @@ pub(crate) fn monitor(
     controller: &mut ControllerState,
     now: domain::TimestampMs,
 ) -> Result<(), String> {
+    if controller.hazards.watches.is_empty()
+        && controller
+            .bridge
+            .control()
+            .decision_policy_registry()
+            .is_none()
+    {
+        return Ok(());
+    }
     let commands = active_commands(controller);
     for (id, command) in &commands {
         if controller.hazards.watches.contains_key(id.as_str()) {
@@ -296,13 +305,11 @@ pub(crate) fn requires_delivery_check(
                 .values()
                 .any(|gate| gate.enabled && gate.active_stop_timeout_ms.is_some())
         })
-        || controller.bridge.attempt_history().iter().any(|attempt| {
-            attempt.command().group_id() == group
-                && controller
-                    .hazards
-                    .watches
-                    .contains_key(attempt.execution_id())
-        })
+        || controller
+            .hazards
+            .watches
+            .keys()
+            .any(|execution_id| controller.bridge.attempt_group_id(execution_id) == Some(group))
 }
 
 /// Refuses unmonitored, unsafe or revoked original gates on every attempted Execute delivery.
