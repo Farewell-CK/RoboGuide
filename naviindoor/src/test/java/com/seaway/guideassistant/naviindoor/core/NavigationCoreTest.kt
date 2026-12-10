@@ -98,6 +98,18 @@ class NavigationCoreTest {
         val s = NavigationSession(path(listOf(point(0), point(1))), "电梯口"); s.orient(0.0); s.confirmPosition()
         assertEquals(MatchReason.belowThreshold, s.observe(v(1), 1000, 0, 0.0).decision?.reason)
     }
+    @Test fun legacyCaptureFallbackKeepsStartConfirmationRules() {
+        val s = NavigationSession(path(listOf(point(0), point(1))), "电梯")
+        s.orient(0.0)
+        for (i in 1..3) assertFalse(s.tryLegacyCapture(s.observe(v(1), i * 1000L, 0, 0.0)))
+        assertTrue(s.tryLegacyCapture(s.observe(v(1), 4000, 0, 0.0)))
+        assertEquals(RouteCaptureMode.flutterMedium, s.captureMode)
+        assertEquals(0, s.target)
+        assertFalse(s.tryLegacyCapture(s.observe(v(1), 5000, 0, 0.0)))
+        assertEquals(0, s.observe(v(), 6000, 0, 0.0).accepted)
+        assertEquals(1, s.observe(v(), 7000, 0, 0.0).accepted)
+        assertEquals(RouteCaptureMode.flutterMedium, s.captureMode)
+    }
     @Test fun stoppedNavigationDoesNotAdvance() {
         val s = NavigationSession(path(listOf(point(0), point(1))), "电梯"); s.stop()
         assertEquals(NavigationPhase.stopped, s.observe(v(), 1000, 5, 0.0).phase); assertEquals(0, s.target)

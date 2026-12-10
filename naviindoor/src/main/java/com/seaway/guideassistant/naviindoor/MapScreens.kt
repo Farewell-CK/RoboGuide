@@ -26,6 +26,22 @@ internal fun NativeIndoorActivity.showMaps(forNavigation: Boolean = false) {
             card.label("室内地图 · 地点与路线", 14f).setTextColor(0xFF757575.toInt())
             if (!forNavigation) card.button("地图详情 · 编辑节点与路线", NaviStyle.TEAL) { showMap(map.id) }
             card.button("开始定位与导航", NaviStyle.GREEN, outlined = !forNavigation) { showMap(map.id, true) }
+            if (user.admin && !forNavigation) card.button("删除地图", NaviStyle.RED, outlined = true) {
+                confirm("删除地图", "确定删除“" + map.name + "”及关联的地点、定位特征和路线？共享此地图的同事也将无法使用。此操作不可撤销。") {
+                    work("正在删除地图…", { api.deleteMap(map.id) }) {
+                        if (selectedMap?.id == map.id) {
+                            selectedMap = null
+                            currentNode = null
+                            nodes = emptyList()
+                            paths = emptyList()
+                            mapBitmap?.recycle()
+                            mapBitmap = null
+                        }
+                        message("地图已删除")
+                        showMaps()
+                    }
+                }
+            }
         }
         if (user.admin && !forNavigation) body.button("＋ 上传新地图", NaviStyle.GREEN) {
             ask("地图名称") { name ->

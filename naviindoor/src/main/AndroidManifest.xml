@@ -4,4 +4,7 @@
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>
+    <application>
+        <activity android:name=".OutdoorShopActivity" android:exported="false" android:screenOrientation="portrait" android:theme="@style/NaviNativeTheme" />
+    </application>
 </manifest>

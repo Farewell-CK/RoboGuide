@@ -1,6 +1,7 @@
 package com.seaway.guideassistant.naviindoor.core
 
 enum class NavigationPhase { orienting, navigating, arrived, stopped }
+enum class RouteCaptureMode { native, flutterMedium }
 data class NavigationUpdate(val text: String, val target: Int, val accepted: Int,
                             val phase: NavigationPhase, val decision: MatchDecision? = null,
                             val scores: Map<Int, Double> = emptyMap(), val limit: Int = target)
@@ -11,6 +12,26 @@ class NavigationSession(path: IndoorPath, val destination: String) {
     var target = 0; private set
     private val tracker = WaypointTracker()
     private var manualMovement = 0
+    var captureMode = RouteCaptureMode.native; private set
+    private var startMismatches = 0
+    private var automaticCompatibilityTried = false
+
+    fun useCaptureMode(mode: RouteCaptureMode) {
+        require(target == 0)
+        captureMode = mode
+        startMismatches = 0
+        automaticCompatibilityTried = true
+        tracker.interrupt()
+    }
+
+    fun tryLegacyCapture(update: NavigationUpdate): Boolean {
+        if (automaticCompatibilityTried || captureMode != RouteCaptureMode.native ||
+            phase != NavigationPhase.navigating || target != 0) return false
+        startMismatches = if (update.decision?.reason == MatchReason.belowThreshold) startMismatches + 1 else 0
+        if (startMismatches < 4) return false
+        useCaptureMode(RouteCaptureMode.flutterMedium)
+        return true
+    }
     fun confirmPosition() { manualMovement++; tracker.interrupt() }
     fun interrupt() = tracker.interrupt()
     fun stop() { phase = NavigationPhase.stopped; tracker.interrupt() }

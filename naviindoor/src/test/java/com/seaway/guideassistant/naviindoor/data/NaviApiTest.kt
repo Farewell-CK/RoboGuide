@@ -45,6 +45,28 @@ class NaviApiTest {
         enqueue("[]"); api.maps(Profile("user","a","user",null)); val request=server.takeRequest()
         assertEquals("id,name",request.requestUrl!!.queryParameter("select")); assertTrue(request.requestUrl!!.queryParameter("or")!!.contains("is_public.eq.true"))
     }
+    @Test fun deletesOnlySelectedMapAndRequiresServerConfirmation() {
+        val id = "0a2b8a1c-efa1-4efb-b56e-c43cb16e37db"
+        enqueue("""[{"id":"user","role":"admin"}]""")
+        enqueue("""[{"id":"$id"}]""")
+        api.deleteMap(id)
+        assertEquals("GET", server.takeRequest().method)
+        val request = server.takeRequest()
+        assertEquals("DELETE", request.method)
+        assertEquals("/rest/v1/maps", request.requestUrl!!.encodedPath)
+        assertEquals("eq." + id, request.requestUrl!!.queryParameter("id"))
+        assertEquals("return=representation", request.getHeader("Prefer"))
+    }
+    @Test fun mapDeletionRequiresAdministratorAndRejectsEmptyResponse() {
+        val id = "0a2b8a1c-efa1-4efb-b56e-c43cb16e37db"
+        enqueue("""[{"id":"user","role":"user"}]""")
+        assertThrows(IllegalArgumentException::class.java) { api.deleteMap(id) }
+        assertEquals(1, server.requestCount)
+        enqueue("""[{"id":"user","role":"admin"}]""")
+        enqueue("[]")
+        assertThrows(IllegalStateException::class.java) { api.deleteMap(id) }
+        assertEquals(3, server.requestCount)
+    }
     @Test fun refreshesExpiredSessionBeforeDatabaseRead() {
         store.session=store.session!!.copy(expiresAt=0)
         enqueue("""{"access_token":"renewed","refresh_token":"next","expires_in":3600,"user":{"id":"user","email":"a@example.invalid"}}"""); enqueue("[]")

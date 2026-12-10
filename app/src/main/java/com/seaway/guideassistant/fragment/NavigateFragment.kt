@@ -29,6 +29,9 @@ import com.elabrador.mobilenavigation.archive.NavigationArchive
 import com.seaway.guideassistant.archive.NavigationRecordsActivity
 import com.seaway.guideassistant.navindoor.NaviIndoorActivity
 import com.seaway.guideassistant.navindoor.NaviEntryPolicy
+import com.seaway.guideassistant.naviindoor.OutdoorShopActivity
+import com.seaway.guideassistant.naviindoor.core.OutdoorShopTarget
+import com.seaway.guideassistant.naviindoor.data.NaviPreferences
 import com.elabrador.mobilenavigation.GuidanceLevel
 import com.elabrador.mobilenavigation.LocalPlanSnapshot
 import com.elabrador.mobilenavigation.OutdoorNavController
@@ -76,6 +79,41 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     private var latestPhoneLocation: Location? = null
     private var selectedArchiveDestination: PlaceSuggestion? = null
     private var routeRequestPending = false
+    private var routeShop: OutdoorShopTarget? = null
+    private var arrivedShop: OutdoorShopTarget? = null
+    private var pendingShopKey: String? = null
+
+    private val shopConfirmation = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val expected = pendingShopKey
+        pendingShopKey = null
+        val target = arrivedShop
+        if (view != null && target != null && expected != null &&
+            result.resultCode == android.app.Activity.RESULT_OK &&
+            result.data?.getStringExtra(OutdoorShopActivity.RESULT_TARGET_KEY) == expected &&
+            shopKey(target) == expected) {
+            bind.tvNavStatus.text = "已确认目标店铺：" + target.name
+            bind.tvNavStatus.visibility = View.VISIBLE
+            bind.btnConfirmShop.visibility = View.GONE
+            TtsUtils.speak("已确认目标店铺", interrupt = true)
+            NavigationArchive.event("navigation.storefront_confirmed", NavigationArchive.json("name", target.name))
+        }
+    }
+
+    private fun shopKey(target: OutdoorShopTarget): String? {
+        val prefs = NaviPreferences(requireContext())
+        val account = prefs.session?.userId ?: return null
+        return target.storageKey(account, prefs.connection.database)
+    }
+
+    private fun resetShopConfirmation() {
+        routeShop = null
+        arrivedShop = null
+        pendingShopKey = null
+        bind.btnConfirmShop.visibility = View.GONE
+    }
+
+    private fun PlaceSuggestion.shopTarget(): OutdoorShopTarget? =
+        runCatching { OutdoorShopTarget(name, address, latitude, longitude) }.getOrNull()
 
     private fun finishSingleNavigationArchive(reason: String) {
         val id = singleNavigationArchiveSession
@@ -98,6 +136,8 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
 
     /** Start before route planning so the request, validation failures and initialization are inside the session. */
     private fun beginOutdoorNavigationRequest(source: String) {
+        resetShopConfirmation()
+        if (source == "destination_suggestion") routeShop = selectedArchiveDestination?.shopTarget()
         if (NavigationPlanManager.state.value is NavigationPlanManager.PlanState.InProgress) {
             NavigationPlanManager.beginRecordingIfNeeded()
         } else if (NavigationArchive.activeSessionId() == null) {
@@ -172,7 +212,8 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        outdoorController = OutdoorNavController(requireContext(), Constant.AMAP_KEY, OutdoorListener())
+        outdoorController = OutdoorNavController(requireContext(), amapWebKey(), OutdoorListener())
+        bind.btnAmapSettings.setOnClickListener { showAmapSettings() }
         bind.localPlanView.setObservationDrawnListener { cameraSeconds, captureMillis, generation, drawnMillis ->
             outdoorController?.onLocalMapDrawn(cameraSeconds, captureMillis, generation, drawnMillis)
         }
@@ -227,6 +268,16 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             NavigationArchive.event("user.action", NavigationArchive.json("action", "end_outdoor_navigation"))
             outdoorController?.endNavigation()
         }
+        bind.btnConfirmShop.setOnClickListener {
+            val target = arrivedShop ?: return@setOnClickListener
+            pendingShopKey = shopKey(target)
+            if (pendingShopKey == null) {
+                Toast.makeText(requireContext(), "请先进入 NAVI 登录账号", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            TtsUtils.stop()
+            shopConfirmation.launch(OutdoorShopActivity.intent(requireContext(), target, false))
+        }
         bind.btnCalibrateHeading.setOnClickListener {
             NavigationArchive.event("user.action", NavigationArchive.json("action", "calibrate_heading"))
             outdoorController?.calibrateHeading()
@@ -265,6 +316,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     }
 
     override fun onDestroyView() {
+        resetShopConfirmation()
         bind.localPlanView.setObservationDrawnListener(null)
         // View recreation must not split one navigation into multiple archives.
         // An explicit Activity finish is an actual exit; process death is recovered as interrupted.
@@ -656,6 +708,8 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
      * 目的地框，并申请相机/定位权限。resetForRestart() 不会触发 onNavigationEnded，因此不会被
      * 误判为"用户点击了结束导航"而推进阶段。 */
     private fun enterOutdoorPhase(destination: String?) {
+        resetShopConfirmation()
+        selectedArchiveDestination = null
         outdoorController?.resetForRestart()
         outdoorNavigationActive.value = false
         showOutdoorSelectGroup()
@@ -726,7 +780,55 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             params.topMargin = resources.getDimensionPixelSize(R.dimen.dp_6)
             row.layoutParams = params
             bind.containerSuggestions.addView(row)
+            val target = suggestion.shopTarget()
+            if (target != null) {
+                val referenceButton = android.widget.Button(requireContext()).apply {
+                    text = "采集店铺参考"
+                    contentDescription = "采集" + target.name + "的店铺参考"
+                    setOnClickListener {
+                        if (routeRequestPending || outdoorNavigationActive.value ||
+                            NavigationArchive.activeSessionId() != null ||
+                            NavigationPlanManager.state.value is NavigationPlanManager.PlanState.InProgress) {
+                            Toast.makeText(requireContext(), "请先结束当前导航任务", Toast.LENGTH_SHORT).show()
+                        } else {
+                            TtsUtils.stop()
+                            startActivity(OutdoorShopActivity.intent(requireContext(), target, true))
+                        }
+                    }
+                }
+                bind.containerSuggestions.addView(referenceButton, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
         }
+    }
+
+    private fun amapPreferences() = requireContext().getSharedPreferences("outdoor_amap", android.content.Context.MODE_PRIVATE)
+
+    private fun amapWebKey(): String = amapPreferences().getString("web_key", Constant.AMAP_KEY).orEmpty()
+
+    private fun showAmapSettings() {
+        if (routeRequestPending || outdoorNavigationActive.value) {
+            Toast.makeText(requireContext(), "请先结束当前导航任务", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val input = EditText(requireContext()).apply {
+            hint = "高德 Web 服务 Key"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setText(amapWebKey())
+        }
+        androidx.appcompat.app.AlertDialog.Builder(requireContext())
+            .setTitle("高德地图配置")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val key = input.text.toString().trim()
+                amapPreferences().edit().putString("web_key", key).apply()
+                outdoorController?.updateAmapWebKey(key)
+                selectedArchiveDestination = null
+                outdoorController?.searchDestination(bind.etEnd.text.toString())
+            }
+            .show()
     }
 
     private fun showVisionHintSettingsDialog() {
@@ -776,6 +878,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     }
     /** 仅在用户手动点击"结束导航"后调用：回到路线选择分组，推进到 LLM 计划的下一阶段 */
     private fun finishOutdoorPhase() {
+        resetShopConfirmation()
         outdoorNavigationActive.value = false
         showOutdoorSelectGroup()
         NavigationPlanManager.advanceToNextPhase()
@@ -861,6 +964,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         }
 
         override fun onNavigationStartFailed(reason: String) {
+            resetShopConfirmation()
             routeRequestPending = false
             NavigationArchive.event("navigation.start_failed", NavigationArchive.json(
                 "reason", reason, "destination_input", bind.etEnd.text.toString(),
@@ -913,9 +1017,13 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         /** 到达目的地仅提示，不自动推进阶段：需用户手动点击"结束导航"才跳转到下一步 */
         override fun onArrived() {
             NavigationArchive.event("navigation.arrived", NavigationArchive.json("mode", "outdoor"))
-            bind.tvNavStatus.text = getString(R.string.nav_arrived_toast)
+            arrivedShop = routeShop
+            val target = arrivedShop
+            val message = if (target != null) "已到达目标附近，请进行店门视觉确认。" else getString(R.string.nav_arrived_toast)
+            bind.tvNavStatus.text = message
             bind.tvNavStatus.visibility = View.VISIBLE
-            TtsUtils.speak(getString(R.string.nav_arrived_toast))
+            bind.btnConfirmShop.visibility = if (target != null) View.VISIBLE else View.GONE
+            TtsUtils.speak(message)
         }
 
         override fun onDepthPreview(bitmap: android.graphics.Bitmap?) {

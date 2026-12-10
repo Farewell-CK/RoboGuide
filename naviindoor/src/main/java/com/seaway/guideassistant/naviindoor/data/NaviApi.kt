@@ -158,6 +158,17 @@ class NaviApi(val connection: Connection, private val store: SessionStore,
         if (!profile.admin) query["or"] = "(is_public.eq.true,user_id.eq." + profile.id + ")"
         return rows("maps", query).map { IndoorMap(it.string("id"), it.string("name")) }
     }
+    fun deleteMap(id: String) {
+        require(java.util.UUID.fromString(id).toString().equals(id, ignoreCase = true)) { "地图编号无效" }
+        require(profile().admin) { "只有管理员可以删除地图" }
+        // The database cascades map deletion to nodes, embeddings, routes and waypoints in one transaction.
+        val deleted = parsed(dbRequest("/rest/v1/maps", mapOf("id" to "eq." + id, "select" to "id"))
+            .header("Prefer", "return=representation").delete().build())
+        check(deleted.isJsonArray && deleted.asJsonArray.size() == 1 &&
+            deleted.asJsonArray[0].asJsonObject.string("id").equals(id, ignoreCase = true)) {
+            "服务器未确认删除，请检查地图权限并刷新列表"
+        }
+    }
     fun mapDetails(id: String): Pair<IndoorMap, List<MapNode>> {
         val row = rows("maps", mapOf("id" to "eq." + id, "select" to "id,name,image_url,map_nodes(*)")).single()
         val nodes = row.getAsJsonArray("map_nodes").map { it.asJsonObject }.map {

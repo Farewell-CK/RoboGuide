@@ -113,9 +113,12 @@ data class VisionHintSettings(
  */
 class OutdoorNavController(
     private val context: Context,
-    private val amapWebKey: String,
+    @Volatile private var amapWebKey: String,
     private val listener: Listener
 ) {
+    fun updateAmapWebKey(value: String) {
+        amapWebKey = value.trim()
+    }
 
     interface Listener {
         fun onCameraStatus(text: String)

@@ -64,6 +64,10 @@ open class NativeIndoorActivity: AppCompatActivity() {
     internal var headingText: TextView? = null
     internal var guidanceText: TextView? = null
     internal var progressText: TextView? = null
+    internal var navigationDetail: TextView? = null
+    internal var nextReferenceText: TextView? = null
+    internal var navigationFooter: LinearLayout? = null
+    internal var lastNavigationPrompt = ""
     internal var debugText: TextView? = null
     internal var arrowText: TextView? = null
     internal var resumeLive: (() -> Unit)? = null
@@ -130,11 +134,12 @@ open class NativeIndoorActivity: AppCompatActivity() {
         mapBitmap?.recycle(); mapBitmap = null
         super.onDestroy()
     }
-    internal fun screen(title: String, colour: Int = NaviStyle.BLACK, immersive: Boolean = false, back: (() -> Unit)? = null) {
+    internal fun screen(title: String, colour: Int = NaviStyle.BLACK, immersive: Boolean = false, routeOverlay: Boolean = false, back: (() -> Unit)? = null) {
         gate.invalidate(); handler.removeCallbacksAndMessages(null); api.cancel(); camera.close(); speech.stop()
         navigation = null; recording = false; resumeLive = null
         busy = false; frameBusy = false; obstacleEpoch++; obstacleConfirmation.clear(); obstacleLastAt = 0
         obstacleText = null; headingText = null; guidanceText = null; progressText = null; debugText = null; arrowText = null
+        navigationDetail = null; nextReferenceText = null; navigationFooter = null; lastNavigationPrompt = ""
         routeProgress = null; cameraHost = null; cameraOverlay = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = if (immersive) Color.BLACK else colour
@@ -168,9 +173,31 @@ open class NativeIndoorActivity: AppCompatActivity() {
                 root.addView(layer, FrameLayout.LayoutParams(-1, -1))
             }
             cameraOverlay = FrameLayout(this).also { root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
-            root.addView(toolbar, FrameLayout.LayoutParams(-1, dp(56), Gravity.TOP))
+            if (routeOverlay) {
+                toolbar.removeView(toolbarActions)
+                toolbarActions.background = NaviStyle.shape(this, 0xB044555B.toInt(), 12)
+                root.addView(toolbarActions, FrameLayout.LayoutParams(-2, dp(52), Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(16); marginEnd = dp(12)
+                })
+            } else root.addView(toolbar, FrameLayout.LayoutParams(-1, dp(56), Gravity.TOP))
             root.addView(statusRow, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = dp(56) })
-            root.addView(NaviPanelScroll(this).apply { addView(body); isFillViewport = false }, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            if (routeOverlay) {
+                statusRow.layoutParams = (statusRow.layoutParams as FrameLayout.LayoutParams).apply { topMargin = dp(72) }
+                body.setPadding(dp(14), dp(12), dp(14), dp(8))
+                body.background = NaviStyle.shape(this, 0xD9000000.toInt(), 8, 0x66FFFFFF)
+                val bottom = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(14), 0, dp(14), dp(10))
+                }
+                bottom.addView(NaviPanelScroll(this).apply { addView(body); isFillViewport = false }, LinearLayout.LayoutParams(-1, -2))
+                navigationFooter = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }.also { bottom.addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }) }
+                root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            } else {
+                root.addView(NaviPanelScroll(this).apply { addView(body); isFillViewport = false }, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            }
         } else {
             val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             column.addView(toolbar, LinearLayout.LayoutParams(-1, dp(56)))
@@ -244,20 +271,24 @@ open class NativeIndoorActivity: AppCompatActivity() {
         } }
         dialog.show()
     }
-    internal fun preview(onReady: () -> Unit): PreviewView {
+    internal fun preview(offerStepPermission: Boolean = true, legacyCapture: Boolean = false, onReady: () -> Unit): PreviewView {
         val view = PreviewView(this).apply { scaleType = if (cameraHost == null) PreviewView.ScaleType.FIT_CENTER else PreviewView.ScaleType.FILL_CENTER; implementationMode = PreviewView.ImplementationMode.COMPATIBLE; contentDescription = "手机后置摄像头实时画面" }
         val host = cameraHost
         if (host == null) body.addView(view, LinearLayout.LayoutParams(-1, dp(260)))
         else { host.removeAllViews(); host.addView(view, FrameLayout.LayoutParams(-1, -1)) }
         val token = gate.generation
-        val bind = { if (gate.accepts(token)) camera.bind(view, onReady) { status.text = "相机启动失败：" + errorText(it) } }
+        val bind = { if (gate.accepts(token)) camera.bind(view, legacyCapture, onReady) { status.text = "相机启动失败：" + errorText(it) } }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) bind()
         else { cameraPermission = bind; permissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACTIVITY_RECOGNITION)) }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
+        if (offerStepPermission && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED) {
             body.button("允许计步（可选）") { cameraPermission = null; permissions.launch(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION)) }
         }
         return view
+    }
+    internal fun requestStepPermission() {
+        cameraPermission = null
+        permissions.launch(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION))
     }
     internal fun updateHeading() {
         headingText?.text = "朝向：" + (sensors.heading?.let { "%.0f°".format(it) } ?: "等待罗盘") + "   步行信号：" + sensors.steps + if (sensors.stepsAvailable) "" else "（可手动到位确认）"
