@@ -1,6 +1,5 @@
 package com.elabrador.mobilenavigation;
 
-import android.graphics.ImageFormat;
 import android.media.*;
 import android.os.SystemClock;
 import com.elabrador.mobilenavigation.archive.NavigationArchive;
@@ -8,50 +7,157 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
 import java.nio.ByteBuffer;
-import java.util.Objects;
 import java.util.concurrent.*;
 
-/** Bounded RGB -> hardware AVC -> independently playable MP4 segments. No camera ownership. */
+/** Encodes camera frames to independently playable hardware AVC segments. */
 final class NavigationVideoRecorder {
     private static final ExecutorService worker=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"navigation-video");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;});
-    // At 640x480 RGB this bounds queued/working copies to 7.04 MiB. The short
-    // buffer absorbs codec startup/rotation without blocking the camera thread.
+    // At 1080x1080 YUV this bounds the phone frame buffers to about 13.4 MiB.
     private static final Semaphore capacity=new Semaphore(8);
-    private static String offeredSession,closedSession;
+    private static final ConcurrentLinkedQueue<byte[]> phoneBuffers = new ConcurrentLinkedQueue<>();
+    private static NavigationRecording.CameraSegment offeredSegment;
     private static final VideoFrameCadence cadence=new VideoFrameCadence();
     private static Encoder encoder;
-    static synchronized void offer(byte[] rgb,int w,int h,int stride,double unixMs,long frameNumber) {
-        String id=NavigationArchive.activeSessionId();if(id==null||id.equals(closedSession)||NavigationArchive.isClosing(id))return;
+    static synchronized void offer(NavigationRecording.CameraSegment segment, byte[] rgb, int w, int h,
+                                   int stride, double unixMs, long frameNumber) {
+        if (!NavigationRecording.active(segment)) return;
         long capture=SystemClock.elapsedRealtimeNanos()-(long)Math.max(0,System.currentTimeMillis()-unixMs)*1000000L;
-        if(!Objects.equals(id,offeredSession)){offeredSession=id;cadence.reset();}
-        if(!cadence.accept(capture))return;
-        if(!capacity.tryAcquire()){NavigationArchive.problemFor(id,"video_frame_dropped",NavigationRecording.j("reason","encoder_queue_full","capture_ns",capture));return;}
-        byte[] owned=rgb.clone();
+        if (!admit(segment, capture)) return;
+        // The caller owns a fresh RGB byte array for every RealSense frame.
+        enqueue(segment, rgb, w, h, stride, capture, frameNumber, unixMs, false, 0);
+    }
+
+    static synchronized void offerPhone(NavigationRecording.CameraSegment segment, Image image,
+                                        int rotationDegrees, long frameNumber) {
+        long capture = image.getTimestamp();
+        if (!NavigationRecording.active(segment) || !admit(segment, capture)) return;
+        double unixMs = System.currentTimeMillis() - (SystemClock.elapsedRealtimeNanos() - capture) / 1_000_000.0;
+        int width = image.getWidth();
+        int height = image.getHeight();
+        int size = width * height * 3 / 2;
+        byte[] yuv = phoneBuffers.poll();
+        if (yuv == null || yuv.length != size) yuv = new byte[size];
+        try {
+            // ImageReader closes the image as soon as its callback returns.
+            transferYuv420(image, yuv, width, height, false);
+        } catch (RuntimeException error) {
+            phoneBuffers.add(yuv);
+            capacity.release();
+            NavigationArchive.problemFor(segment.sessionId, "video_frame_dropped", segment.tag(
+                    NavigationRecording.j("reason", "camera_video_copy_failed", "capture_ns", capture,
+                            "error", error.toString())));
+            return;
+        }
+        enqueue(segment, yuv, width, height, 0, capture, frameNumber, unixMs, true, rotationDegrees);
+    }
+
+    private static boolean admit(NavigationRecording.CameraSegment segment, long capture) {
+        if (offeredSegment != segment) {
+            offeredSegment = segment;
+            cadence.reset();
+        }
+        if (!cadence.accept(capture)) return false;
+        if (capacity.tryAcquire()) return true;
+        NavigationArchive.problemFor(segment.sessionId, "video_frame_dropped",
+                segment.tag(NavigationRecording.j("reason", "encoder_queue_full", "capture_ns", capture)));
+        return false;
+    }
+
+    private static void enqueue(NavigationRecording.CameraSegment segment, byte[] pixels,
+                                int width, int height, int rgbStride, long capture, long frameNumber,
+                                double unixMs, boolean phoneYuv, int rotationDegrees) {
         worker.execute(()->{
             try {
-                if(encoder!=null&&(!encoder.id.equals(id)||capture-encoder.start>=30_000_000_000L)) {encoder.close();encoder=null;}
-                if(encoder==null)encoder=new Encoder(id,w,h,capture);
-                encoder.frame(owned,stride,capture,frameNumber,unixMs);
-            }catch(Exception error){NavigationArchive.problemFor(id,"video_encoding_error",NavigationRecording.j("error",error.toString(),"capture_ns",capture));
+                if (encoder != null && (encoder.segment != segment || encoder.width != width ||
+                        encoder.height != height || encoder.rotationDegrees != rotationDegrees ||
+                        capture < encoder.start || capture - encoder.start >= 30_000_000_000L)) closeEncoder();
+                if (encoder == null) encoder = new Encoder(segment, width, height, capture, rotationDegrees);
+                encoder.frame(pixels, rgbStride, capture, frameNumber, unixMs, phoneYuv);
+            }catch(Exception error){NavigationArchive.problemFor(segment.sessionId,"video_encoding_error",
+                    segment.tag(NavigationRecording.j("error",error.toString(),"capture_ns",capture,
+                            "width",width,"height",height)));
                 if(encoder!=null){encoder.abort();encoder=null;}
-            }finally{capacity.release();}
+            } finally {
+                if (phoneYuv) phoneBuffers.add(pixels);
+                capacity.release();
+            }
         });
     }
-    static void finish() {
-        Future<?> barrier;
-        synchronized(NavigationVideoRecorder.class) {
-            closedSession=NavigationArchive.activeSessionId();
-            barrier=worker.submit(()->{if(encoder!=null){try{encoder.close();}catch(Exception error){NavigationArchive.problemFor(encoder.id,"video_seal_error",NavigationRecording.j("error",error.toString()));encoder.abort();}encoder=null;}});
+
+    private static void transferYuv420(Image image, byte[] packed, int width, int height,
+                                       boolean writeToImage) {
+        Image.Plane[] planes = image.getPlanes();
+        int offset = 0;
+        for (int plane = 0; plane < 3; plane++) {
+            int planeWidth = plane == 0 ? width : width / 2;
+            int planeHeight = plane == 0 ? height : height / 2;
+            Image.Plane component = planes[plane];
+            transferPlane(component.getBuffer(), component.getRowStride(), component.getPixelStride(),
+                    packed, offset, planeWidth, planeHeight, writeToImage);
+            offset += planeWidth * planeHeight;
         }
+    }
+
+    /** The image buffer may omit padding after the last row, and U/V may overlap. */
+    static void transferPlane(ByteBuffer buffer, int rowStride, int pixelStride, byte[] packed,
+                              int offset, int width, int height, boolean writeToImage) {
+        ByteBuffer plane = buffer.duplicate();
+        int planeStart = plane.position();
+        for (int row = 0; row < height; row++) {
+            int planeRow = planeStart + row * rowStride;
+            int packedRow = offset + row * width;
+            if (pixelStride == 1) {
+                plane.position(planeRow);
+                if (writeToImage) plane.put(packed, packedRow, width);
+                else plane.get(packed, packedRow, width);
+            } else if (writeToImage) {
+                for (int x = 0; x < width; x++) {
+                    plane.put(planeRow + x * pixelStride, packed[packedRow + x]);
+                }
+            } else {
+                for (int x = 0; x < width; x++) {
+                    packed[packedRow + x] = plane.get(planeRow + x * pixelStride);
+                }
+            }
+        }
+    }
+
+    static synchronized void endSegment(NavigationRecording.CameraSegment segment) {
+        worker.execute(() -> {
+            if (encoder != null && encoder.segment == segment) closeEncoder();
+        });
+    }
+
+    private static void closeEncoder() {
+        if (encoder == null) return;
+        try {
+            encoder.close();
+        } catch (Exception error) {
+            NavigationArchive.problemFor(encoder.id, "video_seal_error",
+                    encoder.segment.tag(NavigationRecording.j("error", error.toString())));
+            encoder.abort();
+        } finally {
+            encoder = null;
+        }
+    }
+
+    static void finish() {
+        Future<?> barrier = worker.submit(NavigationVideoRecorder::closeEncoder);
         try {barrier.get(10,TimeUnit.SECONDS);}
         catch(Exception error){NavigationArchive.problemFor(NavigationArchive.activeSessionId(),"video_flush_timeout",NavigationRecording.j("error",error.toString()));}
     }
     private static final class Encoder {
+        final NavigationRecording.CameraSegment segment;
         final String id;final int width,height;final long start;final File file;
+        final int rotationDegrees;
+        final int targetBitrate;
         MediaCodec codec;MediaMuxer muxer;int track=-1;boolean started;int frameCount;long lastPts=-1;JSONArray frames=new JSONArray();
         final byte[][] rowBuffers=new byte[3][];
-        Encoder(String id,int width,int height,long start)throws Exception {
-            this.id=id;this.width=width;this.height=height;this.start=start;
+        Encoder(NavigationRecording.CameraSegment segment, int width, int height, long start,
+                int rotationDegrees) throws Exception {
+            this.segment = segment;
+            this.id=segment.sessionId;this.width=width;this.height=height;this.start=start;
+            this.rotationDegrees = rotationDegrees;
             file=NavigationArchive.stagingFileFor(id,"mp4");
             try {
                 MediaCodecInfo selected=null;
@@ -64,21 +170,35 @@ final class NavigationVideoRecorder {
                     if(selected!=null)break;
                 }
                 if(selected==null)throw new IllegalStateException("No hardware AVC flexible YUV encoder");
+                // Preserve approximately the same bitrate per pixel when recording the full phone frame.
+                int requestedBitrate = NavigationRecording.PHONE.equals(segment.source)
+                        ? (int) (1_000_000L * width * height / (640L * 480L)) : 1_000_000;
+                targetBitrate = selected.getCapabilitiesForType("video/avc").getVideoCapabilities()
+                        .getBitrateRange().clamp(requestedBitrate);
                 MediaFormat format=MediaFormat.createVideoFormat("video/avc",width,height);
                 format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
-                format.setInteger(MediaFormat.KEY_BIT_RATE,1_000_000);format.setInteger(MediaFormat.KEY_FRAME_RATE,15);format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,2);
+                format.setInteger(MediaFormat.KEY_BIT_RATE,targetBitrate);format.setInteger(MediaFormat.KEY_FRAME_RATE,15);format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,2);
                 codec=MediaCodec.createByCodecName(selected.getName());codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);codec.start();
                 muxer=new MediaMuxer(file.getAbsolutePath(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-                NavigationArchive.eventFor(id,"video_segment_started",NavigationRecording.j("capture_start_ns",start,"codec",selected.getName(),"width",width,"height",height,"fps",15,"target_bitrate",1000000));
+                muxer.setOrientationHint(rotationDegrees);
+                NavigationArchive.eventFor(id,"video_segment_started",segment.tag(NavigationRecording.j(
+                        "capture_start_ns",start,"codec",selected.getName(),"width",width,"height",height,
+                        "rotation_degrees",rotationDegrees,"fps",15,"target_bitrate",targetBitrate)));
             }catch(Exception error){abort();throw error;}
         }
-        void frame(byte[] rgb,int stride,long capture,long number,double unixMs)throws Exception {
+        void frame(byte[] pixels, int rgbStride, long capture, long number, double unixMs,
+                   boolean phoneYuv) throws Exception {
             drain(false);
             int index=codec.dequeueInputBuffer(10000);
-            if(index<0){NavigationArchive.problemFor(id,"video_frame_dropped",NavigationRecording.j("reason","codec_input_busy","frame",number));return;}
+            if(index<0){NavigationArchive.problemFor(id,"video_frame_dropped",segment.tag(NavigationRecording.j("reason","codec_input_busy","frame",number)));return;}
             android.media.Image image=codec.getInputImage(index);
             if(image==null)throw new IllegalStateException("Encoder did not expose flexible YUV image input");
-            try {fill(image,rgb,stride,width,height,rowBuffers);}finally{image.close();}
+            try {
+                if (phoneYuv) transferYuv420(image, pixels, width, height, true);
+                else fill(image, pixels, rgbStride, width, height, rowBuffers);
+            } finally {
+                image.close();
+            }
             long pts=Math.max(lastPts+1,(capture-start)/1000);lastPts=pts;
             codec.queueInputBuffer(index,0,width*height*3/2,pts,0);
             frames.put(NavigationRecording.j("frame_number",number,"capture_elapsed_ns",capture,"capture_unix_ms",unixMs,"pts_us",pts));frameCount++;
@@ -105,8 +225,9 @@ final class NavigationVideoRecorder {
             codec.queueInputBuffer(input,0,0,lastPts+1,MediaCodec.BUFFER_FLAG_END_OF_STREAM);drain(true);
             codec.stop();codec.release();codec=null;
             if(started)muxer.stop();muxer.release();muxer=null;
-            JSONObject metadata=NavigationRecording.j("start_elapsed_ns",start,"last_pts_us",lastPts,"frame_count",frameCount,
-                "width",width,"height",height,"target_fps",15,"target_bitrate",1000000,"codec","H.264","audio",false,"frames",frames);
+            JSONObject metadata=segment.tag(NavigationRecording.j("start_elapsed_ns",start,"last_pts_us",lastPts,"frame_count",frameCount,
+                "width",width,"height",height,"rotation_degrees",rotationDegrees,"target_fps",15,
+                "target_bitrate",targetBitrate,"codec","H.264","audio",false,"frames",frames));
             if(!NavigationArchive.fileFor(id,"navigation_video","mp4",file,metadata))throw new IllegalStateException("Could not register sealed video");
         }
         void abort(){try{if(codec!=null){codec.stop();codec.release();}}catch(Exception ignored){}finally{codec=null;}try{if(muxer!=null)muxer.release();}catch(Exception ignored){}finally{muxer=null;}}

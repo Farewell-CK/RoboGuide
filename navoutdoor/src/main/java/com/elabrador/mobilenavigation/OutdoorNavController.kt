@@ -69,6 +69,8 @@ import kotlin.math.sin
  */
 enum class GuidanceLevel { SAFE, WARNING, DANGER, MUTED }
 
+enum class PhoneSemanticState { LOADING, WARMING, RETRYING, READY, FAILED }
+
 /** Mirrors [LocalPlanner.PathResult]'s fields for cross-package delivery via [OutdoorNavController.Listener]. */
 data class LocalPlanSnapshot(
     val worldPath: List<FloatArray>,
@@ -203,10 +205,11 @@ class OutdoorNavController(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private fun runOnUiThread(action: () -> Unit) {
-        mainHandler.post(action)
+        if (released) return
+        mainHandler.post { if (!released) action() }
     }
 
-    private var released = false
+    @Volatile private var released = false
 
     private val streaming = AtomicBoolean(false)
     private val diagnosticRgbWritten = AtomicBoolean(false)
@@ -214,6 +217,7 @@ class OutdoorNavController(
     private val previewUpdatePending = AtomicBoolean(false)
     private val colorPreviewPending = AtomicBoolean(false)
     @Volatile private var colorPreviewGeneration = 0L
+    private val imuWatchdog = D455ImuWatchdog()
     private val uiUpdatePending = AtomicBoolean(false)
     private var previewDepthBuffer: ByteArray? = null
     private var previewAlternateDepthBuffer: ByteArray? = null
@@ -223,13 +227,25 @@ class OutdoorNavController(
     @Volatile private var previewValidPercent = Float.NaN
     @Volatile private var previewUsesNativeDepth = false
 
+    @Volatile private var depthCameraEnabled = false
+    private val glassesGuidance = GlassesNavigationGuidance(STOP_METERS, OBSTACLE_METERS)
+    private var glassesObstaclePreviewEnabled = false
+    private var glassesGeneration = 0L
+    private var glassesRouteBearing = Float.NaN
+    private var glassesRouteBearingAt = -1L
+    private var lastGlassesSpeech = ""
+    private var showingGlassesHeldMap = false
+    private var glassesPoseGeneration: Long? = null
+    private var glassesHeadingAlignmentRequired = false
+    private var glassesHeadingReference: GlassesSemanticMap.HeadingReference? = null
+    @Volatile private var depthCameraGeneration = 0L
     private var rsContext: RsContext? = null
     private var streamingThread: Thread? = null
-    private var activityResumed = false
+    @Volatile private var activityResumed = false
     private var restartStreamingWhenStopped = false
 
     private var phonePoseTracker: PhonePoseTracker? = null
-    private var amapRouteClient: AmapRouteClient? = AmapRouteClient()
+    private var amapRouteClient: AmapRouteClient? = AmapRouteClient(context.applicationContext)
     private var semanticSegmenter: SemanticSegmenter? = null
 
     private val localPlanner = LocalPlanner(SOURCE_SWINL)
@@ -329,7 +345,7 @@ class OutdoorNavController(
         override fun run() {
             if (released) return
             tryAutoAlignedCalibration()
-            if (navigationActive) renderLocalPlanMetrics()
+            if (navigationActive && depthCameraEnabled) renderLocalPlanMetrics()
             renderDirectionGuidance()
             val now = SystemClock.elapsedRealtime()
             // 不再因地图观测过期而清空/替换已显示的局部地图——保留最后一次成功渲染的旧地图，
@@ -384,16 +400,23 @@ class OutdoorNavController(
                 runOnUiThread { renderLocalPlanMetrics() }
             }
             override fun onStatus(status: String) {
-                runOnUiThread { listener.onSemanticOverlay(status, GuidanceLevel.MUTED) }
+                runOnUiThread {
+                    listener.onSemanticOverlay(status, GuidanceLevel.MUTED)
+                    if (SOURCE_SWINL && navigationActive && !hasValidLocalPlanDisplay &&
+                        routeFollower.hasRoute()) {
+                        listener.onLocalPlan(waitingForFirstMap().toSnapshot())
+                    }
+                }
             }
 
             override fun onResult(result: SemanticSegmenter.Result) {
+                if (!depthCameraEnabled) return
                 latestSemanticResult = result
                 latestSemanticResultNanos = SystemClock.elapsedRealtimeNanos()
                 if (navigationActive) {
                     requestLocalPlanRefresh(result)
                 } else {
-                    runOnUiThread { renderSemanticStatus(result) }
+                    runOnUiThread { if (depthCameraEnabled) renderSemanticStatus(result) }
                 }
             }
 
@@ -402,6 +425,10 @@ class OutdoorNavController(
                 runOnUiThread {
                     listener.onSemanticOverlay(
                         "${BuildConfig.SEMANTIC_MODEL_NAME} 错误：$message", GuidanceLevel.DANGER)
+                    if (navigationActive && !hasValidLocalPlanDisplay &&
+                        semanticSegmenter?.modelPreparationStatus() != null) {
+                        listener.onLocalPlan(waitingForFirstMap().toSnapshot())
+                    }
                 }
             }
         })
@@ -411,6 +438,7 @@ class OutdoorNavController(
 
         phonePoseTracker = PhonePoseTracker(context, object : PhonePoseTracker.Listener {
             override fun onDeclinationLocation(location: Location) {
+                if (released) return
                 NavigationRecording.safe { NavigationRecording.location(location, "declination") }
                 updatePlaceSearchLocation(location)
                 val accepted = declinationPosition.accept(
@@ -429,6 +457,7 @@ class OutdoorNavController(
             }
 
             override fun onHeading(headingDegrees: Float) {
+                if (released) return
                 NavigationRecording.safe { NavigationRecording.heading(headingDegrees) }
                 currentHeading = headingDegrees
                 latestHeadingNanos = SystemClock.elapsedRealtimeNanos()
@@ -440,6 +469,7 @@ class OutdoorNavController(
             }
 
             override fun onLocation(location: Location) {
+                if (released) return
                 if (!location.latitude.isFinite() || Math.abs(location.latitude) > 90 ||
                     !location.longitude.isFinite() || Math.abs(location.longitude) > 180
                 ) return
@@ -465,30 +495,252 @@ class OutdoorNavController(
             }
 
             override fun onLocationStatus(status: String) {
+                if (released) return
                 listener.onLocationStatus(status)
             }
         })
+    }
 
-        RsContext.init(context.applicationContext)
-        rsContext = RsContext()
-        rsContext?.setDevicesChangedCallback(object : DeviceListener {
-            override fun onDeviceAttach() {
-                runOnUiThread { listener.onCameraStatus("深度相机已连接") }
+    private fun getOrCreateDepthCameraContext(): RsContext = rsContext ?: RsContext().also { rs ->
+        rsContext = rs
+        rs.setDevicesChangedCallback(object : DeviceListener {
+            override fun onDeviceAttach() = runOnUiThread {
+                if (!depthCameraEnabled) return@runOnUiThread
+                listener.onCameraStatus("深度相机已连接")
                 startStreaming()
             }
 
-            override fun onDeviceDetach() {
+            override fun onDeviceDetach() = runOnUiThread {
+                if (!depthCameraEnabled) return@runOnUiThread
                 colorPreviewGeneration++
                 stopStreaming()
-                runOnUiThread {
-                    listener.onDepthPreview(null)
-                    listener.onColorPreview(null)
-                    listener.onCameraStatus("深度相机已断开")
-                    listener.onGuidanceChanged("", GuidanceLevel.MUTED)
-                    renderVinsStatus(vinsInput.status())
-                }
+                listener.onDepthPreview(null)
+                listener.onColorPreview(null)
+                listener.onCameraStatus("深度相机已断开")
+                listener.onGuidanceChanged("", GuidanceLevel.MUTED)
+                renderVinsStatus(vinsInput.status())
             }
         })
+    }
+
+    fun setDepthCameraEnabled(enabled: Boolean) {
+        if (released || depthCameraEnabled == enabled) return
+        depthCameraEnabled = enabled
+        if (enabled) semanticSegmenter?.selectSwinlCamera(false)
+        clearGlassesDepth()
+        depthCameraGeneration++
+        colorPreviewGeneration++
+        if (!enabled) stopStreaming()
+        listener.onColorPreview(null)
+        listener.onDepthPreview(null)
+        listener.onDistances(formatDistance("左侧", Float.NaN), formatDistance("前方", Float.NaN),
+            formatDistance("右侧", Float.NaN))
+        listener.onFrameStatus("")
+        latestSemanticResult = SemanticSegmenter.Result.waiting()
+        latestSemanticResultNanos = 0L
+        guidanceStabilizer.reset()
+        guidanceTextComposer.reset()
+        resetLocalPlanning()
+        renderDirectionGuidance()
+        if (enabled && activityResumed) refreshDepthCamera()
+    }
+
+    private var phoneCameraActive = false
+    private var phoneHeading = Float.NaN
+    private var phoneHeadingCandidate: GlassesSemanticMap.HeadingReference? = null
+    private var phoneHeadingSamples = 0
+
+    fun setPhoneCameraActive(active: Boolean) {
+        if (phoneCameraActive != active) visionHints.cameraChanged()
+        phoneCameraActive = active
+        if (active) semanticSegmenter?.selectSwinlCamera(true)
+        glassesGuidance.sourceLabel = if (active) "手机" else "眼镜"
+        glassesGuidance.phoneCamera = active
+        phoneHeading = Float.NaN
+        resetPhoneHeadingCandidate()
+    }
+
+    fun glassesCaptureHeading(): Float = currentTrueNorthHeading()
+
+    fun phoneCaptureHeading(magneticHeading: Float): Float = correctMagneticHeading(magneticHeading)
+
+    fun phoneSemanticState(): PhoneSemanticState =
+        semanticSegmenter?.phoneSemanticState() ?: PhoneSemanticState.LOADING
+
+    fun retryPhoneSemanticModel() {
+        if (phoneCameraActive && !released) semanticSegmenter?.retryPhoneSwinl()
+    }
+
+    fun offerPhoneVisionFrame(argb: IntArray, capturedAt: Long) {
+        if (phoneCameraActive && activityResumed && !released) {
+            visionHints.offerPhone(argb, MonocularDepth.WIDTH, MonocularDepth.HEIGHT, capturedAt)
+        }
+    }
+
+    fun onPhoneViewDirection(imuTurn: Float, cameraToInertial: FloatArray?) {
+        if (phoneCameraActive) glassesGuidance.observeViewDirection(imuTurn, cameraToInertial)
+    }
+
+    fun canPlanGlassesFrame(): Boolean =
+        !released && !depthCameraEnabled && activityResumed &&
+            semanticSegmenter?.canAcceptGlassesFrame(phoneCameraActive) == true
+
+    private val glassesPlanListener = SemanticSegmenter.GlassesPlanListener { projection, modelMs, planNs ->
+        runOnUiThread {
+            if (depthCameraEnabled || !activityResumed ||
+                projection.view.evidence.generation != glassesGeneration) return@runOnUiThread
+            val now = SystemClock.elapsedRealtime()
+            if (!glassesGuidance.accept(projection, now) || !navigationActive) return@runOnUiThread
+            showingGlassesHeldMap = false
+            val plan = projection.result
+            val evidence = projection.capture
+            val source = if (phoneCameraActive) "手机" else "眼镜"
+            val model = if (phoneCameraActive) "65 类 Mapillary Swin-L" else "Swin-L"
+            if (modelMs >= 0) listener.onSemanticOverlay(
+                "$source $model 语义与 Metric3D 深度 · 推理 ${modelMs} 毫秒", GuidanceLevel.MUTED)
+            listener.onLocalPlanMetrics(
+                String.format(Locale.CHINA, "${source}局部规划 %.1f 毫秒 · 采集至规划 %d 毫秒",
+                    planNs / 1e6, evidence.ageMillis(now)), GuidanceLevel.MUTED)
+            val display = glassesGuidance.visibleResult(projection)
+            listener.onLocalPlan(if (display === plan) plan.toSnapshot(evidence) else display.toSnapshot())
+            if (modelMs >= 0) {
+                NavigationRecording.safe {
+                    NavigationRecording.plan(plan, evidence, projection.view.evidence, planNs, true)
+                }
+            }
+            renderDirectionGuidance()
+        }
+    }
+
+    fun onPhonePose(capturedAt: Long, pose: GlassesPose?, heading: Float) {
+        if (!phoneCameraActive || released || depthCameraEnabled || !activityResumed) return
+        if (pose == null) {
+            // A timestamp discontinuity invalidates the active pose, while the OctoMap remains available.
+            glassesPoseGeneration = null
+            glassesHeadingReference = null
+            glassesHeadingAlignmentRequired = navigationActive
+            resetPhoneHeadingCandidate()
+            renderGlassesHeadingCalibration()
+        }
+        phoneHeading = heading
+        val view = monocularView(capturedAt, pose, heading)
+        glassesGuidance.observeView(view)
+        semanticSegmenter?.updateGlassesView(view, glassesPlanListener)
+        if (navigationActive) renderDirectionGuidance()
+    }
+
+    private fun monocularView(capturedAt: Long, pose: GlassesPose?, heading: Float): GlassesSemanticMap.View {
+        if (pose != null && glassesPoseGeneration != pose.generation) {
+            if (glassesPoseGeneration != null || phoneCameraActive) {
+                glassesHeadingReference = null
+                glassesHeadingAlignmentRequired = navigationActive
+            }
+            glassesPoseGeneration = pose.generation
+            resetPhoneHeadingCandidate()
+            if (navigationActive) renderGlassesHeadingCalibration()
+        }
+        if (phoneCameraActive && navigationActive && glassesHeadingAlignmentRequired) {
+            tryAlignPhoneHeading(pose, heading)
+        }
+        val recording = if (phoneCameraActive) NavigationRecording.capture(NavigationRecording.PHONE, capturedAt) else null
+        val evidence = FrameEvidence(capturedAt / 1000.0, glassesGeneration, capturedAt, recording)
+        return GlassesSemanticMap.View(evidence, pose, if (glassesHeadingAlignmentRequired) Float.NaN else heading,
+            glassesRouteBearing, navigationActive, glassesHeadingReference, phoneCameraActive,
+            poseReceivedAt = SystemClock.elapsedRealtime(), routeBearingAt = glassesRouteBearingAt)
+    }
+
+    fun onGlassesDepth(frame: GlassesNavigationFrame) {
+        if (released || depthCameraEnabled || !activityResumed) return
+        if (phoneCameraActive) {
+            val tracker = frame.phoneVins ?: return
+            if (!navigationActive || !tracker.isCurrentGeneration(frame.vinsGeneration)) return
+            val rgb = frame.rgb ?: return
+            val depth = frame.depth ?: return
+            val focal = frame.focalPx ?: return
+            val capture = GlassesSemanticMap.View(
+                FrameEvidence(frame.capturedAt / 1000.0, glassesGeneration, frame.capturedAt,
+                    frame.recordingSegment, frame.cameraFrameNumber, frame.captureNanos),
+                null, frame.heading, glassesRouteBearing, navigationActive, null, true,
+                routeBearingAt = glassesRouteBearingAt)
+            if (glassesGuidance.currentView == null) {
+                glassesGuidance.observeView(capture)
+                semanticSegmenter?.updateGlassesView(capture, glassesPlanListener)
+            }
+            semanticSegmenter?.submitGlassesFrame(rgb, depth, focal, frame.focalY, frame.centerX,
+                frame.centerY, capture, glassesPlanListener, tracker, frame.vinsGeneration)
+        } else {
+            if (frame.phoneVins != null) return
+            monocularView(frame.capturedAt, frame.pose, frame.heading).also {
+                glassesGuidance.observe(it, obstacleObservation(frame.capturedAt, frame.sectors))
+                semanticSegmenter?.updateGlassesView(it, glassesPlanListener)
+                renderDirectionGuidance()
+                val rgb = frame.rgb ?: return
+                val depth = frame.depth ?: return
+                val focal = frame.focalPx ?: return
+                semanticSegmenter?.submitGlassesFrame(rgb, depth, focal, frame.focalY, frame.centerX,
+                    frame.centerY, it, glassesPlanListener, null, 0)
+            }
+        }
+    }
+
+    fun onGlassesObstacleDepth(capturedAt: Long, sectors: FloatArray?, imuTurn: Float = Float.NaN,
+                               cameraToInertial: FloatArray? = null) {
+        if (released || depthCameraEnabled || !activityResumed) return
+        val depth = obstacleObservation(capturedAt, sectors, imuTurn, cameraToInertial)
+        glassesGuidance.observeDepth(capturedAt, depth)
+        if (phoneCameraActive && navigationActive) return
+        val cue = glassesGuidance.previewCue(SystemClock.elapsedRealtime())
+        if (phoneCameraActive || cue == GlassesObstacleGuidance.Cue.STOP || cue == GlassesObstacleGuidance.Cue.UNAVAILABLE) {
+            renderDirectionGuidance()
+        }
+    }
+
+    private fun obstacleObservation(capturedAt: Long, sectors: FloatArray?, imuTurn: Float = Float.NaN,
+                                    cameraToInertial: FloatArray? = null) = sectors?.let {
+        GlassesObstacleGuidance.Observation(it[0], it[1], it[2], capturedAt, imuTurn, cameraToInertial)
+    }
+
+    fun clearGlassesDepth() {
+        glassesGeneration++
+        showingGlassesHeldMap = false
+        glassesHeadingAlignmentRequired = !depthCameraEnabled && navigationActive &&
+            (glassesHeadingAlignmentRequired || glassesPoseGeneration != null)
+        glassesHeadingReference = null
+        glassesPoseGeneration = null
+        resetPhoneHeadingCandidate()
+        semanticSegmenter?.clearGlassesMap()
+        val hadPlan = glassesGuidance.clearView()
+        if (!released && !depthCameraEnabled) {
+            if (navigationActive) renderGlassesHeadingCalibration()
+            if (hadPlan && navigationActive) listener.onLocalPlan(
+                LocalPlanner.PathResult.waiting("等待${glassesGuidance.sourceLabel}局部规划").toSnapshot())
+            renderDirectionGuidance()
+        }
+    }
+
+    private fun relativeGlassesTarget(heading: Float): Float =
+        DynamicHeadingCalibrator.normalizeDegrees((glassesRouteBearing - heading).toDouble()).toFloat()
+
+    fun setGlassesObstaclePreviewEnabled(enabled: Boolean) {
+        glassesObstaclePreviewEnabled = enabled
+        renderDirectionGuidance()
+    }
+
+    private fun refreshDepthCamera() {
+        if (!depthCameraEnabled || !hasCameraPermission()) return
+        try {
+            RsContext.init(context.applicationContext)
+            com.intel.realsense.librealsense.UsbUtilities.grantUsbPermissionIfNeeded(context)
+            val devices = getOrCreateDepthCameraContext().queryDevices()
+            try {
+                if (devices.deviceCount > 0) startStreaming()
+                else listener.onCameraStatus("深度相机未连接")
+            } finally {
+                devices.close()
+            }
+        } catch (error: Exception) {
+            listener.onCameraStatus("相机检测失败: ${error.message}")
+        }
     }
 
     fun visionHintSettings(): VisionHintSettings {
@@ -552,8 +804,7 @@ class OutdoorNavController(
             PackageManager.PERMISSION_GRANTED
 
     fun onCameraPermissionGranted() {
-        com.intel.realsense.librealsense.UsbUtilities.grantUsbPermissionIfNeeded(context)
-        startStreaming()
+        if (activityResumed) refreshDepthCamera()
     }
 
     fun onLocationPermissionGranted() {
@@ -574,26 +825,8 @@ class OutdoorNavController(
     fun onResume() {
         com.elabrador.mobilenavigation.archive.NavigationArchive.event("app_foreground",NavigationRecording.j())
         activityResumed = true
-        if (hasCameraPermission()) {
-            com.intel.realsense.librealsense.UsbUtilities.grantUsbPermissionIfNeeded(context)
-        }
         visionHints.setForeground(true)
-        rsContext?.let { rs ->
-            try {
-                // DeviceList implements only AutoCloseable (not java.io.Closeable), so
-                // Kotlin's Closeable-bound `use {}` does not apply here.
-                val devices = rs.queryDevices()
-                try {
-                    if (devices.deviceCount > 0) {
-                        startStreaming()
-                    }
-                } finally {
-                    devices.close()
-                }
-            } catch (error: Exception) {
-                listener.onCameraStatus("相机检测失败: ${error.message}")
-            }
-        }
+        refreshDepthCamera()
         phonePoseTracker?.start()
     }
 
@@ -612,16 +845,18 @@ class OutdoorNavController(
             stopStreaming()
             phonePoseTracker?.stop()
         }
+        clearGlassesDepth()
         listener.onDepthPreview(null)
         if (!navigationActive) localPlanHandler.removeCallbacksAndMessages(null)
     }
 
     fun onDestroy() {
+        if (released) return
+        released = true
         visionHints.close()
         mainHandler.removeCallbacksAndMessages(null)
         colorPreviewGeneration++
         listener.onColorPreview(null)
-        released = true
         releaseNavigationWakeLock()
         stopStreaming()
         rsContext?.close()
@@ -635,6 +870,7 @@ class OutdoorNavController(
         vinsExecutor.shutdownNow()
         vinsEstimatorExecutor.shutdownNow()
         localPlanExecutor.shutdownNow()
+        phonePoseTracker?.stop()
         phonePoseTracker = null
     }
 
@@ -819,6 +1055,7 @@ class OutdoorNavController(
         listener.onGuidanceChanged("", GuidanceLevel.MUTED)
         requestLocalPlanRefresh()
         listener.onNavigationStarted()
+        if (SOURCE_SWINL) listener.onLocalPlan(waitingForFirstMap().toSnapshot())
         NavigationRecording.safe {
             NavigationRecording.route(currentRoute)
             lastLocation?.let { NavigationRecording.location(Location(it), "navigation_start") }
@@ -826,7 +1063,8 @@ class OutdoorNavController(
                 "location", lastLocation?.let { NavigationRecording.j("latitude", it.latitude, "longitude", it.longitude,
                     "coordinate_system", "WGS84", "accuracy_m", if (it.hasAccuracy()) it.accuracy else null,
                     "fix_unix_ms", it.time, "fix_elapsed_ns", it.elapsedRealtimeNanos) },
-                "calibration", dynamicHeadingCalibrator.status(), "calibration_quality", dynamicHeadingCalibrator.qualityDetails()))
+                "calibration", dynamicHeadingCalibrator.status(), "calibration_quality", dynamicHeadingCalibrator.qualityDetails(),
+                "phone_semantic_ready", if (phoneCameraActive) semanticSegmenter?.canAcceptGlassesFrame(true) else null))
         }
         updateNavigationGuidance()
     }
@@ -882,6 +1120,8 @@ class OutdoorNavController(
             Float.NaN,
             location.elapsedRealtimeNanos)
         maybeRequestAutomaticReroute(location)
+        glassesRouteBearing = guidance?.targetBearingDegrees ?: Float.NaN
+        glassesRouteBearingAt = if (glassesRouteBearing.isFinite()) SystemClock.elapsedRealtime() else -1L
         if (guidance == null) {
             listener.onNavigationStatus(routeFollower.waitingReason(), true)
             return
@@ -891,7 +1131,12 @@ class OutdoorNavController(
         val cameraRelativeTarget =
             dynamicHeadingCalibrator.relativeTargetDegrees(guidance.targetBearingDegrees, pose)
         val cameraTarget =
-            if (dynamicHeadingCalibrator.isReady() && cameraRelativeTarget.isFinite()) {
+            if (!depthCameraEnabled) {
+                val relative = relativeGlassesTarget(if (phoneCameraActive) phoneHeading else currentTrueNorthHeading())
+                if (glassesHeadingAlignmentRequired) "等待${glassesGuidance.sourceLabel}方向重新标定"
+                else if (relative.isFinite()) String.format(Locale.CHINA, "%s局部目标 %+.0f°", glassesGuidance.sourceLabel, relative)
+                else "等待手机朝向"
+            } else if (dynamicHeadingCalibrator.isReady() && cameraRelativeTarget.isFinite()) {
                 String.format(Locale.CHINA, "D455 局部目标 %+.0f°", cameraRelativeTarget)
             } else {
                 dynamicHeadingCalibrator.status()
@@ -899,7 +1144,7 @@ class OutdoorNavController(
         val deviation = if (guidance.offRoute) {
             String.format(Locale.CHINA, "\n偏离路线约 %d 米", guidance.crossTrackMeters)
         } else ""
-        val semanticWarning = if (latestSemanticResult.isNotWalkable) {
+        val semanticWarning = if (depthCameraEnabled && latestSemanticResult.isNotWalkable) {
             String.format(
                 Locale.CHINA, "\n%s：%s（%.0f%%），不可通行",
                 BuildConfig.SEMANTIC_MODEL_NAME,
@@ -940,14 +1185,18 @@ class OutdoorNavController(
         if (!currentHeading.isFinite() || latestHeadingNanos == 0L ||
             SystemClock.elapsedRealtimeNanos() - latestHeadingNanos > TimeUnit.SECONDS.toNanos(2)
         ) return Float.NaN
-        if (!declinationPosition.fresh(SystemClock.elapsedRealtimeNanos())) return Float.NaN
+        return correctMagneticHeading(currentHeading)
+    }
+
+    private fun correctMagneticHeading(heading: Float): Float {
+        if (!heading.isFinite() || !declinationPosition.fresh(SystemClock.elapsedRealtimeNanos())) return Float.NaN
         val field = GeomagneticField(
             declinationPosition.latitude.toFloat(),
             declinationPosition.longitude.toFloat(),
             0f,
             System.currentTimeMillis())
         return DynamicHeadingCalibrator.normalizeDegrees(
-            (currentHeading + field.declination).toDouble()).toFloat()
+            (heading + field.declination).toDouble()).toFloat()
     }
 
     private fun formatNavigationDistance(meters: Int): String {
@@ -962,6 +1211,11 @@ class OutdoorNavController(
     // ---------------------------------------------------------------------
 
     fun calibrateHeading() {
+        if (phoneCameraActive) return
+        if (!depthCameraEnabled) {
+            calibrateGlassesHeading()
+            return
+        }
         manualRecalibrationRequired = false
         dynamicHeadingCalibrator.startAutoAligned()
         NavigationRecording.safe { com.elabrador.mobilenavigation.archive.NavigationArchive.event("heading_calibration_requested", NavigationRecording.j()) }
@@ -969,6 +1223,61 @@ class OutdoorNavController(
         renderDynamicHeadingCalibration()
         resetLocalPlanning()
         requestLocalPlanRefresh()
+    }
+
+    private fun resetPhoneHeadingCandidate() {
+        phoneHeadingCandidate = null
+        phoneHeadingSamples = 0
+    }
+
+    private fun tryAlignPhoneHeading(pose: GlassesPose?, heading: Float) {
+        if (pose == null || !heading.isFinite()) {
+            resetPhoneHeadingCandidate()
+            return
+        }
+        val sample = GlassesSemanticMap.HeadingReference(pose, heading)
+        val previous = phoneHeadingCandidate
+        if (previous == null || !GlassesSemanticMap.headingsAgree(previous, sample)) {
+            phoneHeadingCandidate = sample
+            phoneHeadingSamples = 1
+            return
+        }
+        if (++phoneHeadingSamples < 3) return
+        glassesHeadingReference = sample
+        glassesHeadingAlignmentRequired = false
+        resetPhoneHeadingCandidate()
+        renderGlassesHeadingCalibration("手机后摄方向已自动标定")
+        Log.i("PhonePose", "heading_aligned generation=${pose.generation} automatic=true")
+    }
+
+    private fun calibrateGlassesHeading() {
+        if (!navigationActive || !glassesHeadingAlignmentRequired) return
+        val view = glassesGuidance.currentView
+        val pose = view?.pose
+        if (pose == null || !view.evidence.fresh(SystemClock.elapsedRealtime())) {
+            renderGlassesHeadingCalibration("等眼镜定位恢复后，再对齐手机顶部与眼镜视线。")
+            return
+        }
+        val heading = currentTrueNorthHeading()
+        if (!heading.isFinite()) {
+            renderGlassesHeadingCalibration("正在等待有效的手机真北朝向，稍后再点重新标定。")
+            return
+        }
+        val reference = GlassesSemanticMap.HeadingReference(pose, heading)
+        glassesHeadingReference = reference
+        glassesHeadingAlignmentRequired = false
+        renderGlassesHeadingCalibration("眼镜方向已标定")
+        val aligned = view.copy(heading = heading, headingReference = reference)
+        glassesGuidance.observe(aligned, glassesGuidance.observation)
+        semanticSegmenter?.updateGlassesView(aligned, glassesPlanListener)
+    }
+
+    private fun renderGlassesHeadingCalibration(message: String? = null) {
+        val display = message ?: if (glassesHeadingAlignmentRequired) {
+            if (phoneCameraActive) "正在自动对齐手机后摄方向，请将后摄朝向前方。"
+            else "请让手机顶部与眼镜视线同向，再点重新标定。"
+        } else ""
+        listener.onCalibrationStatus(display, glassesHeadingReference != null, glassesHeadingAlignmentRequired)
     }
 
     private fun updateDynamicHeadingCalibration(location: Location) {
@@ -990,6 +1299,7 @@ class OutdoorNavController(
     }
 
     private fun renderDynamicHeadingCalibration() {
+        if (!depthCameraEnabled) return
         val ready = dynamicHeadingCalibrator.isReady()
         var text = dynamicHeadingCalibrator.status() + "\n" +
             dynamicHeadingCalibrator.qualityDetails()
@@ -1088,17 +1398,18 @@ class OutdoorNavController(
 
     @Synchronized
     private fun startStreaming() {
-        if (!hasCameraPermission()) {
+        if (released || !depthCameraEnabled || (!activityResumed && !navigationActive) || !hasCameraPermission()) {
             return
         }
         val existing = streamingThread
         if (existing != null && existing.isAlive) {
-            restartStreamingWhenStopped = activityResumed
+            if (!streaming.get()) restartStreamingWhenStopped = true
             return
         }
         restartStreamingWhenStopped = false
         streaming.set(true)
-        val thread = Thread({ streamDepth() }, "realsense-depth")
+        val generation = depthCameraGeneration
+        val thread = Thread({ streamDepth(generation) }, "realsense-depth")
         streamingThread = thread
         thread.start()
     }
@@ -1110,7 +1421,10 @@ class OutdoorNavController(
         streamingThread?.interrupt()
     }
 
-    private fun streamDepth() {
+    private fun isDepthCameraCurrent(generation: Long): Boolean =
+        depthCameraEnabled && generation == depthCameraGeneration
+
+    private fun streamDepth(generation: Long) {
         RuntimeRecordingConfiguration.observe("camera_state", NavigationRecording.j("available", false,
             "state", "starting", "reason", "stream_initialization_in_progress"))
         val pipeline = Pipeline()
@@ -1135,7 +1449,7 @@ class OutdoorNavController(
 
                 val callback = FrameCallback { incoming ->
                     try {
-                        if (incoming == null || !streaming.get()) return@FrameCallback
+                        if (incoming == null || !streaming.get() || !isDepthCameraCurrent(generation)) return@FrameCallback
                         if (incoming.`is`(Extension.MOTION_FRAME)) {
                             collectVinsImu(incoming)
                         } else if (incoming.`is`(Extension.COMPOSITE_FRAME)) {
@@ -1153,6 +1467,7 @@ class OutdoorNavController(
                     }
                 }
 
+                imuWatchdog.onStreamStart(SystemClock.elapsedRealtime())
                 val profile: PipelineProfile = pipeline.start(config, callback)
                 try {
                     val align = Align(StreamType.COLOR)
@@ -1162,12 +1477,12 @@ class OutdoorNavController(
                             val depthWorker = SingleFrameWorker()
                             try {
                                 val colorIntrinsic = initializeVins(profile)
-                                runOnUiThread { listener.onCameraStatus("深度相机运行中") }
+                                runOnUiThread { if (isDepthCameraCurrent(generation)) listener.onCameraStatus("深度相机运行中") }
                                 var frameCount = 0L
                                 val semanticCaptureCount = AtomicLong()
                                 var consecutiveVideoTimeouts = 0
 
-                                while (streaming.get() && !Thread.currentThread().isInterrupted) {
+                                while (streaming.get() && isDepthCameraCurrent(generation) && !Thread.currentThread().isInterrupted) {
                                     val queued = videoFrames.poll(1000, TimeUnit.MILLISECONDS)
                                     if (queued == null) {
                                         consecutiveVideoTimeouts++
@@ -1177,6 +1492,20 @@ class OutdoorNavController(
                                         continue
                                     }
                                     consecutiveVideoTimeouts = 0
+                                    if (navigationActive && activityResumed &&
+                                        imuWatchdog.shouldRestart(SystemClock.elapsedRealtime())) {
+                                        queued.close()
+                                        NavigationAudit.log("D455_IMU_INTERRUPTED action=restart_camera")
+                                        RuntimeRecordingConfiguration.observe("camera_state", NavigationRecording.j(
+                                            "available", false, "state", "restarting", "reason", "d455_imu_timeout"))
+                                        synchronized(this) {
+                                            if (streaming.get()) restartStreamingWhenStopped = true
+                                        }
+                                        runOnUiThread {
+                                            if (isDepthCameraCurrent(generation)) listener.onCameraStatus("相机惯性数据中断，正在重新连接")
+                                        }
+                                        break
+                                    }
                                     val frames = queued
                                     val colorFrame: Frame? = frames.first(StreamType.COLOR)
                                     try {
@@ -1187,6 +1516,7 @@ class OutdoorNavController(
                                         var colorWidth = 0
                                         var colorHeight = 0
                                         var colorStride = 0
+                                        var recording: NavigationRecording.CameraSegment? = null
                                         if (colorFrame != null) {
                                             val color = colorFrame.`as`<VideoFrame>(Extension.VIDEO_FRAME)
                                             logColorFrameMetadata(colorFrame, frameCount)
@@ -1195,21 +1525,29 @@ class OutdoorNavController(
                                             colorStride = color.stride
                                             val frameRgb = ByteArray(color.dataSize)
                                             color.getData(frameRgb)
-                                            updateColorPreview(frameRgb, colorWidth, colorHeight, colorStride, frameCount)
+                                            updateColorPreview(frameRgb, colorWidth, colorHeight, colorStride,
+                                                frameCount, generation)
                                             rgb = frameRgb
                                             if (BuildConfig.DEBUG) {
                                                 writeDiagnosticRgbOnce(frameRgb, colorWidth, colorHeight, colorStride)
                                             }
                                             imageTime = vinsTimestampMapper.toSystemTimeMilliseconds(
                                                 color.timestamp, color.timestampDomain, System.currentTimeMillis().toDouble())
-                                            NavigationRecording.safe { NavigationVideoRecorder.offer(frameRgb,colorWidth,colorHeight,colorStride,imageTime,color.number.toLong()) }
+                                            val capturedElapsed = SystemClock.elapsedRealtime() -
+                                                max(0L, (System.currentTimeMillis() - imageTime).toLong())
+                                            recording = NavigationRecording.capture(NavigationRecording.D455F, capturedElapsed)
+                                                .takeIf { imageTime.isFinite() }
+                                            NavigationRecording.safe {
+                                                NavigationVideoRecorder.offer(recording, frameRgb, colorWidth, colorHeight,
+                                                    colorStride, imageTime, color.number.toLong())
+                                            }
                                             val imageAge = (System.currentTimeMillis() - imageTime).toLong()
                                             if (imageAge >= -100L && imageAge < 1000L) {
                                                 visionHints.offer(
                                                     frameRgb, colorWidth, colorHeight, colorStride,
                                                     SystemClock.elapsedRealtime() - max(0L, imageAge))
                                             }
-                                            vinsInput.addImage(imageTime, frameRgb, colorWidth, colorHeight, colorStride, intrinsic)
+                                            vinsInput.addImage(imageTime, frameRgb, colorWidth, colorHeight, colorStride, intrinsic, recording)
                                             requestVinsProcessing()
                                         }
 
@@ -1231,6 +1569,7 @@ class OutdoorNavController(
                                             val frameIntrinsic = intrinsic
                                             val frameTime = imageTime
                                             val frameNumber = frameCount
+                                            val frameRecording = recording
                                             try {
                                                 depthWorker.execute {
                                                     val owned = retained
@@ -1240,7 +1579,7 @@ class OutdoorNavController(
                                                             owned, ownedColor, frameRgb, frameWidth, frameHeight,
                                                             frameStride, frameIntrinsic, frameTime, frameNumber,
                                                             navigationFrame, semanticFrame, align, verifiedAlign,
-                                                            semanticCaptureCount)
+                                                            semanticCaptureCount, generation, frameRecording)
                                                     } catch (error: Exception) {
                                                         Log.e(TAG, "Depth stage failed", error)
                                                     } finally {
@@ -1273,12 +1612,15 @@ class OutdoorNavController(
             } finally {
                 config.close()
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (error: Exception) {
             RuntimeRecordingConfiguration.observe("camera_state", NavigationRecording.j("available", false,
                 "state", "failed", "reason", error.javaClass.simpleName))
             Log.e(TAG, "RealSense streaming stopped", error)
             if (streaming.get()) {
                 runOnUiThread {
+                    if (!isDepthCameraCurrent(generation)) return@runOnUiThread
                     listener.onCameraStatus("深度相机启动失败")
                     listener.onFrameStatus(error.message ?: error.javaClass.simpleName)
                 }
@@ -1290,6 +1632,11 @@ class OutdoorNavController(
                 pipeline.stop()
             } catch (ignored: Exception) {
                 // Pipeline may already be stopped after a USB disconnect.
+            }
+            try {
+                pipeline.close()
+            } catch (error: Exception) {
+                Log.w(TAG, "Unable to close RealSense pipeline", error)
             }
             var queued = videoFrames.poll()
             while (queued != null) {
@@ -1304,7 +1651,7 @@ class OutdoorNavController(
                 if (Thread.currentThread() === streamingThread) {
                     streamingThread = null
                 }
-                restart = restartStreamingWhenStopped && activityResumed
+                restart = restartStreamingWhenStopped && depthCameraEnabled && (activityResumed || navigationActive)
                 restartStreamingWhenStopped = false
             }
             if (restart) runOnUiThread { startStreaming() }
@@ -1312,13 +1659,15 @@ class OutdoorNavController(
     }
 
     /** Uses the existing RGB stream before VINS is ready and keeps at most one UI frame queued. */
-    private fun updateColorPreview(rgb: ByteArray, width: Int, height: Int, stride: Int, frame: Long) {
-        if (!activityResumed || frame % PREVIEW_FRAME_INTERVAL != 0L ||
+    private fun updateColorPreview(rgb: ByteArray, width: Int, height: Int, stride: Int,
+                                   frame: Long, streamGeneration: Long) {
+        if (!isDepthCameraCurrent(streamGeneration) || !activityResumed || frame % PREVIEW_FRAME_INTERVAL != 0L ||
             !colorPreviewPending.compareAndSet(false, true)) return
-        val generation = colorPreviewGeneration
+        val previewGeneration = colorPreviewGeneration
         runOnUiThread {
             try {
-                if (!activityResumed || released || generation != colorPreviewGeneration) return@runOnUiThread
+                if (!isDepthCameraCurrent(streamGeneration) || !activityResumed ||
+                    previewGeneration != colorPreviewGeneration) return@runOnUiThread
                 val step = 2
                 val pixels = RgbPreviewPixels.convert(rgb, width, height, stride, step)
                 val bitmap = Bitmap.createBitmap(
@@ -1347,8 +1696,11 @@ class OutdoorNavController(
         semanticFrame: Boolean,
         align: Align,
         verifiedAlign: VerifiedDepthAligner,
-        semanticCaptureCount: AtomicLong
+        semanticCaptureCount: AtomicLong,
+        generation: Long,
+        recording: NavigationRecording.CameraSegment?
     ) {
+        if (!isDepthCameraCurrent(generation)) return
         val alignStartedNanos = SystemClock.elapsedRealtimeNanos()
         val rawDepthFrame: Frame? = frames.first(StreamType.DEPTH)
         try {
@@ -1370,10 +1722,11 @@ class OutdoorNavController(
                         " depth=${rawDepthFrame.number} same_clock=$sameClock skew_ms=$skewMillis")
             }
             val alignedDepth = verifiedAlign.process(frames, rawDepth, colorFrame, align)
+            if (!isDepthCameraCurrent(generation)) return
             val alignedNanos = SystemClock.elapsedRealtimeNanos()
             var semanticCopiedNanos = alignedNanos
             if (semanticFrame) {
-                val capture = if (com.elabrador.mobilenavigation.archive.NavigationArchive.activeSessionId() != null) {
+                val capture = if (NavigationRecording.active(recording)) {
                     val dp = rawDepth.profile
                     val cp = colorFrame.profile
                     try {
@@ -1396,7 +1749,7 @@ class OutdoorNavController(
                     rgb, colorWidth, colorHeight, colorStride,
                     semanticDepth, alignedDepth.width, alignedDepth.height,
                     alignedDepth.stride, alignedDepth.units, intrinsic,
-                    imageTime / 1000.0, capture)
+                    imageTime / 1000.0, capture, recording)
                 if (semanticCaptureCount.incrementAndGet() % 10L == 0L) {
                     Log.i(TAG, String.format(
                         Locale.US, "SEMANTIC_CAPTURE align=%.1fms depth_copy=%.1fms frame=%d",
@@ -1407,12 +1760,16 @@ class OutdoorNavController(
             }
             if (navigationFrame) {
                 val distances = analyzeDepth(alignedDepth)
+                if (BuildConfig.DEBUG && activityResumed && frameCount % PREVIEW_FRAME_INTERVAL == 0L) {
+                    Log.i("D455fDepth", "frame=$frameCount rgb_frame=${colorFrame.number} " +
+                        "camera_ms=$imageTime sectors_m=${distances.left},${distances.center},${distances.right}")
+                }
                 NavigationRecording.safe { com.elabrador.mobilenavigation.archive.NavigationArchive.event("distance_summary",NavigationRecording.j(
-                    "rgb_frame",colorFrame.number,"depth_frame",rawDepthFrame.number,"camera_seconds",imageTime/1000.0,
+                    "camera_source", "d455f", "rgb_frame",colorFrame.number,"depth_frame",rawDepthFrame.number,"camera_seconds",imageTime/1000.0,
                     "left_m",distances.left,"front_m",distances.center,"right_m",distances.right,
                     "left_valid",distances.left.isFinite(),"front_valid",distances.center.isFinite(),"right_valid",distances.right.isFinite())) }
                 val semantic = latestSemanticResult
-                updateDepthPreview(alignedDepth, rawDepth, frameCount)
+                updateDepthPreview(alignedDepth, rawDepth, frameCount, generation)
                 val shownFrameCount = frameCount
                 // The camera thread is faster than the Android UI once the
                 // local cost grid is visible. Keep only one UI callback so
@@ -1420,7 +1777,7 @@ class OutdoorNavController(
                 if (uiUpdatePending.compareAndSet(false, true)) {
                     runOnUiThread {
                         try {
-                            updateUi(distances, shownFrameCount, semantic)
+                            if (isDepthCameraCurrent(generation)) updateUi(distances, shownFrameCount, semantic)
                         } finally {
                             uiUpdatePending.set(false)
                         }
@@ -1693,11 +2050,10 @@ class OutdoorNavController(
 
     private fun processVinsEstimate(local: VinsMono, tracked: VinsMono.TrackedFrame) {
         if (vinsMono !== local) return
-        val recordingSession = com.elabrador.mobilenavigation.archive.NavigationArchive.activeSessionId()
         val pose = local.process(vinsInput, tracked)
-        NavigationRecording.safe {
-            if (recordingSession != null && recordingSession == com.elabrador.mobilenavigation.archive.NavigationArchive.activeSessionId())
-                NavigationRecording.vins(pose, tracked.features, tracked.generation)
+        if (tracked.image.recordingSegment != null) NavigationRecording.safe {
+            NavigationRecording.vins(pose, tracked, tracked.generation,
+                NavigationRecording.j("time_offset_seconds", local.currentTimeOffsetSeconds()))
         }
         if (pose != null && vinsMono === local) {
             val wasInitialized = vinsInitialized
@@ -1751,6 +2107,7 @@ class OutdoorNavController(
         latestSemanticResultNanos = 0L
         semanticSegmenter?.resetVinsState()
         runOnUiThread {
+            if (!depthCameraEnabled) return@runOnUiThread
             resetLocalPlanning()
             if (navigationActive) {
                 latestLocalPlan = LocalPlanner.PathResult.waiting("VINS 坐标系已重置，正在重建局部地图")
@@ -1801,11 +2158,15 @@ class OutdoorNavController(
             val domain: TimestampDomain = frame.timestampDomain
             val timestamp = vinsTimestampMapper.toSystemTimeMilliseconds(
                 frame.timestamp, domain, System.currentTimeMillis().toDouble())
-            NavigationRecording.safe { NavigationRecording.imu(if (profile.type == StreamType.GYRO) 1 else 2, frame.timestamp, domain.name, timestamp, value) }
-            if (profile.type == StreamType.GYRO) {
+            val type = profile.type
+            val receivedAt = SystemClock.elapsedRealtime()
+            NavigationRecording.safe { NavigationRecording.imu(if (type == StreamType.GYRO) 1 else 2, frame.timestamp, domain.name, timestamp, value) }
+            if (type == StreamType.GYRO) {
                 vinsInput.addGyroscope(timestamp, value[0], value[1], value[2])
-            } else if (profile.type == StreamType.ACCEL) {
+                imuWatchdog.onGyro(receivedAt)
+            } else if (type == StreamType.ACCEL) {
                 vinsInput.addAccelerometer(timestamp, value[0], value[1], value[2])
+                imuWatchdog.onAccel(receivedAt)
             }
         } finally {
             profile.close()
@@ -1816,7 +2177,7 @@ class OutdoorNavController(
     // Depth preview / distance analysis
     // ---------------------------------------------------------------------
 
-    private fun updateDepthPreview(alignedDepth: DepthImage, nativeDepth: DepthFrame?, frameCount: Long) {
+    private fun updateDepthPreview(alignedDepth: DepthImage, nativeDepth: DepthFrame?, frameCount: Long, generation: Long) {
         if (frameCount % PREVIEW_FRAME_INTERVAL != 0L || !previewUpdatePending.compareAndSet(false, true)) {
             return
         }
@@ -1885,7 +2246,7 @@ class OutdoorNavController(
             previewBitmap!!.setPixels(pixels, 0, previewWidth, 0, 0, previewWidth, previewHeight)
             val bitmap = previewBitmap
             runOnUiThread {
-                listener.onDepthPreview(bitmap)
+                if (isDepthCameraCurrent(generation)) listener.onDepthPreview(bitmap)
                 previewUpdatePending.set(false)
             }
         } catch (error: RuntimeException) {
@@ -1950,7 +2311,10 @@ class OutdoorNavController(
                 if (previewUsesNativeDepth) "原始" else "彩色对齐"))
         }
         val vinsStatus = vinsInput.status()
-        NavigationRecording.safe { NavigationRecording.resources(vinsStatus) }
+        NavigationRecording.safe {
+            NavigationRecording.resources(vinsStatus,
+                NavigationRecording.capture(NavigationRecording.D455F, SystemClock.elapsedRealtime()))
+        }
         frameStatus.append(String.format(
             Locale.CHINA,
             " · VINS输入 图像 %,d / 陀螺仪 %,d / 加速度 %,d / 合并IMU %,d / 配对 %,d%s",
@@ -1964,6 +2328,10 @@ class OutdoorNavController(
     }
 
     private fun renderDirectionGuidance() {
+        if (!depthCameraEnabled) {
+            renderGlassesGuidance()
+            return
+        }
         var guidance: String
         var reason = ""
         val now = SystemClock.elapsedRealtime()
@@ -1972,8 +2340,7 @@ class OutdoorNavController(
         val evidence = published.evidence
         val observationFresh = semanticObservationUsable(evidence,now) &&
             semanticSegmenter?.isCurrentEvidence(evidence) == true
-        val poseFresh = latestVinsPose?.initialized == true &&
-            now - latestPoseCaptureMillis >= 0L && now - latestPoseCaptureMillis < 1500L
+        val poseFresh = hasFreshVinsPose(now)
         if (!navigationActive) {
             guidance = ""
         } else if (
@@ -1993,12 +2360,12 @@ class OutdoorNavController(
         } else {
             reason = when {
                 !poseFresh -> "等待新鲜 VINS 位姿"
-                !observationFresh -> "等待新鲜语义地图"
+                !observationFresh -> semanticSegmenter?.modelPreparationStatus() ?: "等待新鲜语义地图"
                 !hasNavigationLocation() -> "等待手机定位"
                 !dynamicHeadingCalibrator.isReady() -> "等待地理方向对齐"
                 else -> cuePlan.waitingReason.orEmpty()
             }
-            guidance = if (!semanticObservationUsable(cueEvidence,now)) "停止" else ""
+            guidance = if (!poseFresh || !semanticObservationUsable(cueEvidence,now)) "停止" else ""
         }
 
         guidance = guidanceStabilizer.updateValidated(
@@ -2038,6 +2405,46 @@ class OutdoorNavController(
         }
         val speechText = guidanceTextComposer.update(guidance, visionHintSnapshot, now)
         listener.onGuidanceChanged(speechText, level)
+    }
+
+    private fun renderGlassesGuidance() {
+        val now = SystemClock.elapsedRealtime()
+        if (navigationActive) {
+            if (!showingGlassesHeldMap) {
+                glassesGuidance.retainedMap(now)?.let {
+                    showingGlassesHeldMap = true
+                    listener.onLocalPlan(it.toSnapshot())
+                }
+            }
+            val cue = glassesGuidance.update(now, glassesRouteBearing, glassesHeadingAlignmentRequired)
+            publishGlassesSpeech(cue.text, cue.level, glassesGuidance.observation)
+        } else {
+            val cue = if (activityResumed && glassesObstaclePreviewEnabled) glassesGuidance.previewCue(now)
+                else GlassesObstacleGuidance.Cue.NONE
+            publishGlassesSpeech(cue.text, cue.level, glassesGuidance.observation)
+        }
+    }
+
+    private fun publishGlassesSpeech(
+        text: String, level: GuidanceLevel, observation: GlassesObstacleGuidance.Observation?
+    ) {
+        if (text != lastGlassesSpeech) {
+            lastGlassesSpeech = text
+            if (text.isNotEmpty()) {
+                val now = SystemClock.elapsedRealtime()
+                val reason = GlassesObstacleGuidance.unavailableReason(observation, now)
+                Log.i("GlassesObstacle", "cue=$text preview=${!navigationActive}" +
+                    " sample_elapsed_ms=${observation?.capturedAt}" +
+                    " front_m=${observation?.front} depth_age_ms=${observation?.let { now - it.capturedAt }}" +
+                    " depth_unavailable=$reason depth_in_current_view=${observation != null && glassesGuidance.depthInCurrentView()}")
+            }
+            if (navigationActive) NavigationRecording.safe {
+                com.elabrador.mobilenavigation.archive.NavigationArchive.event("navigation_cue", NavigationRecording.j(
+                    "camera_source", if (phoneCameraActive) "phone" else "glasses", "spoken_text", text,
+                    "sample_elapsed_ms", observation?.capturedAt))
+            }
+        }
+        listener.onGuidanceChanged(text, level)
     }
 
     private fun computeLocalPlan(semantic: SemanticSegmenter.Result,
@@ -2133,7 +2540,7 @@ class OutdoorNavController(
 
     private fun requestLocalPlanRefresh(newMap: SemanticSegmenter.Result?) {
         val segmenter = semanticSegmenter
-        if (!navigationActive || segmenter == null) {
+        if (!depthCameraEnabled || !navigationActive || segmenter == null) {
             return
         }
         if (newMap != null) pendingLocalPlanMap.set(newMap)
@@ -2278,8 +2685,13 @@ class OutdoorNavController(
     fun onLocalMapDrawn(cameraSeconds: Double, captureMillis: Long, generation: Long, drawnMillis: Long) {
         if (!navigationActive || !cameraSeconds.isFinite() || captureMillis < 0 ||
             generation != latestPlanEvidence?.generation) return
-        val evidence = FrameEvidence(cameraSeconds, generation, captureMillis)
+        val evidence = latestPlanEvidence?.takeIf { it.cameraSeconds == cameraSeconds &&
+            it.generation == generation && it.captureElapsedMillis == captureMillis }
+            ?: FrameEvidence(cameraSeconds, generation, captureMillis)
         if (!renderedObservations.observeDrawn(evidence, drawnMillis)) return
+        NavigationRecording.cameraEvent(evidence.recordingSegment, "local_map_drawn", NavigationRecording.j(
+            "evidence", NavigationRecording.evidence(evidence), "drawn_elapsed_ms", drawnMillis,
+            "capture_to_draw_ms", drawnMillis - captureMillis))
         latestLocalPlanCompletedNanos = drawnMillis * 1_000_000L
         latestLocalPlanRefreshNanos =
             renderedObservations.intervalMillis.let { if (it < 0) -1L else it * 1_000_000L }
@@ -2290,10 +2702,10 @@ class OutdoorNavController(
             return
         }
         if (SOURCE_SWINL) {
-            val age = semantic.evidence?.ageMillis(SystemClock.elapsedRealtime()) ?: -1L
             listener.onSemanticOverlay(String.format(Locale.CHINA,
-                "Swin-L 语义：%s · NPU推理 %.2f 秒 · 采集距今 %.1f 秒\n地图仅随新的 Swin-L 语义结果更新",
-                semantic.label, semantic.inferenceMillis / 1000f, age / 1000f), GuidanceLevel.MUTED)
+                "Swin-L 语义：%s · NPU推理 %.2f 秒 · 采集距今 %s\n地图仅随新的 Swin-L 语义结果更新",
+                semantic.label, semantic.inferenceMillis / 1000f,
+                captureAgeText(semantic.evidence, SystemClock.elapsedRealtime())), GuidanceLevel.MUTED)
             return
         }
         if (!semantic.centerCost.isFinite()) {
@@ -2342,6 +2754,9 @@ class OutdoorNavController(
         if (vinsMono == null) {
             text = "VINS：等待深度相机\n尚未启动图像和 IMU 处理"
             level = GuidanceLevel.MUTED
+        } else if (pose != null && pose.initialized && !hasFreshVinsPose(SystemClock.elapsedRealtime())) {
+            text = "VINS：位姿更新中断\n等待新的图像与 IMU 同步结果"
+            level = GuidanceLevel.WARNING
         } else if (pose != null && pose.initialized) {
             val ageSeconds = if (latestVinsPoseNanos > 0L)
                 (SystemClock.elapsedRealtimeNanos() - latestVinsPoseNanos) / 1_000_000_000f
@@ -2378,14 +2793,14 @@ class OutdoorNavController(
             String.format(Locale.CHINA, "%.1f ms", latestLocalPlanDurationNanos / 1_000_000f) else "--"
         val refresh = if (latestLocalPlanRefreshNanos >= 0L)
             String.format(Locale.CHINA, "%.0f ms", latestLocalPlanRefreshNanos / 1_000_000f) else "--"
-        val semanticAge = latestSemanticResult.evidence?.let {
-            String.format(Locale.CHINA, "%.1f 秒", it.ageMillis(now) / 1000f) } ?: "--"
+        val semanticAge = captureAgeText(latestPlanEvidence, now)
         val silence = renderedObservations.silentMillis(now).let {
             if (it >= 0) String.format(Locale.CHINA, "%.1f 秒", it / 1000f) else "--" }
         val timing=semanticSegmenter?.latestInference()
         val model=timing?.let { String.format(Locale.CHINA,"%.3f 秒",it.modelMillis()/1000) } ?: "等待首帧"
         val pipeline=timing?.takeIf { it.mapNanos > 0 }?.let {
-            String.format(Locale.CHINA,"%.3f 秒",it.pipelineMillis()/1000) } ?: "建图中"
+            String.format(Locale.CHINA,"%.3f 秒",it.pipelineMillis()/1000)
+        } ?: if (hasFreshVinsPose(now)) "等待建图" else "等待 VINS 位姿"
         val displayedAge=renderedObservations.captureToDrawMillis().let {
             if(it>=0)String.format(Locale.CHINA,"%.3f 秒",it/1000.0) else "等待首图" }
         return String.format(Locale.CHINA,
@@ -2396,12 +2811,42 @@ class OutdoorNavController(
     private fun semanticObservationUsable(evidence: FrameEvidence?,now: Long): Boolean =
         if (SOURCE_SWINL) SemanticObservationPolicy.usable(evidence,now) else evidence?.fresh(now)==true
 
+    private fun hasFreshVinsPose(now: Long): Boolean {
+        val capturedAt = latestPoseCaptureMillis
+        return latestVinsPose?.initialized == true && capturedAt >= 0L &&
+            now - capturedAt in 0L until FrameEvidence.MAX_AGE_MILLIS
+    }
+
+    private fun captureAgeText(evidence: FrameEvidence?, now: Long): String {
+        val age = evidence?.ageMillis(now) ?: return "--"
+        return if (age >= 0 && age != Long.MAX_VALUE)
+            String.format(Locale.CHINA, "%.1f 秒", age / 1000.0) else "--"
+    }
+
     private fun resetLocalPlanning() {
+        glassesGeneration++
+        showingGlassesHeldMap = false
+        semanticSegmenter?.updateGlassesView(null, glassesPlanListener)
+        glassesGuidance.reset()
+        lastGlassesSpeech = ""
+        if (!navigationActive) {
+            glassesRouteBearing = Float.NaN
+            glassesRouteBearingAt = -1L
+            if (phoneCameraActive) {
+                glassesHeadingReference = null
+                glassesPoseGeneration = null
+                glassesHeadingAlignmentRequired = false
+                resetPhoneHeadingCandidate()
+            }
+            if (!depthCameraEnabled) renderGlassesHeadingCalibration()
+        }
         localPlanGeneration.incrementAndGet()
         localPlanRefreshRequested.set(false)
         pendingLocalPlanMap.set(null)
         localPlanner.clearTargetPath()
-        latestLocalPlan = LocalPlanner.PathResult.waitingForTarget()
+        latestLocalPlan = if (SOURCE_SWINL && navigationActive && routeFollower.hasRoute()) {
+            waitingForFirstMap()
+        } else LocalPlanner.PathResult.waitingForTarget()
         planObservation = PlanObservation(latestLocalPlan, null)
         latestPlanEvidence = null
         cueEvidence = null
@@ -2418,6 +2863,9 @@ class OutdoorNavController(
         listener.onLocalPlan(latestLocalPlan.toSnapshot())
         renderLocalPlanMetrics()
     }
+
+    private fun waitingForFirstMap(): LocalPlanner.PathResult = LocalPlanner.PathResult.waiting(
+        semanticSegmenter?.modelPreparationStatus() ?: "正在生成首张局部地图")
 
     private fun formatDistance(label: String, distance: Float): String {
         if (!distance.isFinite()) {

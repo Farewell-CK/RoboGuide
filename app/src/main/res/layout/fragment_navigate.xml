@@ -56,6 +56,13 @@
                 android:textSize="@dimen/sp_22"
                 android:textStyle="bold" />
 
+            <Button
+                android:id="@+id/btn_switch_outdoor_camera"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/nav_switch_to_d455f" />
+
             <!-- 路线选择：进入室外阶段时默认展示，对应 mobile-navigation MainActivity
                  amapKeyInput/destinationInput 以下的下半部分 -->
             <LinearLayout
@@ -151,6 +158,195 @@
 
             </LinearLayout>
 
+            <TextView
+                android:id="@+id/tv_camera_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityLiveRegion="polite"
+                android:text="@string/nav_glasses_waiting"
+                android:textColor="@color/color_text_muted"
+                android:textSize="@dimen/sp_13" />
+
+            <TextView
+                android:id="@+id/tv_color_preview_label"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/dp_8"
+                android:text="@string/nav_color_preview_label_glasses"
+                android:textColor="@color/color_text"
+                android:textSize="@dimen/sp_13" />
+
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/dp_200"
+                android:layout_marginTop="@dimen/dp_6"
+                android:background="@drawable/bg_card">
+
+                <org.videolan.libvlc.util.VLCVideoLayout
+                    android:id="@+id/vlc_glasses_preview"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:importantForAccessibility="no" />
+
+                <ImageView
+                    android:id="@+id/iv_color_preview"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@color/color_bg"
+                    android:importantForAccessibility="no"
+                    android:scaleType="fitCenter"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <LinearLayout
+                android:id="@+id/group_d455f_distances"
+                android:visibility="gone"
+                android:orientation="horizontal"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/dp_10">
+
+                <TextView
+                    android:id="@+id/tv_distance_left"
+                    android:text="@string/nav_d455f_distance_left"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:textColor="@color/color_text"
+                    android:textSize="@dimen/sp_13" />
+
+                <TextView
+                    android:id="@+id/tv_distance_center"
+                    android:text="@string/nav_d455f_distance_front"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:textColor="@color/color_text"
+                    android:textSize="@dimen/sp_13" />
+
+                <TextView
+                    android:id="@+id/tv_distance_right"
+                    android:text="@string/nav_d455f_distance_right"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:textColor="@color/color_text"
+                    android:textSize="@dimen/sp_13" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/group_glasses_depth"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/dp_8"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tv_glasses_depth_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/nav_glasses_depth_waiting"
+                    android:textColor="@color/color_text_muted"
+                    android:textSize="@dimen/sp_13" />
+
+                <ImageView
+                    android:id="@+id/iv_glasses_depth"
+                    android:layout_width="match_parent"
+                    android:layout_height="@dimen/dp_200"
+                    android:layout_marginTop="@dimen/dp_6"
+                    android:background="@drawable/bg_card"
+                    android:contentDescription="@string/nav_glasses_depth_image"
+                    android:scaleType="fitCenter"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tv_glasses_distances"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/dp_8"
+                    android:text="@string/nav_glasses_depth_unscaled"
+                    android:textColor="@color/color_text"
+                    android:textSize="@dimen/sp_14" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/switch_glasses_obstacle_preview"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/nav_glasses_obstacle_test"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/tv_glasses_guidance"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:visibility="gone" />
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/switch_glasses_local_preview"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/nav_glasses_local_preview"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/glasses_local_preview_group"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/tv_glasses_local_preview_legend"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/nav_glasses_local_preview_legend"
+                        android:textColor="@color/color_text_muted"
+                        android:textSize="@dimen/sp_13" />
+
+                    <com.elabrador.mobilenavigation.LocalPlanView
+                        android:id="@+id/glasses_local_preview"
+                        android:layout_width="match_parent"
+                        android:layout_height="@dimen/dp_200"
+                        android:contentDescription="@string/nav_glasses_local_preview_legend" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btn_glasses_mapping_capture"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:enabled="false"
+                    android:minHeight="48dp"
+                    android:text="@string/nav_glasses_mapping_capture"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/btn_glasses_focal_length"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/nav_glasses_depth_calibrate" />
+                <Button
+                    android:id="@+id/btn_glasses_calibration_record"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:enabled="false"
+                    android:minHeight="48dp"
+                    android:text="@string/nav_glasses_calibration_record_start" />
+
+                <Button
+                    android:id="@+id/btn_glasses_calibration_share"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="@string/nav_glasses_calibration_share"
+                    android:visibility="gone" />
+            </LinearLayout>
+
             <!-- 导航展示：开始导航后展示，对应 MainActivity amapKeyInput 以上的上半部分
                  （相机/深度/VINS/语义分割/A*/避障 guidanceText 会做 TTS 播报） -->
             <LinearLayout
@@ -162,54 +358,11 @@
                 android:visibility="gone">
 
                 <TextView
-                    android:id="@+id/tv_camera_status"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:accessibilityLiveRegion="polite"
-                    android:text="@string/nav_camera_waiting"
-                    android:textColor="@color/color_text_muted"
-                    android:textSize="@dimen/sp_13" />
-
-                <TextView
-                    android:id="@+id/tv_color_preview_label"
+                    android:id="@+id/tv_depth_preview_label"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/dp_8"
-                    android:text="@string/nav_color_preview_label_camera"
-                    android:textColor="@color/color_text"
-                    android:textSize="@dimen/sp_13" />
-
-                <ImageView
-                    android:id="@+id/iv_color_preview"
-                    android:layout_width="match_parent"
-                    android:layout_height="@dimen/dp_200"
-                    android:layout_marginTop="@dimen/dp_6"
-                    android:background="@drawable/bg_card"
-                    android:importantForAccessibility="no"
-                    android:scaleType="fitCenter" />
-
-                <!-- 眼镜直播画面：眼镜已连接且电量 > 30% 时替代上面的 iv_color_preview，二者互斥显示 -->
-                <!-- VLCVideoLayout 在 onAttachedToWindow 里会把自己的 LayoutParams 强制改成 match_parent，
-                     直接给它设固定高度会被覆盖成 0，所以高度/边距/显隐都放在外层容器上 -->
-                <FrameLayout
-                    android:id="@+id/container_glasses_preview"
-                    android:layout_width="match_parent"
-                    android:layout_height="@dimen/dp_200"
-                    android:layout_marginTop="@dimen/dp_6"
-                    android:background="@drawable/bg_card"
-                    android:visibility="gone">
-
-                    <org.videolan.libvlc.util.VLCVideoLayout
-                        android:id="@+id/vlc_glasses_preview"
-                        android:layout_width="match_parent"
-                        android:layout_height="match_parent" />
-                </FrameLayout>
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/dp_8"
-                    android:text="D455F 深度画面"
+                    android:text="@string/nav_depth_preview_d455f"
                     android:textColor="@color/color_text"
                     android:textSize="@dimen/sp_13" />
 
@@ -250,6 +403,79 @@
                     android:textColor="@color/color_text"
                     android:textSize="@dimen/sp_18"
                     android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tv_phone_map_startup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/dp_8"
+                    android:textColor="@color/color_text"
+                    android:textSize="@dimen/sp_15"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/dp_14"
+                    android:accessibilityHeading="true"
+                    android:text="@string/nav_local_navigation_map"
+                    android:textColor="@color/color_text"
+                    android:textSize="@dimen/sp_15" />
+
+                <com.elabrador.mobilenavigation.LocalPlanView
+                    android:id="@+id/local_plan_view"
+                    android:layout_width="match_parent"
+                    android:layout_height="@dimen/dp_240"
+                    android:layout_marginTop="@dimen/dp_8"
+                    android:background="@color/color_surface_2"
+                    android:contentDescription="局部代价图和 A 星路径" />
+
+                <TextView
+                    android:id="@+id/tv_local_plan"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/dp_8"
+                    android:textColor="@color/color_text_muted"
+                    android:textSize="@dimen/sp_12" />
+
+                <TextView
+                    android:id="@+id/tv_local_plan_metrics"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/dp_4"
+                    android:textColor="@color/color_text_muted"
+                    android:textSize="@dimen/sp_12" />
+
+                <LinearLayout
+                    android:orientation="horizontal"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/dp_14"
+                    android:gravity="center_vertical">
+
+                    <TextView
+                        android:id="@+id/tv_calibration_status"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:textColor="@color/color_text_muted"
+                        android:textSize="@dimen/sp_12" />
+
+                    <TextView
+                        android:id="@+id/btn_calibrate_heading"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/min_touch_target"
+                        android:layout_marginStart="@dimen/dp_8"
+                        android:gravity="center"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:paddingHorizontal="@dimen/dp_14"
+                        android:background="@drawable/bg_btn_outline"
+                        android:text="@string/nav_btn_calibrate_heading"
+                        android:textColor="@color/color_primary"
+                        android:textSize="@dimen/sp_13"
+                        android:visibility="gone" />
+                </LinearLayout>
 
                 <TextView
                     android:layout_width="match_parent"
@@ -303,69 +529,11 @@
                     android:textColor="@color/color_primary"
                     android:textSize="@dimen/sp_13" />
 
-                <LinearLayout
-                    android:orientation="horizontal"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/dp_10">
-
-                    <TextView
-                        android:id="@+id/tv_distance_left"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:gravity="center"
-                        android:textColor="@color/color_text"
-                        android:textSize="@dimen/sp_13" />
-
-                    <TextView
-                        android:id="@+id/tv_distance_center"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:gravity="center"
-                        android:textColor="@color/color_text"
-                        android:textSize="@dimen/sp_13" />
-
-                    <TextView
-                        android:id="@+id/tv_distance_right"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:gravity="center"
-                        android:textColor="@color/color_text"
-                        android:textSize="@dimen/sp_13" />
-                </LinearLayout>
-
                 <TextView
                     android:id="@+id/tv_frame_status"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/dp_8"
-                    android:textColor="@color/color_text_muted"
-                    android:textSize="@dimen/sp_12" />
-
-                <com.elabrador.mobilenavigation.LocalPlanView
-                    android:id="@+id/local_plan_view"
-                    android:layout_width="match_parent"
-                    android:layout_height="@dimen/dp_240"
-                    android:layout_marginTop="@dimen/dp_8"
-                    android:background="@color/color_surface_2"
-                    android:contentDescription="局部代价图和 A 星路径" />
-
-                <TextView
-                    android:id="@+id/tv_local_plan"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/dp_8"
-                    android:textColor="@color/color_text_muted"
-                    android:textSize="@dimen/sp_12" />
-
-                <TextView
-                    android:id="@+id/tv_local_plan_metrics"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/dp_4"
                     android:textColor="@color/color_text_muted"
                     android:textSize="@dimen/sp_12" />
 
@@ -399,37 +567,6 @@
                     android:layout_marginTop="@dimen/dp_4"
                     android:textColor="@color/color_text_muted"
                     android:textSize="@dimen/sp_12" />
-
-                <LinearLayout
-                    android:orientation="horizontal"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/dp_14"
-                    android:gravity="center_vertical">
-
-                    <TextView
-                        android:id="@+id/tv_calibration_status"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:textColor="@color/color_text_muted"
-                        android:textSize="@dimen/sp_12" />
-
-                    <TextView
-                        android:id="@+id/btn_calibrate_heading"
-                        android:layout_width="wrap_content"
-                        android:layout_height="@dimen/min_touch_target"
-                        android:layout_marginStart="@dimen/dp_8"
-                        android:gravity="center"
-                        android:clickable="true"
-                        android:focusable="true"
-                        android:paddingHorizontal="@dimen/dp_14"
-                        android:background="@drawable/bg_btn_outline"
-                        android:text="@string/nav_btn_calibrate_heading"
-                        android:textColor="@color/color_primary"
-                        android:textSize="@dimen/sp_13"
-                        android:visibility="gone" />
-                </LinearLayout>
 
                 <TextView
                     android:id="@+id/tv_nav_status"

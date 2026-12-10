@@ -114,6 +114,14 @@ final class LocalPlanner {
     PathResult plan(int[][] sourceMap, float resolution, float originX, float originY,
                     float locationX, float locationY, float dirX, float dirY,
                     VinsMono.Pose mapPose,int[][] sourceDisplayMap) {
+        return plan(sourceMap, resolution, originX, originY, locationX, locationY, dirX, dirY,
+                mapPose, sourceDisplayMap, null);
+    }
+
+    // A single camera view can end before the map boundary. Plan to its observed endpoint.
+    PathResult plan(int[][] sourceMap, float resolution, float originX, float originY,
+                    float locationX, float locationY, float dirX, float dirY,
+                    VinsMono.Pose mapPose, int[][] sourceDisplayMap, LocalPlannerGrid.Target observedTarget) {
         final List<float[]> retainedPath;
         final List<float[]> retainedPendingPath;
         final long planGeneration;
@@ -134,7 +142,7 @@ final class LocalPlanner {
                 ? sourceDisplayMap : planningVisualization(sourceMap, map);
         float locCol=(locationX-originX)/resolution, locRow=(locationY-originY)/resolution;
         LocalPlannerGrid.Target target;
-        try { target=LocalPlannerGrid.boundaryTarget(map.length,map[0].length,locRow,locCol,dirY,dirX); }
+        try { target=observedTarget != null ? observedTarget : LocalPlannerGrid.boundaryTarget(map.length,map[0].length,locRow,locCol,dirY,dirX); }
         catch (IllegalArgumentException e) { return new PathResult(Collections.emptyList(),false); }
         int startRow=Math.max(0,Math.min(map.length-1,LocalPlannerGrid.pythonRound(locRow)));
         int startCol=Math.max(0,Math.min(map[0].length-1,LocalPlannerGrid.pythonRound(locCol)));
@@ -274,9 +282,10 @@ final class LocalPlanner {
                 previousPathStampNanos = nanoTime.getAsLong();
             }
         }
+        List<float[]> visiblePath = steering.blocked ? Collections.emptyList() : world;
         return new PathResult(world, true, true, steering.degrees, steering.blocked,
-                startCost,targetCost,env.obstacles.size(),
-                visualize(visualizationMap, world, resolution, originX, originY),null);
+                startCost, targetCost, env.obstacles.size(),
+                visualize(visualizationMap, visiblePath, resolution, originX, originY), null);
     }
     List<float[]> previousPath(){
         synchronized (stateLock) {

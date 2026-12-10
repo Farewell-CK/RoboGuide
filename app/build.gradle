@@ -6,7 +6,6 @@ plugins {
 }
 
 def localProperties = new Properties()
-def swinlFast = project.findProperty('swinlFast') == 'true'
 def archiveTest = project.findProperty('archiveTest') == 'true'
 def naviIntegrationTest = project.findProperty('naviIntegrationTest') == 'true'
 def localPropertiesFile = rootProject.file('local.properties')
@@ -38,8 +37,8 @@ android {
         targetSdkVersion 34
         // NAVI's AAR and the existing RGB-D/VINS native libraries are ARM64.
         ndk { abiFilters 'arm64-v8a' }
-        versionCode swinlFast ? 17 : 8
-        versionName swinlFast ? "1.4-swinl-npu-384-v17-navi" : "1.4-swinl-npu-640-v8-navi"
+        versionCode 40
+        versionName "1.4-swinl-navigation-384-v40"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -61,6 +60,8 @@ android {
     packagingOptions {
         exclude 'META-INF/INDEX.LIST'
         exclude 'META-INF/DEPENDENCIES'
+        // OpenCV and LibVLC both bundle the NDK's shared C++ runtime.
+        jniLibs.pickFirsts.add('lib/**/libc++_shared.so')
     }
 
     // Keep Flutter's declared .env asset; Android's default ignores dotfiles.
@@ -199,6 +200,24 @@ dependencies {
 //    implementation 'com.github.GrenderG:Toasty:1.5.0'
 
 
+}
+
+// Optional local model for the live depth test APK. The weights stay outside Git.
+def glassesDepthModel = providers.gradleProperty('glassesDepthModelDir').orNull
+if (glassesDepthModel != null) {
+    def depthAssets = layout.buildDirectory.dir('generated/glassesDepthAssets')
+    def copyDepthModel = tasks.register('copyGlassesDepthModel', Sync) {
+        from(file(glassesDepthModel)) {
+            into 'glasses-depth'
+            include 'trunk.plan', 'tail.onnx'
+        }
+        into(depthAssets)
+        if (!['trunk.plan', 'tail.onnx'].every { new File(file(glassesDepthModel), it).isFile() }) {
+            throw new GradleException('glassesDepthModelDir must contain trunk.plan and tail.onnx')
+        }
+    }
+    android.sourceSets.debug.assets.srcDir(depthAssets)
+    tasks.matching { it.name == 'mergeDebugAssets' }.configureEach { dependsOn(copyDepthModel) }
 }
 
 apply from: rootProject.file('gradle/navi-indoor.gradle')

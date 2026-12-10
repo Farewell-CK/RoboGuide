@@ -13,7 +13,6 @@ def visionConfigFile = file(System.getenv('QWEN_CONFIG') ?: rootProject.file('qw
 if (visionConfigFile.isFile()) visionConfigFile.withInputStream { visionConfig.load(it) }
 def visionLiteral = { String name, String fallback -> groovy.json.JsonOutput.toJson(visionConfig.getProperty(name, fallback)) }
 def localProperties = new Properties()
-def swinlFast = project.findProperty('swinlFast') == 'true'
 def localPropertiesFile = rootProject.file('local.properties')
 if (localPropertiesFile.exists()) {
     localPropertiesFile.withInputStream { localProperties.load(it) }
@@ -102,15 +101,15 @@ android {
         swinl {
             dimension 'semanticModel'
             buildConfigField 'String', 'SEMANTIC_MODEL_ASSET',
-                    swinlFast ? '"models/swinl-384.plan"' : '"models/swinl-640-corrected.plan"'
-            buildConfigField 'long', 'SEMANTIC_MODEL_BYTES', swinlFast ? "${file('src/swinlFast/assets/models/swinl-384.plan').length()}L" : '471651316L'
-            buildConfigField 'int', 'SEMANTIC_MODEL_WIDTH', swinlFast ? '384' : '640'
-            buildConfigField 'int', 'SEMANTIC_MODEL_HEIGHT', swinlFast ? '288' : '480'
-            buildConfigField 'int', 'SEMANTIC_OUTPUT_WIDTH', swinlFast ? '384' : '640'
-            buildConfigField 'int', 'SEMANTIC_OUTPUT_HEIGHT', swinlFast ? '288' : '480'
+                    '"models/swinl-navigation-384.plan"'
+            buildConfigField 'long', 'SEMANTIC_MODEL_BYTES', "${file('src/swinlFast/assets/models/swinl-navigation-384.plan').length()}L"
+            buildConfigField 'int', 'SEMANTIC_MODEL_WIDTH', '384'
+            buildConfigField 'int', 'SEMANTIC_MODEL_HEIGHT', '288'
+            buildConfigField 'int', 'SEMANTIC_OUTPUT_WIDTH', '384'
+            buildConfigField 'int', 'SEMANTIC_OUTPUT_HEIGHT', '288'
             buildConfigField 'String', 'SEMANTIC_MODEL_NAME', '"Mask2Former Swin-L NPU"'
             buildConfigField 'String', 'SEMANTIC_MODEL_DESCRIPTION',
-                    swinlFast ? '"Swin-L 384×288 MediaTek MDLA NPU（65类）"' : '"Swin-L 640×480 MediaTek MDLA NPU（分类矩阵修正，65类）"'
+                    '"Swin-L 384×288 MediaTek MDLA NPU（15类）"'
             buildConfigField 'String', 'SEMANTIC_MODEL_KIND', '"SWINL_NPU"'
             buildConfigField 'int', 'SEMANTIC_FRAME_INTERVAL', '1'
         }
@@ -119,8 +118,7 @@ android {
     sourceSets {
         // PIDNet 和 Swin-L 各自保留独立的模型资产目录。
         npu.assets.srcDirs = ['src/npu/assets']
-        swinl.assets.srcDirs = [swinlFast ? 'src/swinlFast/assets' : 'src/swinlCorrected/assets']
-        swinlDebug.assets.srcDirs = [swinlFast ? 'src/swinlFastDebug/assets' : 'src/swinlDebug/assets']
+        swinl.assets.srcDirs = ['src/swinlFast/assets']
     }
 
     externalNativeBuild {
@@ -150,6 +148,7 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.27.0'
+    implementation 'org.opencv:opencv:4.11.0'
     compileOnly 'com.google.ai.edge.litert:litert:1.4.1'
     compileOnly 'com.google.ai.edge.litert:litert-gpu:1.4.1'
     fastImplementation 'com.google.ai.edge.litert:litert:1.4.1'

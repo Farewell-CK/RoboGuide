@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.os.*;
 import android.util.Base64;
+import android.util.Log;
 import java.io.*;
 import java.net.URI;
 import java.util.*;
@@ -62,6 +63,7 @@ final class QwenVisionHints implements AutoCloseable {
         reset(enabled?"等待彩色画面":"已关闭",true);
     }
     void setForeground(boolean foreground){this.foreground=foreground;reset(foreground?"等待彩色画面":"后台暂停上传",false);}
+    void cameraChanged() { reset(enabled ? "等待新镜头画面" : "已关闭", true); }
     private void reset(String message,boolean clearPrimary){
         long g=generation.incrementAndGet();latest.set(null);lastInput=-1;
         cancelActiveArchive(message);
@@ -73,13 +75,27 @@ final class QwenVisionHints implements AutoCloseable {
     }
     /** Bounded owned copy at 2Hz; no encoding/network on the RealSense thread. */
     synchronized void offer(byte[] rgb,int width,int height,int stride,long capture){
-        if(closed||!enabled||!foreground||key==null||key.isEmpty()||endpoint==null||endpoint.isEmpty())return;
-        long now=SystemClock.elapsedRealtime();
-        if(now-capture<0||now-capture>=1000||width<=0||height<=0||width>1920||height>1080
-                ||stride<width*3||(long)stride*height>rgb.length)return;
-        if(lastOffer>=0&&now-lastOffer<SAMPLE_MS)return;
-        lastOffer=now;lastInput=now;
-        latest.set(new Raw(Arrays.copyOf(rgb,stride*height),width,height,stride,capture,generation.get()));
+        if (stride < width * 3 || (long) stride * height > rgb.length || !acceptFrame(width, height, capture)) return;
+        latest.set(new Raw(Arrays.copyOf(rgb,stride*height),null,width,height,stride,capture,generation.get()));
+    }
+
+    /** Each Camera2 observation owns its processed RGB pixels. */
+    synchronized void offerPhone(int[] argb, int width, int height, long capture) {
+        if ((long) width * height != argb.length || !acceptFrame(width, height, capture)) return;
+        latest.set(new Raw(null, argb, width, height, 0, capture, generation.get()));
+    }
+
+    private boolean acceptFrame(int width, int height, long capture) {
+        if (closed || !enabled || !foreground || key == null || key.isEmpty() || endpoint == null || endpoint.isEmpty()) {
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long age = now - capture;
+        if (age < 0 || age >= 1000 || width <= 0 || height <= 0 || width > 1920 || height > 1080 ||
+                (lastOffer >= 0 && now - lastOffer < SAMPLE_MS)) return false;
+        lastOffer = now;
+        lastInput = now;
+        return true;
     }
     private void tick()throws Exception {
         if(closed)return;
@@ -91,8 +107,8 @@ final class QwenVisionHints implements AutoCloseable {
         }
         Raw raw=latest.getAndSet(null);
         if(raw!=null&&raw.generation==generation.get()&&now-raw.capture<1500){
-            int step=Math.max(1,(raw.width+639)/640);
-            int[] pixels=RgbPreviewPixels.convert(raw.rgb,raw.width,raw.height,raw.stride,step);
+            int step=raw.argb == null ? Math.max(1,(raw.width+639)/640) : 1;
+            int[] pixels=raw.argb == null ? RgbPreviewPixels.convert(raw.rgb,raw.width,raw.height,raw.stride,step) : raw.argb;
             Bitmap bitmap=Bitmap.createBitmap(pixels,(raw.width+step-1)/step,(raw.height+step-1)/step,Bitmap.Config.ARGB_8888);
             ByteArrayOutputStream out=new ByteArrayOutputStream();
             try{bitmap.compress(Bitmap.CompressFormat.JPEG,70,out);}finally{bitmap.recycle();}
@@ -239,10 +255,46 @@ final class QwenVisionHints implements AutoCloseable {
         ui.post(()->{if(!closed&&g==generation.get())listener.show(displayPrimary,displayDiagnostic,snapshot);});
     }
     private void execute(Runnable task){try{worker.execute(task);}catch(RejectedExecutionException ignored){}}
-    @Override public void close(){cancelActiveArchive("closed");closed=true;generation.incrementAndGet();Call call=activeCall;if(call!=null)call.cancel();
-        latest.set(null);worker.shutdownNow();http.dispatcher().executorService().shutdown();http.connectionPool().evictAll();ui.removeCallbacksAndMessages(null);}
-    private static final class Raw {final byte[] rgb;final int width,height,stride;final long capture,generation;
-        Raw(byte[] rgb,int width,int height,int stride,long capture,long generation){this.rgb=rgb;this.width=width;this.height=height;this.stride=stride;this.capture=capture;this.generation=generation;}}
+    @Override public synchronized void close() {
+        if (closed) return;
+        closed = true;
+        generation.incrementAndGet();
+        latest.set(null);
+        ui.removeCallbacksAndMessages(null);
+
+        // Closing an HTTPS socket can write a TLS alert. Keep it off the UI thread,
+        // and run after any request the worker was already preparing.
+        worker.execute(() -> {
+            try {
+                cancelActiveArchive("closed");
+                http.dispatcher().cancelAll();
+                http.connectionPool().evictAll();
+            } catch (RuntimeException error) {
+                Log.w("QwenVisionHints", "Unable to close visual hint connections", error);
+            } finally {
+                activeCall = null;
+                frames.clear();
+                http.dispatcher().executorService().shutdown();
+            }
+        });
+        worker.shutdown();
+    }
+    private static final class Raw {
+        final byte[] rgb;
+        final int[] argb;
+        final int width, height, stride;
+        final long capture, generation;
+
+        Raw(byte[] rgb, int[] argb, int width, int height, int stride, long capture, long generation) {
+            this.rgb = rgb;
+            this.argb = argb;
+            this.width = width;
+            this.height = height;
+            this.stride = stride;
+            this.capture = capture;
+            this.generation = generation;
+        }
+    }
     private static final class Frame {final byte[] jpeg;final long capture;final int width,height;
         Frame(byte[] jpeg,long capture,int width,int height){this.jpeg=jpeg;this.capture=capture;this.width=width;this.height=height;}}
 }

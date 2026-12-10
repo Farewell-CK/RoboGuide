@@ -2,6 +2,7 @@ package com.seaway.guideassistant.fragment
 
 import android.Manifest
 import android.location.Location
+import android.graphics.Bitmap
 import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
@@ -13,12 +14,14 @@ import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.View
+import android.view.SurfaceView
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.doOnLayout
 import androidx.core.widget.doOnTextChanged
 import androidx.lifecycle.Lifecycle
@@ -31,14 +34,23 @@ import com.seaway.guideassistant.navindoor.NaviIndoorActivity
 import com.seaway.guideassistant.navindoor.NaviEntryPolicy
 import com.elabrador.mobilenavigation.GuidanceLevel
 import com.elabrador.mobilenavigation.LocalPlanSnapshot
+import com.elabrador.mobilenavigation.GlassesCamera
+import com.elabrador.mobilenavigation.GlassesNavigationFrame
+import com.elabrador.mobilenavigation.GlassesPose
+import com.elabrador.mobilenavigation.MonocularDepth
 import com.elabrador.mobilenavigation.OutdoorNavController
 import com.elabrador.mobilenavigation.PlaceSuggestion
+import com.elabrador.mobilenavigation.PhoneSemanticState
 import com.elabrador.mobilenavigation.VisionHintSettings
+import com.seaway.guideassistant.BuildConfig
 import com.seaway.guideassistant.R
 import com.seaway.guideassistant.base.BaseBindFragment
 import com.seaway.guideassistant.base.Constant
 import com.seaway.guideassistant.ble.GlassesManager
 import com.seaway.guideassistant.databinding.FragmentNavigateBinding
+import com.seaway.guideassistant.depth.GlassesDepthProjection
+import com.seaway.guideassistant.depth.GlassesDepthSampler
+import com.seaway.guideassistant.depth.PhoneNavigationCamera
 import com.seaway.guideassistant.navigation.NavigationPlanManager
 import com.seaway.guideassistant.robot.RobotConnectionManager
 import com.seaway.guideassistant.robot.RobotConversationLog
@@ -54,6 +66,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.io.File
+import java.util.Locale
 import org.koin.android.ext.android.get
 import org.koin.core.qualifier.named
 import org.videolan.libvlc.LibVLC
@@ -64,6 +78,13 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
 
     companion object {
         private const val TAG_GLASSES_FEED = "NavGlassesFeed"
+        private const val STATE_USE_D455F = "use_d455f"
+        private const val GLASSES_MAPPING_DURATION_MS = 18_000L
+        private const val GLASSES_RTSP_HANDSHAKE_TIMEOUT_MS = 4_500
+        private const val GLASSES_FIRST_FRAME_TIMEOUT_MS = 9_000L
+        private const val GLASSES_FROZEN_FRAME_TIMEOUT_MS = 4_000L
+        private const val GLASSES_RECONNECT_DELAY_MS = 1_000L
+        private const val GLASSES_BLUETOOTH_RETRY_MS = 20_000L
     }
 
     private var outdoorController: OutdoorNavController? = null
@@ -105,9 +126,11 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         } else if (!NavigationPlanManager.archiveTaskActive()) {
             singleNavigationArchiveSession = NavigationArchive.activeSessionId()
         }
+        NavigationRecording.selectCamera(outdoorCameraSource())
         routeRequestPending = true
         NavigationArchive.event("navigation.requested", NavigationArchive.json(
-            "source", source, "mode", "outdoor", "start_input", bind.etStart.text.toString(),
+            "source", source, "mode", "outdoor", "camera_source", outdoorCameraSource(),
+            "start_input", bind.etStart.text.toString(),
             "start_mode", "current_phone_location", "destination_input", bind.etEnd.text.toString(),
             "start_location", archiveStartLocation(),
             "selected_destination", selectedArchiveDestination?.let {
@@ -136,7 +159,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
                 location.latitude in -90.0..90.0 && location.longitude in -180.0..180.0)
     }
 
-    /** true：已点击"开始导航"进入室外导航中（对应 groupOutdoorActive 可见），眼镜画面只在此时渲染。 */
+    /** True once the outdoor route has started. */
     private val outdoorNavigationActive = MutableStateFlow(false)
 
     /** true：当前展示室内阶段 UI（groupIndoorMode 可见）。室外导航不依赖 NavigationPlanManager 的计划
@@ -144,35 +167,235 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
      * Idle，若拿它做直播开关的前置条件，眼镜直播永远不会被打开。室内阶段本身就是计划驱动的，这里仍然
      * 用 renderPlanState 已经算出来的 showIndoor 同步即可。 */
     private val indoorPhaseActive = MutableStateFlow(false)
+    private val useD455f = MutableStateFlow(false)
+    private val outdoorPreviewActive = MutableStateFlow(false)
     private var libVLC: LibVLC? = null
     private var glassesPlayer: VlcMediaPlayer? = null
     private var glassesStreamOn = false
     private var wantGlassesRender = false
-    private var glassesPlaying = false
+    private var glassesWifiPermissionRequested = false
+    private var glassesPlaybackUrl: String? = null
+    private var glassesStreamStartedAt = 0L
+    private var glassesPlaybackStartedAt = 0L
+    private var glassesFirstFrame = false
+    private var lastSampledGlassesPicture = 0
+    private var lastGlassesPicture = 0
+    private var lastGlassesPictureAt = 0L
+    private var glassesWifiRestarts = 0
+    private var calibrationRecording: File? = null
+    private var finishingCalibrationRecording = false
+    private val calibrationDirectory: File
+        get() = File(requireContext().filesDir, "glasses-calibration-video")
     private val glassesRetryHandler = Handler(Looper.getMainLooper())
     private var glassesRetryCount = 0
-    private val maxGlassesRetries = 5
+    private val maxGlassesRetries = 3
+    private val glassesFirstFrameTimeout = Runnable {
+        val url = glassesPlaybackUrl ?: return@Runnable
+        checkGlassesFirstFrame()
+        if (!glassesFirstFrame) {
+            Log.w(TAG_GLASSES_FEED, "first_frame_timeout")
+            retryGlassesPlayback(url)
+        }
+    }
 
-    private data class GlassesFeedDecision(val streamOn: Boolean, val render: Boolean)
+    private var glassesDepth: GlassesDepthSampler? = null
+    private var phoneCamera: PhoneNavigationCamera? = null
+    private var phoneTrackingActive = false
+    private var lastPhonePoseAt = 0L
+    private var lastPhonePoseReceivedAt = -1L
+    private var lastPhoneStatusAt = 0L
+    private var lastPhoneFrameAt = -1L
+    private var phoneCameraFailed = false
+    private var phonePreviewPixels: IntArray? = null
+    private val drawPhonePreview = Runnable {
+        val pixels = phonePreviewPixels ?: return@Runnable
+        phonePreviewPixels = null
+        if (phoneCamera != null && !useD455f.value && !indoorPhaseActive.value) {
+            bind.ivColorPreview.setImageBitmap(Bitmap.createBitmap(
+                pixels, MonocularDepth.WIDTH, MonocularDepth.HEIGHT, Bitmap.Config.ARGB_8888))
+        }
+    }
+    private var phoneStartupSince = -1L
+    private var phoneStartupMessage = 0
+    private var phoneStartupSpokeMovement = false
+    private var phoneStartupMapReady = false
+    private var phoneStartupAligning = false
+    private val glassesDepthHandler = Handler(Looper.getMainLooper())
+    private val phoneStartupTick = object : Runnable {
+        override fun run() {
+            refreshPhoneStartup()
+            if (isResumed) glassesDepthHandler.postDelayed(this, 300L)
+        }
+    }
+    private val glassesBluetoothRetry = Runnable {
+        if (isResumed && wantGlassesRender &&
+            GlassesManager.connectionState.value is GlassesManager.ConnectionState.Failed) {
+            activity?.let { GlassesManager.requestPermissionsAndScan(it, requestPermission = false) }
+        }
+    }
+    private var glassesDepthFocal = Float.NaN
+    private var lastGlassesDepthAt = 0L
+    private var lastGlassesProjectionAt = -1L
+    private var latestGlassesDepthProjected = false
+    private var glassesProjectionState = GlassesDepthProjection.PreviewState.WAITING
+    private var glassesDepthFailed = false
+    private var mappingCaptureActive = false
+    private val finishMappingCapture = Runnable {
+        mappingCaptureActive = false
+        bind.btnGlassesMappingCapture.setText(R.string.nav_glasses_mapping_capture)
+        bind.btnGlassesMappingCapture.isEnabled = lastGlassesDepthAt > 0 && glassesDepthFocal.isFinite()
+    }
+    private val glassDepthTick = object : Runnable {
+        override fun run() {
+            if (!isResumed || useD455f.value || indoorPhaseActive.value) return
+            checkGlassesFirstFrame()
+            if (lastGlassesProjectionAt >= 0) updateGlassesProjectionState(SystemClock.elapsedRealtime())
+            if (lastGlassesDepthAt > 0 && SystemClock.elapsedRealtime() - lastGlassesDepthAt > 5000L) {
+                resetGlassesDepth(R.string.nav_glasses_depth_stale)
+            }
+            val player = glassesPlayer
+            if (glassesFirstFrame && player != null) {
+                val now = SystemClock.elapsedRealtime()
+                val picture = displayedGlassesPictures(player)
+                if (picture != lastGlassesPicture) {
+                    lastGlassesPicture = picture
+                    lastGlassesPictureAt = now
+                } else if (now - lastGlassesPictureAt >= GLASSES_FROZEN_FRAME_TIMEOUT_MS) {
+                    glassesPlaybackUrl?.let(::retryGlassesPlayback)
+                }
+                if (player === glassesPlayer && !glassesDepthFailed && player.isPlaying) {
+                    sampleGlassesDepth(player, picture)
+                }
+            }
+            glassesDepthHandler.postDelayed(this, 100L)
+        }
+    }
+
+    private data class GlassesFeedDecision(
+        val streamOn: Boolean,
+        val keepWifiConnected: Boolean,
+        val render: Boolean,
+        val status: Int
+    )
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
             if (grants[Manifest.permission.CAMERA] == true) {
                 outdoorController?.onCameraPermissionGranted()
+                updatePhoneCamera()
+            } else if (Manifest.permission.CAMERA in grants && !useD455f.value) {
+                bind.tvCameraStatus.setText(R.string.nav_phone_camera_permission)
             }
             if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
                 grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
             ) {
                 outdoorController?.onLocationPermissionGranted()
             }
-            if (grants[Manifest.permission.NEARBY_WIFI_DEVICES] == true && glassesStreamOn) {
-                GlassesManager.startLiveStream()
+            if (Manifest.permission.NEARBY_WIFI_DEVICES in grants) {
+                if (grants[Manifest.permission.NEARBY_WIFI_DEVICES] == true && glassesStreamOn) {
+                    GlassesManager.startLiveStream()
+                } else if (grants[Manifest.permission.NEARBY_WIFI_DEVICES] == false) {
+                    renderGlassesStatus(R.string.nav_glasses_permission)
+                }
             }
         }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        savedInstanceState?.let { useD455f.value = it.getBoolean(STATE_USE_D455F) }
         outdoorController = OutdoorNavController(requireContext(), Constant.AMAP_KEY, OutdoorListener())
+        renderOutdoorCameraSelection()
+        bind.btnSwitchOutdoorCamera.setOnClickListener { switchOutdoorCamera() }
+        bind.tvCameraStatus.setOnClickListener {
+            if (!useD455f.value && phoneCamera == null) {
+                ensureOutdoorPermissions()
+                updatePhoneCamera()
+            }
+        }
+        glassesDepthFocal = requireContext().getSharedPreferences("glasses-calibration", 0)
+            .getFloat("fx_1632", GlassesCamera.FOCAL_PX)
+        bind.btnGlassesFocalLength.setOnClickListener { configureGlassesFocalLength() }
+        bind.switchGlassesObstaclePreview.visibility = if (BuildConfig.DEBUG && !useD455f.value) View.VISIBLE else View.GONE
+        bind.switchGlassesObstaclePreview.setOnCheckedChangeListener { _, enabled ->
+            outdoorController?.setGlassesObstaclePreviewEnabled(enabled && !useD455f.value && !indoorPhaseActive.value)
+        }
+        renderGlassesSingleFramePreview()
+        bind.switchGlassesLocalPreview.setOnCheckedChangeListener { _, _ ->
+            renderGlassesSingleFramePreview()
+            clearGlassesProjection()
+        }
+        bind.btnGlassesMappingCapture.visibility = View.GONE
+        bind.btnGlassesMappingCapture.setOnClickListener {
+            val sampler = glassesDepth ?: return@setOnClickListener
+            try {
+                sampler.startMappingCapture(GLASSES_MAPPING_DURATION_MS)
+                mappingCaptureActive = true
+                bind.btnGlassesMappingCapture.setText(R.string.nav_glasses_mapping_capturing)
+                bind.btnGlassesMappingCapture.isEnabled = false
+                glassesDepthHandler.postDelayed(finishMappingCapture, GLASSES_MAPPING_DURATION_MS)
+            } catch (error: IllegalStateException) {
+                Log.w(TAG_GLASSES_FEED, "Unable to start mapping capture", error)
+                Toast.makeText(requireContext(), R.string.nav_glasses_mapping_capture_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
+        bind.btnGlassesCalibrationRecord.setOnClickListener { toggleCalibrationRecording() }
+        bind.btnGlassesCalibrationShare.setOnClickListener { shareCalibrationRecording() }
+        updateCalibrationRecordingButtons()
+        glassesDepth = GlassesDepthSampler(requireContext(), object : GlassesDepthSampler.Listener {
+            override fun onObstacleDepth(capturedAt: Long, sectors: FloatArray?, imuTurn: Float,
+                                         cameraToInertial: FloatArray?) {
+                outdoorController?.onGlassesObstacleDepth(capturedAt, sectors, imuTurn, cameraToInertial)
+            }
+
+            override fun onDepth(result: MonocularDepth.Result, frame: Long, elapsedMs: Long,
+                                 projection: Array<IntArray>?, navigationFrame: GlassesNavigationFrame) {
+                val capturedAt = navigationFrame.capturedAt
+                lastGlassesDepthAt = capturedAt
+                if (bind.glassesLocalPreviewGroup.visibility == View.VISIBLE) {
+                    val now = SystemClock.elapsedRealtime()
+                    val fresh = now - capturedAt in 0 until GlassesDepthProjection.MAX_AGE_MS
+                    latestGlassesDepthProjected = fresh && projection != null
+                    if (fresh && projection != null) {
+                        bind.glassesLocalPreview.setPlan(projection, null)
+                        lastGlassesProjectionAt = capturedAt
+                    }
+                    updateGlassesProjectionState(now)
+                }
+                bind.btnGlassesMappingCapture.isEnabled = !mappingCaptureActive && result.sectorsMeters != null
+                bind.ivGlassesDepth.setImageBitmap(result.preview)
+                bind.ivGlassesDepth.visibility = View.VISIBLE
+                val depthStatus = if (outdoorCameraSource() == "phone") R.string.nav_phone_depth_result
+                    else R.string.nav_glasses_depth_result
+                bind.tvGlassesDepthStatus.text = getString(depthStatus, frame, elapsedMs)
+                bind.tvGlassesDistances.text = result.sectorsMeters?.let { meters ->
+                    val values = meters.map { value ->
+                        if (value.isFinite()) String.format(Locale.CHINA, "%.2f m", value) else "—"
+                    }
+                    getString(R.string.nav_glasses_depth_distances, values[0], values[1], values[2])
+                } ?: getString(R.string.nav_glasses_depth_unscaled)
+                val distances = result.sectorsMeters?.joinToString(",") ?: "unavailable"
+                Log.i("PhoneDepth", "frame=$frame elapsed_ms=$elapsedMs sectors_m=$distances " +
+                    "sample_elapsed_ms=$capturedAt fx_px=${navigationFrame.focalPx}")
+                val meters = result.sectorsMeters
+                outdoorController?.onGlassesDepth(navigationFrame)
+                if (navigationFrame.recordingSegment != null) {
+                    NavigationRecording.cameraEvent(navigationFrame.recordingSegment, "distance_summary", NavigationArchive.json(
+                        "frame", frame, "camera_frame_number", navigationFrame.cameraFrameNumber,
+                        "sample_elapsed_ms", capturedAt, "capture_elapsed_ns", navigationFrame.captureNanos,
+                        "processing_ms", elapsedMs, "fx_px", navigationFrame.focalPx,
+                        "left_m", meters?.get(0), "front_m", meters?.get(1), "right_m", meters?.get(2),
+                        "left_valid", meters?.get(0)?.isFinite() == true,
+                        "front_valid", meters?.get(1)?.isFinite() == true,
+                        "right_valid", meters?.get(2)?.isFinite() == true))
+                }
+            }
+
+            override fun onError() {
+                glassesDepthFailed = true
+                resetGlassesDepth(R.string.nav_phone_depth_error)
+            }
+        })
+        resetGlassesDepth()
         bind.localPlanView.setObservationDrawnListener { cameraSeconds, captureMillis, generation, drawnMillis ->
             outdoorController?.onLocalMapDrawn(cameraSeconds, captureMillis, generation, drawnMillis)
         }
@@ -204,6 +427,13 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         if (singleNavigationArchiveSession != null) showOutdoorActiveGroup()
         updateArchiveStatus()
         bind.btnVisionSettings.setOnClickListener { showVisionHintSettingsDialog() }
+        bind.tvPhoneMapStartup.setOnClickListener {
+            if (phoneStartupMessage == R.string.nav_phone_map_semantic_failed) {
+                outdoorController?.retryPhoneSemanticModel()
+                refreshPhoneStartup()
+            }
+        }
+        bind.tvPhoneMapStartup.isClickable = false
         bind.btnPlanRoute.setOnClickListener {
             val controller = outdoorController ?: return@setOnClickListener
             if (routeRequestPending) {
@@ -228,6 +458,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             outdoorController?.endNavigation()
         }
         bind.btnCalibrateHeading.setOnClickListener {
+            if (!useD455f.value) return@setOnClickListener
             NavigationArchive.event("user.action", NavigationArchive.json("action", "calibrate_heading"))
             outdoorController?.calibrateHeading()
         }
@@ -253,18 +484,42 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         super.onResume()
         outdoorController?.onResume()
         updateArchiveStatus()
-        if (wantGlassesRender && !glassesPlaying) {
+        outdoorPreviewActive.value = true
+        updatePhoneCamera()
+        glassesDepthHandler.post(phoneStartupTick)
+        if (wantGlassesRender) {
+            bind.vlcGlassesPreview.keepScreenOn = !useD455f.value && !indoorPhaseActive.value
+            scheduleGlassesBluetoothRetry()
+            glassesRetryCount = 0
+            glassesWifiRestarts = 0
+            lastGlassesPictureAt = SystemClock.elapsedRealtime()
             readyGlassesUrl()?.let(::startGlassesPlayback)
+            if (glassesStreamOn) scheduleGlassesWifiCheck()
         }
     }
 
     override fun onPause() {
+        outdoorPreviewActive.value = false
+        glassesDepthHandler.removeCallbacks(phoneStartupTick)
+        stopPhoneCamera()
+        glassesDepthHandler.removeCallbacks(glassDepthTick)
+        glassesDepthHandler.removeCallbacks(glassesBluetoothRetry)
+        bind.vlcGlassesPreview.keepScreenOn = false
         outdoorController?.onPause()
-        pauseGlassesPlayback()
+        resetGlassesDepth()
+        // A running glasses route can reuse the RTSP connection when the screen returns.
+        if (!outdoorNavigationActive.value || useD455f.value) stopGlassesPlayback()
         super.onPause()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(STATE_USE_D455F, useD455f.value)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroyView() {
+        glassesDepthHandler.removeCallbacks(glassesBluetoothRetry)
+        glassesDepthHandler.removeCallbacks(phoneStartupTick)
         bind.localPlanView.setObservationDrawnListener(null)
         // View recreation must not split one navigation into multiple archives.
         // An explicit Activity finish is an actual exit; process death is recovered as interrupted.
@@ -277,21 +532,17 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         } else if (NavigationArchive.activeSessionId() != null) {
             NavigationArchive.event("navigation.view_recreated", NavigationArchive.json("recording_continues", true))
         }
+        stopPhoneCamera()
         outdoorController?.onDestroy()
         outdoorController = null
         voiceController?.release()
         voiceController = null
-        glassesRetryHandler.removeCallbacksAndMessages(null)
-        glassesPlayer?.stop()
-        glassesPlayer?.detachViews()
-        glassesPlayer?.release()
-        glassesPlayer = null
+        stopGlassesPlayback()
+        glassesDepth?.close()
+        glassesDepth = null
         libVLC?.release()
         libVLC = null
-        // 新视图里的 VLCVideoLayout 默认是 GONE，必须让下次决策重新走一遍 showGlassesPreview
         wantGlassesRender = false
-        glassesPlaying = false
-        glassesRetryCount = 0
         if (glassesStreamOn) {
             glassesStreamOn = false
             GlassesManager.stopLiveStream()
@@ -331,8 +582,353 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         }
     }
 
-    /** 持续判断眼镜画面要不要开/要不要渲染：室内外任一阶段进行中 + 眼镜已连接 + 电量 > 30% 就开直播
-     * （[GlassesManager.startLiveStream]），画面渲染只在室外且已点击"开始导航"时才启用。 */
+    private fun outdoorCameraSource() = if (useD455f.value) "d455f" else "phone"
+
+    private fun updatePhoneCamera() {
+        val controller = outdoorController ?: return
+        if (!outdoorPreviewActive.value || useD455f.value || indoorPhaseActive.value) {
+            stopPhoneCamera()
+            return
+        }
+        if (!controller.hasCameraPermission()) {
+            bind.tvCameraStatus.setText(R.string.nav_phone_camera_permission)
+            return
+        }
+        if (phoneCamera != null) return
+        bind.tvCameraStatus.setText(R.string.nav_phone_camera_starting)
+        controller.setPhoneCameraActive(true)
+        phoneCameraFailed = false
+        glassesDepthFailed = false
+        bind.ivColorPreview.keepScreenOn = true
+        lastPhonePoseAt = 0L
+        lastPhonePoseReceivedAt = -1L
+        lastPhoneStatusAt = 0L
+        val depth = glassesDepth ?: return
+        phoneCamera = PhoneNavigationCamera(requireContext(), ::onPhoneCameraFrame, depth::onPhoneMotion) {
+            stopPhoneCamera()
+            phoneCameraFailed = true
+            resetGlassesDepth()
+            bind.tvCameraStatus.setText(R.string.nav_phone_camera_error)
+            refreshPhoneStartup()
+        }.also { it.start() }
+    }
+
+    private fun stopPhoneCamera() {
+        phoneCamera?.close()
+        phoneCamera = null
+        phoneTrackingActive = false
+        lastPhoneFrameAt = -1L
+        lastPhonePoseReceivedAt = -1L
+        phonePreviewPixels = null
+        bind.ivColorPreview.removeCallbacks(drawPhonePreview)
+        glassesDepth?.resetPhoneTracking()
+        bind.ivColorPreview.keepScreenOn = false
+        outdoorController?.setPhoneCameraActive(false)
+    }
+
+    private fun onPhoneCameraFrame(frame: PhoneNavigationCamera.Frame) {
+        if (phoneCamera == null || useD455f.value || indoorPhaseActive.value) return
+        val controller = outdoorController ?: return
+        val now = SystemClock.elapsedRealtime()
+        lastPhoneFrameAt = now
+        controller.onPhoneViewDirection(frame.imuTurn, frame.cameraToInertial)
+        val heading = controller.phoneCaptureHeading(frame.magneticHeading)
+        controller.offerPhoneVisionFrame(frame.colors, frame.capturedAt)
+        val postPreview = phonePreviewPixels == null
+        phonePreviewPixels = frame.colors
+        if (postPreview) bind.ivColorPreview.postOnAnimation(drawPhonePreview)
+        val navigating = outdoorNavigationActive.value
+        if (phoneTrackingActive != navigating) {
+            phoneTrackingActive = navigating
+            lastPhonePoseAt = 0L
+            lastPhonePoseReceivedAt = -1L
+            glassesDepth?.resetPhoneTracking()
+            Log.i("PhonePose", "navigation_tracking=$navigating")
+        }
+        if (frame.capturedAt - lastPhoneStatusAt >= 200L) {
+            lastPhoneStatusAt = frame.capturedAt
+            val poseStatus = getString(when {
+                !navigating -> R.string.nav_phone_pose_standby
+                lastPhonePoseReceivedAt >= 0L && now - lastPhonePoseReceivedAt < 1500L -> R.string.nav_phone_pose_tracking
+                lastPhonePoseAt != 0L -> R.string.nav_phone_pose_recovering
+                else -> R.string.nav_phone_pose_waiting
+            })
+            val turn = if (frame.imuTurn.isFinite()) String.format(Locale.CHINA, "%+.0f°", frame.imuTurn) else "—"
+            bind.tvCameraStatus.text = getString(R.string.nav_phone_camera_live, turn, poseStatus)
+            if (lastGlassesProjectionAt >= 0L) updateGlassesProjectionState(SystemClock.elapsedRealtime())
+        }
+        if (!glassesDepthFailed) {
+            glassesDepth?.samplePhone(frame, bind.glassesLocalPreviewGroup.visibility == View.VISIBLE,
+                navigating, navigating && controller.canPlanGlassesFrame(), heading, ::onPhoneTracking)
+        }
+    }
+
+    private fun onPhoneTracking(capturedAt: Long, pose: GlassesPose?, heading: Float) {
+        if (!outdoorNavigationActive.value || phoneCamera == null || useD455f.value || indoorPhaseActive.value) return
+        if (pose == null) {
+            if (lastPhonePoseAt != 0L) lastPhonePoseAt = -1L
+            lastPhonePoseReceivedAt = -1L
+            lastPhoneStatusAt = 0L
+        } else {
+            if (capturedAt < lastPhonePoseAt) return
+            if (lastPhonePoseAt <= 0L) Log.i("PhonePose", "first_navigation_pose_ms=$capturedAt")
+            lastPhonePoseAt = capturedAt
+            lastPhonePoseReceivedAt = SystemClock.elapsedRealtime()
+        }
+        outdoorController?.onPhonePose(capturedAt, pose, heading)
+    }
+
+    private fun refreshPhoneStartup() {
+        if (!isResumed || !outdoorNavigationActive.value || useD455f.value || indoorPhaseActive.value) {
+            phoneStartupSince = -1L
+            phoneStartupSpokeMovement = false
+            phoneStartupMapReady = false
+            phoneStartupAligning = false
+            phoneStartupMessage = 0
+            bind.tvPhoneMapStartup.visibility = View.GONE
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (phoneStartupSince < 0L) phoneStartupSince = now
+        val model = outdoorController?.phoneSemanticState()
+        val message = when {
+            phoneCameraFailed -> R.string.nav_phone_map_camera_failed
+            lastPhoneFrameAt < 0L || now - lastPhoneFrameAt >= 1500L -> R.string.nav_phone_map_camera
+            glassesDepthFailed -> R.string.nav_phone_map_depth_failed
+            model == PhoneSemanticState.FAILED -> R.string.nav_phone_map_semantic_failed
+            model == PhoneSemanticState.RETRYING -> R.string.nav_phone_map_retrying
+            model == PhoneSemanticState.LOADING -> R.string.nav_phone_map_loading
+            model == PhoneSemanticState.WARMING -> R.string.nav_phone_map_warming
+            phoneStartupMapReady -> if (phoneStartupAligning) R.string.nav_phone_map_aligning else 0
+            lastGlassesDepthAt <= 0L -> R.string.nav_phone_map_depth
+            lastPhonePoseReceivedAt < phoneStartupSince && now - phoneStartupSince >= 4000L -> R.string.nav_phone_map_move
+            lastPhonePoseReceivedAt < 0L || now - lastPhonePoseReceivedAt >= 1500L -> R.string.nav_phone_map_position
+            else -> R.string.nav_phone_map_building
+        }
+        if (message == phoneStartupMessage) return
+        phoneStartupMessage = message
+        val view = bind.tvPhoneMapStartup
+        view.visibility = if (message == 0) View.GONE else View.VISIBLE
+        view.isClickable = message == R.string.nav_phone_map_semantic_failed
+        if (message != 0) {
+            view.setText(message)
+            NavigationArchive.event("navigation.phone_startup_status", NavigationArchive.json(
+                "stage", resources.getResourceEntryName(message), "elapsed_ms", now - phoneStartupSince))
+        }
+        if (message == R.string.nav_phone_map_move && !phoneStartupSpokeMovement) {
+            phoneStartupSpokeMovement = true
+            TtsUtils.speak(getString(message))
+        }
+    }
+
+    private fun switchOutdoorCamera() {
+        val previous = outdoorCameraSource()
+        finishCalibrationRecording()
+        useD455f.value = !useD455f.value
+        if (!useD455f.value) glassesWifiPermissionRequested = false
+        lastSpokenGuidance = null
+        TtsUtils.stop()
+        if (!indoorPhaseActive.value) NavigationRecording.selectCamera(outdoorCameraSource())
+        NavigationArchive.event("navigation.camera_source_changed", NavigationArchive.json(
+            "previous_source", previous, "camera_source", outdoorCameraSource()))
+        renderOutdoorCameraSelection()
+        resetGlassesDepth()
+        glassesDepthFailed = false
+        updatePhoneCamera()
+        refreshPhoneStartup()
+        ensureOutdoorPermissions()
+    }
+
+    private fun renderOutdoorCameraSelection() {
+        val d455f = useD455f.value
+        bind.btnSwitchOutdoorCamera.setText(if (d455f) R.string.nav_switch_to_phone else R.string.nav_switch_to_d455f)
+        bind.vlcGlassesPreview.visibility = View.GONE
+        bind.btnGlassesFocalLength.visibility = View.GONE
+        bind.btnGlassesCalibrationRecord.visibility = View.GONE
+        bind.btnGlassesCalibrationShare.visibility = View.GONE
+        bind.btnGlassesMappingCapture.visibility = View.GONE
+        bind.switchGlassesLocalPreview.setText(R.string.nav_phone_local_preview)
+        bind.switchGlassesObstaclePreview.setText(R.string.nav_phone_obstacle_preview)
+        if (d455f) {
+            bind.tvCameraStatus.setText(R.string.nav_camera_waiting)
+        } else {
+            bind.tvCameraStatus.setText(R.string.nav_phone_camera_starting)
+        }
+        bind.tvColorPreviewLabel.setText(if (d455f) R.string.nav_color_preview_label_camera else R.string.nav_color_preview_label_phone)
+        bind.tvDepthPreviewLabel.setText(R.string.nav_depth_preview_d455f)
+        bind.tvDepthPreviewLabel.visibility = if (d455f) View.VISIBLE else View.GONE
+        bind.ivColorPreview.setImageDrawable(null)
+        bind.ivColorPreview.visibility = View.VISIBLE
+        bind.ivDepthPreview.visibility = if (d455f) View.VISIBLE else View.GONE
+        bind.groupGlassesDepth.visibility = if (d455f) View.GONE else View.VISIBLE
+        if (d455f) bind.switchGlassesObstaclePreview.isChecked = false
+        bind.groupD455fDistances.visibility = if (d455f) View.VISIBLE else View.GONE
+        bind.btnCalibrateHeading.visibility = View.GONE
+        bind.btnCalibrateHeading.isEnabled = false
+        bind.tvVinsStatus.visibility = if (d455f) View.VISIBLE else View.GONE
+        bind.tvSemanticStatus.text = if (d455f) "" else getString(R.string.nav_phone_depth_waiting)
+        bind.switchGlassesObstaclePreview.visibility = if (BuildConfig.DEBUG && !d455f) View.VISIBLE else View.GONE
+        renderGlassesSingleFramePreview()
+        outdoorController?.setDepthCameraEnabled(d455f && !indoorPhaseActive.value)
+    }
+
+    private fun updateCalibrationRecordingButtons() {
+        val recording = calibrationRecording != null
+        bind.btnGlassesCalibrationRecord.setText(if (recording) {
+            R.string.nav_glasses_calibration_record_stop
+        } else R.string.nav_glasses_calibration_record_start)
+        bind.btnGlassesCalibrationRecord.isEnabled = !finishingCalibrationRecording &&
+            (recording || glassesFirstFrame) && glassesPlayer?.isPlaying == true
+        bind.btnGlassesCalibrationShare.visibility = View.GONE
+    }
+
+    private fun latestCalibrationVideo(): File? = calibrationDirectory.listFiles()
+        ?.filter { it != calibrationRecording }
+        ?.flatMap { it.listFiles().orEmpty().asList() }
+        ?.filter { it.isFile && it.length() > 0 }
+        ?.maxByOrNull { it.lastModified() }
+
+    private fun toggleCalibrationRecording() {
+        if (calibrationRecording != null) {
+            finishCalibrationRecording()
+            return
+        }
+        val player = glassesPlayer ?: return
+        if (!player.isPlaying || useD455f.value || indoorPhaseActive.value) return
+        val directory = File(calibrationDirectory, System.currentTimeMillis().toString())
+        if (directory.mkdirs() && player.record(directory.absolutePath)) {
+            calibrationRecording = directory
+        } else {
+            directory.delete()
+            Toast.makeText(requireContext(), R.string.nav_glasses_calibration_record_failed, Toast.LENGTH_SHORT).show()
+        }
+        updateCalibrationRecordingButtons()
+    }
+
+    private fun finishCalibrationRecording() {
+        val directory = calibrationRecording ?: return
+        if (finishingCalibrationRecording) return
+        val player = glassesPlayer ?: return
+        finishingCalibrationRecording = player.record(null)
+        if (!finishingCalibrationRecording) {
+            calibrationRecording = null
+            directory.delete()
+        }
+        updateCalibrationRecordingButtons()
+    }
+
+    private fun shareCalibrationRecording() {
+        val video = latestCalibrationVideo() ?: return
+        val ctx = requireContext()
+        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", video)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "video/*"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, getString(R.string.nav_glasses_calibration_share)))
+    }
+
+    private fun sampleGlassesDepth(player: VlcMediaPlayer, picture: Int) {
+        val track = player.currentVideoTrack ?: return
+        if (track.width <= 0 || track.height <= 0) return
+        if (track.width != GlassesDepthSampler.VIDEO_WIDTH || track.height != GlassesDepthSampler.VIDEO_HEIGHT) {
+            val mismatch = R.string.nav_glasses_depth_profile_mismatch
+            if (bind.tvGlassesDepthStatus.text != getText(mismatch)) resetGlassesDepth(mismatch)
+            return
+        }
+        val surface = bind.vlcGlassesPreview.findViewById<SurfaceView>(org.videolan.R.id.surface_video) ?: return
+        val focal = glassesDepthFocal.takeIf { it.isFinite() }
+            ?.times(MonocularDepth.WIDTH.toFloat() / GlassesDepthSampler.VIDEO_WIDTH)
+        val controller = outdoorController ?: return
+        val preview = bind.glassesLocalPreviewGroup.visibility == View.VISIBLE
+        if (picture != lastSampledGlassesPicture && picture > 0 &&
+            glassesDepth?.sample(surface, focal, preview, controller.canPlanGlassesFrame(),
+                controller.glassesCaptureHeading()) == true) {
+            lastSampledGlassesPicture = picture
+        }
+    }
+
+    private fun restartGlassesDepthTick() {
+        glassesDepthHandler.removeCallbacks(glassDepthTick)
+        glassesDepthHandler.post(glassDepthTick)
+    }
+
+    private fun updateGlassesProjectionState(now: Long) {
+        val state = GlassesDepthProjection.previewState(lastGlassesProjectionAt, now, latestGlassesDepthProjected)
+        if (state == glassesProjectionState) return
+        Log.d("GlassesPreview", "state=$state age_ms=${now - lastGlassesProjectionAt}")
+        if (state == GlassesDepthProjection.PreviewState.WAITING) clearGlassesProjection()
+        else renderGlassesProjectionState(state)
+    }
+
+    private fun renderGlassesProjectionState(state: GlassesDepthProjection.PreviewState) {
+        glassesProjectionState = state
+        val updating = state == GlassesDepthProjection.PreviewState.UPDATING
+        val legend = getString(if (updating) R.string.nav_glasses_local_preview_updating
+            else R.string.nav_glasses_local_preview_legend)
+        bind.tvGlassesLocalPreviewLegend.text = legend
+        bind.glassesLocalPreview.contentDescription = legend
+        bind.glassesLocalPreview.alpha = if (updating) 0.55f else 1f
+    }
+
+    private fun clearGlassesProjection() {
+        lastGlassesProjectionAt = -1L
+        latestGlassesDepthProjected = false
+        renderGlassesProjectionState(GlassesDepthProjection.PreviewState.WAITING)
+        val status = if (glassesDepthFocal.isFinite()) R.string.nav_glasses_local_preview_waiting
+        else R.string.nav_glasses_local_preview_uncalibrated
+        bind.glassesLocalPreview.setPlan(null, getString(status))
+    }
+
+    private fun resetGlassesDepth(status: Int = R.string.nav_phone_depth_waiting) {
+        glassesDepth?.invalidate()
+        clearGlassesProjection()
+        if (mappingCaptureActive) {
+            glassesDepth?.cancelMappingCapture()
+            glassesDepthHandler.removeCallbacks(finishMappingCapture)
+            mappingCaptureActive = false
+            bind.btnGlassesMappingCapture.setText(R.string.nav_glasses_mapping_capture)
+        }
+        bind.btnGlassesMappingCapture.isEnabled = false
+        outdoorController?.clearGlassesDepth()
+        lastGlassesDepthAt = 0L
+        bind.ivGlassesDepth.setImageDrawable(null)
+        bind.ivGlassesDepth.visibility = View.GONE
+        bind.tvGlassesDepthStatus.setText(status)
+        bind.tvGlassesDistances.text = if (glassesDepthFocal.isFinite()) {
+            getString(R.string.nav_glasses_depth_distances, "—", "—", "—")
+        } else getString(R.string.nav_glasses_depth_unscaled)
+    }
+
+    private fun configureGlassesFocalLength() {
+        val field = EditText(requireContext()).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            if (glassesDepthFocal.isFinite()) setText(glassesDepthFocal.toString())
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(requireContext())
+            .setTitle(R.string.nav_glasses_depth_calibrate)
+            .setMessage(R.string.nav_glasses_depth_focal_help)
+            .setView(field)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok, null)
+            .create()
+        dialog.show()
+        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val text = field.text.toString().trim()
+            val focal = text.toFloatOrNull()
+            if (text.isNotEmpty() && (focal == null || !focal.isFinite() || focal <= 0f)) {
+                field.error = getString(R.string.nav_glasses_depth_focal_invalid)
+                return@setOnClickListener
+            }
+            glassesDepthFocal = focal ?: Float.NaN
+            requireContext().getSharedPreferences("glasses-calibration", 0).edit()
+                .putFloat("fx_1632", glassesDepthFocal).apply()
+            resetGlassesDepth()
+            dialog.dismiss()
+        }
+    }
+
     private fun observeGlassesFeed() {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -340,21 +936,45 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
                     combine(
                         GlassesManager.connectionState,
                         GlassesManager.batteryState,
-                        outdoorNavigationActive,
-                        indoorPhaseActive
-                    ) { conn, battery, outdoorActive, indoorActive ->
-                        val eligible = conn is GlassesManager.ConnectionState.Connected && (battery?.level ?: 0) > 30
-                        val navInProgress = outdoorActive || indoorActive
-                        Log.d(TAG_GLASSES_FEED, "状态: conn=$conn battery=$battery outdoorActive=$outdoorActive indoorActive=$indoorActive eligible=$eligible")
-                        GlassesFeedDecision(streamOn = eligible && navInProgress, render = eligible && outdoorActive)
+                        useD455f,
+                        indoorPhaseActive,
+                        combine(outdoorPreviewActive, outdoorNavigationActive) { preview, navigation ->
+                            preview || navigation
+                        }
+                    ) { conn, battery, d455f, indoor, outdoor ->
+                        val status = when {
+                            conn is GlassesManager.ConnectionState.PermissionDenied -> R.string.nav_glasses_bluetooth_permission
+                            conn is GlassesManager.ConnectionState.Failed -> R.string.nav_glasses_bluetooth_missing
+                            conn is GlassesManager.ConnectionState.Scanning -> R.string.nav_glasses_bluetooth_scanning
+                            conn !is GlassesManager.ConnectionState.Connected -> R.string.nav_glasses_waiting
+                            battery == null -> R.string.nav_glasses_checking_battery
+                            battery.level <= 30 -> R.string.nav_glasses_low_battery
+                            else -> R.string.nav_glasses_connecting
+                        }
+                        val wantsPreview = false
+                        val glassesReady = status == R.string.nav_glasses_connecting
+                        GlassesFeedDecision(
+                            streamOn = (wantsPreview || indoor) && glassesReady,
+                            keepWifiConnected = outdoor && d455f && !indoor && glassesReady,
+                            render = wantsPreview,
+                            status = status)
                     }.distinctUntilChanged().collect(::applyGlassesFeedDecision)
                 }
                 launch {
                     combine(GlassesManager.liveUrl, GlassesManager.liveWifiConnected) { url, wifi ->
-                        Log.d(TAG_GLASSES_FEED, "liveUrl=$url wifiConnected=$wifi wantGlassesRender=$wantGlassesRender glassesPlaying=$glassesPlaying")
-                        url.takeIf { wifi }
-                    }.collect { url ->
-                        if (url != null && wantGlassesRender && !glassesPlaying) startGlassesPlayback(url)
+                        url?.trimEnd('/')?.takeIf { wifi && it.isNotBlank() }
+                    }.distinctUntilChanged().collect { url ->
+                        if (url == null) {
+                            if (glassesPlaybackUrl != null) {
+                                stopGlassesPlayback()
+                            }
+                            if (canReconnectGlasses()) {
+                                renderGlassesStatus(R.string.nav_glasses_connecting)
+                                scheduleGlassesWifiCheck()
+                            }
+                        } else {
+                            startGlassesPlayback(url)
+                        }
                     }
                 }
             }
@@ -362,116 +982,230 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     }
 
     private fun applyGlassesFeedDecision(decision: GlassesFeedDecision) {
-        Log.d(TAG_GLASSES_FEED, "决策: streamOn=${decision.streamOn} render=${decision.render} currentStreamOn=$glassesStreamOn currentRender=$wantGlassesRender liveUrl=${GlassesManager.liveUrl.value}")
-        if (decision.streamOn != glassesStreamOn) {
-            glassesStreamOn = decision.streamOn
-            if (decision.streamOn) startGlassesLiveStreamWithPermission() else GlassesManager.stopLiveStream()
+        if (decision.render && !wantGlassesRender && glassesPlayer == null) {
+            glassesRetryCount = 0
+            glassesWifiRestarts = 0
         }
-        if (decision.render != wantGlassesRender) {
-            wantGlassesRender = decision.render
-            // 可见性切换放在接流之前：VLCVideoLayout 在 View.GONE 时不会创建原生渲染 Surface，
-            // attachViews/play 必须在它已经可见、能正常走 measure/layout 之后才有画面，不能等
-            // 播放成功了才切可见——那时 Surface 可能一直没建好，画面就一直黑/卡在旧画面上。
-            showGlassesPreview(decision.render)
-        }
-        if (!decision.render) {
-            // 室内阶段也会走到这支分支：只保持 streamOn、不建播放器。后续目标检测模块会自行订阅
-            // GlassesManager.liveUrl 起一条解码管线消费帧数据，这里不重复实现。
+        wantGlassesRender = decision.render
+        bind.vlcGlassesPreview.keepScreenOn = decision.render && isResumed
+        scheduleGlassesBluetoothRetry()
+        if (!decision.keepWifiConnected && (!decision.render || !decision.streamOn)) {
             stopGlassesPlayback()
-        } else if (!glassesPlaying) {
-            readyGlassesUrl()?.let(::startGlassesPlayback)
+        }
+        if (decision.render) {
+            if (glassesFirstFrame && glassesPlayer?.isPlaying == true) renderGlassesPictureStatus()
+            else renderGlassesStatus(decision.status)
+        }
+        // Keep the established glasses RTSP session during a foreground source switch.
+        // Reopening that session after TEARDOWN can stall on the glasses firmware.
+        val streamOn = decision.streamOn || (decision.keepWifiConnected && glassesStreamOn)
+        if (streamOn != glassesStreamOn) {
+            glassesStreamOn = streamOn
+            if (streamOn) {
+                glassesStreamStartedAt = SystemClock.elapsedRealtime()
+                startGlassesLiveStreamWithPermission()
+            } else {
+                GlassesManager.stopLiveStream()
+            }
+        }
+        if (decision.render && streamOn) {
+            val url = readyGlassesUrl()
+            if (url != null) startGlassesPlayback(url)
+            else scheduleGlassesWifiCheck()
         }
     }
 
-    /** Android 13+ 上眼镜 SDK 连直播 Wi-Fi（Wi-Fi Direct / WifiNetworkSpecifier）需要运行时授予
-     * NEARBY_WIFI_DEVICES，仅在清单里声明不够，未授权时连接会直接失败、拿不到直播地址。 */
+    private val glassesWifiCheck = Runnable {
+        if (canReconnectGlasses() && readyGlassesUrl() == null) restartGlassesWifi()
+    }
+
+    private fun scheduleGlassesBluetoothRetry() {
+        glassesDepthHandler.removeCallbacks(glassesBluetoothRetry)
+        if (isResumed && wantGlassesRender &&
+            GlassesManager.connectionState.value is GlassesManager.ConnectionState.Failed) {
+            glassesDepthHandler.postDelayed(glassesBluetoothRetry, GLASSES_BLUETOOTH_RETRY_MS)
+        }
+    }
+
+    private fun scheduleGlassesWifiCheck() {
+        glassesRetryHandler.removeCallbacks(glassesWifiCheck)
+        glassesRetryHandler.postDelayed(glassesWifiCheck, 15_000L)
+    }
+
+    private fun canReconnectGlasses(): Boolean =
+        isResumed && wantGlassesRender && glassesStreamOn && !useD455f.value && !indoorPhaseActive.value
+
+    private fun restartGlassesWifi() {
+        if (!canReconnectGlasses() || glassesWifiRestarts >= 1) {
+            renderGlassesStatus(R.string.nav_glasses_stream_error)
+            return
+        }
+        glassesWifiRestarts++
+        glassesRetryCount = 0
+        Log.i(TAG_GLASSES_FEED, "restarting_glasses_wifi")
+        renderGlassesStatus(R.string.nav_glasses_connecting)
+        GlassesManager.stopLiveStream()
+        glassesRetryHandler.postDelayed({
+            if (canReconnectGlasses()) {
+                glassesStreamStartedAt = SystemClock.elapsedRealtime()
+                startGlassesLiveStreamWithPermission()
+                scheduleGlassesWifiCheck()
+            }
+        }, GLASSES_RECONNECT_DELAY_MS)
+    }
+
     private fun startGlassesLiveStreamWithPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.NEARBY_WIFI_DEVICES)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            permissionLauncher.launch(arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES))
+            renderGlassesStatus(R.string.nav_glasses_permission)
+            if (!glassesWifiPermissionRequested) {
+                glassesWifiPermissionRequested = true
+                permissionLauncher.launch(arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES))
+            }
             return
         }
         GlassesManager.startLiveStream()
     }
 
-    private fun showGlassesPreview(showGlasses: Boolean) {
-        bind.containerGlassesPreview.visibility = if (showGlasses) View.VISIBLE else View.GONE
-        bind.ivColorPreview.visibility = if (showGlasses) View.GONE else View.VISIBLE
-        bind.tvColorPreviewLabel.text = getString(
-            if (showGlasses) R.string.nav_color_preview_label_glasses else R.string.nav_color_preview_label_camera
-        )
+    private fun renderGlassesStatus(status: Int) {
+        if (useD455f.value || indoorPhaseActive.value) return
+        bind.tvCameraStatus.setText(status)
+        bind.tvCameraStatus.setOnClickListener(when (status) {
+            R.string.nav_glasses_bluetooth_missing, R.string.nav_glasses_bluetooth_permission ->
+                View.OnClickListener {
+                    glassesDepthHandler.removeCallbacks(glassesBluetoothRetry)
+                    activity?.let { GlassesManager.requestPermissionsAndScan(it) }
+                }
+            R.string.nav_glasses_stream_error -> View.OnClickListener {
+                glassesWifiRestarts = 0
+                restartGlassesWifi()
+            }
+            else -> null
+        })
+        bind.tvCameraStatus.isClickable = status == R.string.nav_glasses_bluetooth_missing ||
+            status == R.string.nav_glasses_bluetooth_permission || status == R.string.nav_glasses_stream_error
     }
 
-    private fun readyGlassesUrl(): String? =
-        GlassesManager.liveUrl.value.takeIf { GlassesManager.liveWifiConnected.value }
+    private fun readyGlassesUrl(): String? = GlassesManager.liveUrl.value?.trimEnd('/')
+        ?.takeIf { it.isNotBlank() && GlassesManager.liveWifiConnected.value }
 
     private fun startGlassesPlayback(url: String) {
+        if (!isResumed || !wantGlassesRender || useD455f.value || indoorPhaseActive.value ||
+            readyGlassesUrl() != url || glassesPlaybackUrl == url) return
+        stopGlassesPlayback(resetRetries = false)
         val ctx = context ?: return
         val vlc = libVLC ?: LibVLC(ctx, arrayListOf("--rtsp-tcp")).also { libVLC = it }
-        val player = glassesPlayer ?: VlcMediaPlayer(vlc).also { created ->
-            glassesPlayer = created
-            created.setEventListener { event ->
-                when (event.type) {
-                    VlcMediaPlayer.Event.EncounteredError -> {
-                        Log.e(TAG_GLASSES_FEED, "眼镜直播播放失败: $url")
-                        glassesPlaying = false
-                        val retryUrl = GlassesManager.liveUrl.value
-                        if (wantGlassesRender && retryUrl != null && glassesRetryCount < maxGlassesRetries) {
-                            glassesRetryCount++
-                            glassesRetryHandler.postDelayed({ startGlassesPlayback(retryUrl) }, 1000L * glassesRetryCount)
-                        }
-                    }
-                    VlcMediaPlayer.Event.Playing -> {
-                        Log.d(TAG_GLASSES_FEED, "眼镜直播开始播放: $url")
-                        glassesRetryCount = 0
-                    }
+        val player = VlcMediaPlayer(vlc)
+        glassesPlayer = player
+        glassesPlaybackUrl = url
+        glassesPlaybackStartedAt = SystemClock.elapsedRealtime()
+        renderGlassesStatus(R.string.nav_glasses_waiting_frame)
+        Log.i(TAG_GLASSES_FEED, "player_open attempt=${glassesRetryCount + 1}")
+        player.setEventListener { event ->
+            if (player !== glassesPlayer) return@setEventListener
+            when (event.type) {
+                VlcMediaPlayer.Event.RecordChanged -> if (!event.recording) {
+                    calibrationRecording = null
+                    finishingCalibrationRecording = false
+                    updateCalibrationRecordingButtons()
                 }
+                VlcMediaPlayer.Event.Playing, VlcMediaPlayer.Event.Vout -> checkGlassesFirstFrame()
+                VlcMediaPlayer.Event.EncounteredError, VlcMediaPlayer.Event.EndReached ->
+                    glassesRetryHandler.post { if (player === glassesPlayer) retryGlassesPlayback(url) }
             }
         }
         try {
-            if (player.vlcVout.areViewsAttached()) {
-                player.detachViews()
-            }
             player.attachViews(bind.vlcGlassesPreview, null, false, false)
-            // SDK 回调的地址带结尾斜杠，眼镜端 RTSP 服务对挂载点路径是精确匹配，带斜杠请求会 404
-            val media = Media(vlc, Uri.parse(url.trimEnd('/')))
-            player.media = media
-            media.release()
-            player.play()
-            glassesPlaying = true
-            Log.d(TAG_GLASSES_FEED, "眼镜直播已发起播放: $url")
-        } catch (error: Exception) {
-            Log.e(TAG_GLASSES_FEED, "眼镜直播播放异常: $url", error)
-            glassesPlaying = false
-        }
-    }
-
-    private fun stopGlassesPlayback() {
-        glassesRetryHandler.removeCallbacksAndMessages(null)
-        glassesRetryCount = 0
-        glassesPlayer?.let { p ->
+            val media = Media(vlc, Uri.parse(url))
             try {
-                p.stop()
-            } catch (e: Exception) {
-                Log.e(TAG_GLASSES_FEED, "stop 异常", e)
+                media.addOption(":no-audio")
+                media.addOption(":network-caching=300")
+                // The glasses can take several seconds to answer DESCRIBE after Wi-Fi is ready.
+                media.addOption(":ipv4-timeout=$GLASSES_RTSP_HANDSHAKE_TIMEOUT_MS")
+                player.media = media
+            } finally {
+                media.release()
             }
-            if (p.vlcVout.areViewsAttached()) {
-                p.detachViews()
-            }
+            player.play()
+            glassesRetryHandler.postDelayed(glassesFirstFrameTimeout, GLASSES_FIRST_FRAME_TIMEOUT_MS)
+        } catch (error: Exception) {
+            Log.w(TAG_GLASSES_FEED, "Unable to start glasses playback", error)
+            retryGlassesPlayback(url)
         }
-        glassesPlaying = false
     }
 
-    /** 屏幕短暂熄灭/切后台时只停播放器、不关直播流（Wi-Fi 直播留着，同
-     * OutdoorNavController.onPause 对相机流的处理方式），避免来回开关直播。 */
-    private fun pauseGlassesPlayback() {
+    private fun checkGlassesFirstFrame() {
+        val player = glassesPlayer ?: return
+        if (glassesFirstFrame || !player.isPlaying) return
+        val picture = displayedGlassesPictures(player)
+        if (picture <= 0) return
+        lastGlassesPicture = picture
+        lastGlassesPictureAt = SystemClock.elapsedRealtime()
+        glassesFirstFrame = true
+        glassesWifiRestarts = 0
+        glassesRetryHandler.removeCallbacks(glassesFirstFrameTimeout)
+        glassesRetryCount = 0
+        updateCalibrationRecordingButtons()
+        renderGlassesPictureStatus()
+        val now = SystemClock.elapsedRealtime()
+        Log.i(TAG_GLASSES_FEED, "first_frame player_ms=${now - glassesPlaybackStartedAt} " +
+            "stream_ms=${now - glassesStreamStartedAt}")
+    }
+
+    private fun displayedGlassesPictures(player: VlcMediaPlayer): Int {
+        val media = player.media ?: return 0
+        return try {
+            media.stats?.displayedPictures ?: 0
+        } finally {
+            media.release()
+        }
+    }
+
+    private fun renderGlassesPictureStatus() {
+        if (useD455f.value || indoorPhaseActive.value) return
+        val track = glassesPlayer?.currentVideoTrack
+        if (track != null && track.width > 0 && track.height > 0) {
+            bind.tvCameraStatus.setOnClickListener(null)
+            bind.tvCameraStatus.isClickable = false
+            bind.tvCameraStatus.text = getString(R.string.nav_glasses_video_size, track.width, track.height)
+        } else {
+            renderGlassesStatus(R.string.nav_glasses_playing)
+        }
+    }
+
+    private fun retryGlassesPlayback(url: String) {
+        Log.w(TAG_GLASSES_FEED, "player_failed attempt=${glassesRetryCount + 1}")
+        stopGlassesPlayback(resetRetries = false)
+        if (glassesRetryCount >= maxGlassesRetries) {
+            restartGlassesWifi()
+            return
+        }
+        renderGlassesStatus(R.string.nav_glasses_waiting_frame)
+        glassesRetryCount++
+        glassesRetryHandler.postDelayed({ startGlassesPlayback(url) }, 500L * glassesRetryCount)
+    }
+
+    private fun stopGlassesPlayback(resetRetries: Boolean = true) {
+        glassesFirstFrame = false
+        lastSampledGlassesPicture = 0
         glassesRetryHandler.removeCallbacksAndMessages(null)
-        if (glassesPlaying) {
-            glassesPlayer?.stop()
-            glassesPlayer?.detachViews()
-            glassesPlaying = false
+        if (resetRetries) glassesRetryCount = 0
+        glassesPlaybackUrl = null
+        val player = glassesPlayer ?: return
+        resetGlassesDepth()
+        finishCalibrationRecording()
+        glassesPlayer = null
+        player.setEventListener(null)
+        try {
+            player.stop()
+            if (player.vlcVout.areViewsAttached()) player.detachViews()
+        } finally {
+            player.release()
+            calibrationRecording = null
+            finishingCalibrationRecording = false
+            updateCalibrationRecordingButtons()
         }
     }
 
@@ -514,7 +1248,17 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         val showIndoor = phase?.mode == "indoor"
         bind.groupIndoorMode.visibility = if (showIndoor) View.VISIBLE else View.GONE
         bind.groupOutdoorMode.visibility = if (showIndoor) View.GONE else View.VISIBLE
-        indoorPhaseActive.value = showIndoor
+        if (indoorPhaseActive.value != showIndoor) {
+            if (showIndoor) {
+                finishCalibrationRecording()
+                bind.switchGlassesObstaclePreview.isChecked = false
+                NavigationRecording.selectCamera(null)
+            }
+            indoorPhaseActive.value = showIndoor
+            resetGlassesDepth()
+            updatePhoneCamera()
+        }
+        outdoorController?.setDepthCameraEnabled(useD455f.value && !showIndoor)
 
         if (inProgress != null &&
             (inProgress.planId != lastDispatchedPlanId || inProgress.phaseIndex != lastDispatchedPhaseIndex)
@@ -669,7 +1413,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     private fun ensureOutdoorPermissions() {
         val controller = outdoorController ?: return
         val missing = mutableListOf<String>()
-        if (!controller.hasCameraPermission()) missing += Manifest.permission.CAMERA
+        if (!indoorPhaseActive.value && !controller.hasCameraPermission()) missing += Manifest.permission.CAMERA
         if (!controller.hasLocationPermission()) {
             missing += Manifest.permission.ACCESS_FINE_LOCATION
             missing += Manifest.permission.ACCESS_COARSE_LOCATION
@@ -680,11 +1424,20 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     private fun showOutdoorSelectGroup() {
         bind.groupOutdoorSelect.visibility = View.VISIBLE
         bind.groupOutdoorActive.visibility = View.GONE
+        renderGlassesSingleFramePreview()
     }
 
     private fun showOutdoorActiveGroup() {
         bind.groupOutdoorSelect.visibility = View.GONE
         bind.groupOutdoorActive.visibility = View.VISIBLE
+        renderGlassesSingleFramePreview()
+    }
+
+    private fun renderGlassesSingleFramePreview() {
+        val visible = BuildConfig.DEBUG && !useD455f.value && bind.groupOutdoorActive.visibility != View.VISIBLE
+        bind.switchGlassesLocalPreview.visibility = if (visible) View.VISIBLE else View.GONE
+        bind.glassesLocalPreviewGroup.visibility =
+            if (visible && bind.switchGlassesLocalPreview.isChecked) View.VISIBLE else View.GONE
     }
 
     private fun colorFor(level: GuidanceLevel): Int = ContextCompat.getColor(
@@ -787,15 +1540,25 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             bind.tvCameraStatus.text = text
             val deviceStatus = when {
                 text.contains("已连接") || text.contains("运行中") -> "online"
-                text.contains("已断开") -> "offline"
+                text.contains("已断开") || text.contains("未连接") -> "offline"
                 else -> "error"
             }
             DeviceWatchClient.reportDeviceStatus(DeviceType.DEPTH_CAMERA,"深度相机",deviceStatus)
         }
 
         override fun onGuidanceChanged(text: String, level: GuidanceLevel) {
-            bind.tvGuidance.text = text.ifBlank { getString(R.string.nav_voice_placeholder) }
-            bind.tvGuidance.setTextColor(colorFor(level))
+            val displayed = text.ifBlank { getString(R.string.nav_voice_placeholder) }
+            val color = colorFor(level)
+            if (bind.tvGuidance.text.toString() != displayed) bind.tvGuidance.text = displayed
+            if (bind.tvGuidance.currentTextColor != color) bind.tvGuidance.setTextColor(color)
+            if (bind.tvGlassesGuidance.text.toString() != text) bind.tvGlassesGuidance.text = text
+            if (bind.tvGlassesGuidance.currentTextColor != color) bind.tvGlassesGuidance.setTextColor(color)
+            bind.tvGlassesGuidance.visibility = if (text.isNotBlank() && !useD455f.value &&
+                !outdoorNavigationActive.value && bind.switchGlassesObstaclePreview.isChecked) View.VISIBLE else View.GONE
+            if (text.isBlank() && !useD455f.value && lastSpokenGuidance != null) {
+                TtsUtils.stop()
+                lastSpokenGuidance = null
+            }
             // 内容不变时跳过播报：guidance 刷新频率很高，若每次都打断重播会导致语音持续被截断、
             // 一句话都念不完整。
             if (text.isNotBlank() && text != lastSpokenGuidance) {
@@ -821,6 +1584,10 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         }
 
         override fun onLocalPlan(plan: LocalPlanSnapshot) {
+            if (outdoorNavigationActive.value && !useD455f.value && !indoorPhaseActive.value) {
+                phoneStartupMapReady = plan.visualizationGrid?.any { row -> row.any { it >= 0 } } == true
+                phoneStartupAligning = plan.waitingReason == "等待手机后摄方向对齐"
+            }
             bind.tvLocalPlan.text = when {
                 plan.waitingReason != null -> plan.waitingReason
                 plan.blocked -> "局部规划：前方受阻"
@@ -884,30 +1651,41 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             bind.tvCalibrationStatus.text = text
             bind.tvCalibrationStatus.setTextColor(colorFor(
                 if (calibrated) GuidanceLevel.SAFE else GuidanceLevel.MUTED))
-            bind.btnCalibrateHeading.visibility =
-                if (recalibrationRequired) View.VISIBLE else View.GONE
-            bind.btnCalibrateHeading.isEnabled = recalibrationRequired
-            bind.btnCalibrateHeading.alpha = if (recalibrationRequired) 1f else 0.5f
+            val showManual = useD455f.value && recalibrationRequired
+            bind.btnCalibrateHeading.visibility = if (showManual) View.VISIBLE else View.GONE
+            bind.btnCalibrateHeading.isEnabled = showManual
+            bind.btnCalibrateHeading.alpha = if (showManual) 1f else 0.5f
         }
 
         override fun onNavigationStarted() {
             // Normal path already began on the user's start action, before planning.
             if (NavigationArchive.activeSessionId() == null) beginOutdoorNavigationRequest("navigation_started_callback")
             routeRequestPending = false
-            NavigationArchive.expectArtifact("navigation_video")
+            NavigationRecording.selectCamera(outdoorCameraSource())
             NavigationArchive.event("navigation.started", NavigationArchive.json(
-                "mode", "outdoor", "destination", bind.etEnd.text.toString()
+                "mode", "outdoor", "camera_source", outdoorCameraSource(), "destination", bind.etEnd.text.toString()
             ))
             updateArchiveStatus()
             outdoorNavigationActive.value = true
+            refreshPhoneStartup()
             lastSpokenGuidance = null
             showOutdoorActiveGroup()
+            val scroll = bind.sv
+            val guidance = bind.tvGuidance
+            scroll.post {
+                if (guidance.isAttachedToWindow && outdoorNavigationActive.value) {
+                    val area = android.graphics.Rect(0, 0, guidance.width, guidance.height)
+                    scroll.offsetDescendantRectToMyCoords(guidance, area)
+                    scroll.smoothScrollTo(0, area.top - scroll.paddingTop)
+                }
+            }
         }
 
         override fun onNavigationEnded() {
             NavigationArchive.event("navigation.ended", NavigationArchive.json("mode", "outdoor"))
             finishSingleNavigationArchive("navigation_ended")
             finishOutdoorPhase()
+            refreshPhoneStartup()
         }
 
         /** 到达目的地仅提示，不自动推进阶段：需用户手动点击"结束导航"才跳转到下一步 */
@@ -928,6 +1706,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         }
 
         override fun onVinsStatus(text: String, level: GuidanceLevel) {
+            bind.tvVinsStatus.visibility = if (useD455f.value) View.VISIBLE else View.GONE
             bind.tvVinsStatus.text = text
             bind.tvVinsStatus.setTextColor(colorFor(level))
         }

@@ -1,14 +1,11 @@
 package com.elabrador.mobilenavigation;
 
+import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Port of upstream Detector.get_road_plane / predict's confidence-only boost.
- *
- * The upstream detector fits full-resolution depth; this port fits the valid
- * points already sampled for the Android semantic cloud. It never changes a
- * semantic color, assigns a walkable class, or clears an obstacle cost.
  */
 final class SourceGroundConfidence {
     private static final int TRIALS = 20;
@@ -34,14 +31,53 @@ final class SourceGroundConfidence {
 
     private SourceGroundConfidence() {}
 
+    static int[] walkableColors(int[] classColors) {
+        return new int[] {
+                SemanticPointCloud.sourceTreeColor(classColors[11]), // Pedestrian Area
+                SemanticPointCloud.sourceTreeColor(classColors[15]), // Sidewalk
+                SemanticPointCloud.sourceTreeColor(classColors[23])  // Lane Marking - Crosswalk
+        };
+    }
+
+    /** The ground fit uses the depth raster before resampling it to the semantic mask. */
+    static float[] depthFitPoints(float[] depth, int width, int height, float fx, float fy,
+                                  float cx, float cy) {
+        if (depth.length != width * height || !(fx > 0f) || !(fy > 0f)
+                || !Float.isFinite(cx) || !Float.isFinite(cy)) return new float[0];
+        float[] points = new float[depth.length * 3];
+        int next = 0;
+        for (int y = 0; y < height; y++) {
+            float rayY = (y - cy) / fy;
+            for (int x = 0; x < width; x++) {
+                float meters = depth[y * width + x];
+                if (!(meters > MIN_DEPTH && meters < FIT_MAX_DEPTH)) continue;
+                points[next++] = (x - cx) / fx * meters;
+                points[next++] = rayY * meters;
+                points[next++] = meters;
+            }
+        }
+        return next == points.length ? points : Arrays.copyOf(points, next);
+    }
+
     static Result apply(SemanticPointCloud.Data cloud, float[] cameraToWorld,
                         int[] walkableTreeColors) {
         return apply(cloud, cameraToWorld, walkableTreeColors, ThreadLocalRandom.current());
     }
 
+    static Result apply(SemanticPointCloud.Data cloud, float[] cameraToWorld,
+                        int[] walkableTreeColors, float[] depthFitPoints) {
+        return apply(cloud, cameraToWorld, walkableTreeColors, depthFitPoints,
+                ThreadLocalRandom.current());
+    }
+
     /** Injectable random source keeps tests independent of a lucky RANSAC draw. */
     static Result apply(SemanticPointCloud.Data cloud, float[] cameraToWorld,
                         int[] walkableTreeColors, Random random) {
+        return apply(cloud, cameraToWorld, walkableTreeColors, null, random);
+    }
+
+    static Result apply(SemanticPointCloud.Data cloud, float[] cameraToWorld,
+                        int[] walkableTreeColors, float[] depthFitPoints, Random random) {
         if (cloud == null || cloud.xyz == null || cloud.semanticRgb == null
                 || cloud.confidence == null || cameraToWorld == null
                 || cameraToWorld.length != 16 || walkableTreeColors == null || random == null
@@ -54,11 +90,12 @@ final class SourceGroundConfidence {
             if (!Float.isFinite(value)) return new Result(0, 0, false, 0);
         }
 
-        int[] candidates = new int[cloud.semanticRgb.length];
+        float[] fit = depthFitPoints == null ? cloud.xyz : depthFitPoints;
+        int[] candidates = new int[fit.length / 3];
         int candidateCount = 0;
-        for (int i = 0; i < cloud.semanticRgb.length; i++) {
+        for (int i = 0; i < candidates.length; i++) {
             int p = i * 3;
-            if (validDepthPoint(cloud.xyz, p) && cloud.xyz[p + 2] < FIT_MAX_DEPTH) {
+            if (validDepthPoint(fit, p) && fit[p + 2] < FIT_MAX_DEPTH) {
                 candidates[candidateCount++] = p;
             }
         }
@@ -71,12 +108,12 @@ final class SourceGroundConfidence {
             int a = candidates[random.nextInt(candidateCount)];
             int b = candidates[random.nextInt(candidateCount)];
             int c = candidates[random.nextInt(candidateCount)];
-            double ux = cloud.xyz[b] - cloud.xyz[a];
-            double uy = cloud.xyz[b + 1] - cloud.xyz[a + 1];
-            double uz = cloud.xyz[b + 2] - cloud.xyz[a + 2];
-            double vx = cloud.xyz[c] - cloud.xyz[a];
-            double vy = cloud.xyz[c + 1] - cloud.xyz[a + 1];
-            double vz = cloud.xyz[c + 2] - cloud.xyz[a + 2];
+            double ux = fit[b] - fit[a];
+            double uy = fit[b + 1] - fit[a + 1];
+            double uz = fit[b + 2] - fit[a + 2];
+            double vx = fit[c] - fit[a];
+            double vy = fit[c + 1] - fit[a + 1];
+            double vz = fit[c + 2] - fit[a + 2];
             double nx = uy * vz - uz * vy;
             double ny = uz * vx - ux * vz;
             double nz = ux * vy - uy * vx;
@@ -85,13 +122,12 @@ final class SourceGroundConfidence {
             nx /= length;
             ny /= length;
             nz /= length;
-            double offset = -(nx * cloud.xyz[a] + ny * cloud.xyz[a + 1]
-                    + nz * cloud.xyz[a + 2]);
+            double offset = -(nx * fit[a] + ny * fit[a + 1] + nz * fit[a + 2]);
             int inliers = 0;
             for (int i = 0; i < candidateCount; i++) {
                 int p = candidates[i];
-                if (Math.abs(nx * cloud.xyz[p] + ny * cloud.xyz[p + 1]
-                        + nz * cloud.xyz[p + 2] + offset) < INLIER_DISTANCE) inliers++;
+                if (Math.abs(nx * fit[p] + ny * fit[p + 1]
+                        + nz * fit[p + 2] + offset) < INLIER_DISTANCE) inliers++;
             }
             // np.argmax retains the first winner when inlier counts tie.
             if (inliers > bestInliers) {

@@ -1,5 +1,7 @@
 package com.elabrador.mobilenavigation;
 
+import com.elabrador.mobilenavigation.archive.NavigationArchive;
+
 import android.content.Context;
 import android.os.SystemClock;
 import android.util.Log;
@@ -20,6 +22,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.TimeUnit;
+import org.json.JSONObject;
 
 import com.intel.realsense.librealsense.Intrinsic;
 
@@ -200,6 +203,8 @@ final class SemanticSegmenter implements AutoCloseable {
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer();
     private volatile SwinlNpuEngine swinlEngine;
+    private volatile boolean wantsPhoneSwinl = true;
+    private volatile boolean phoneSwinlLoaded;
     private final ByteBuffer liteRtInputBytes = USE_PIDNET ? ByteBuffer
             .allocateDirect(3 * MODEL_WIDTH * MODEL_HEIGHT * Float.BYTES)
             .order(ByteOrder.nativeOrder()) : null;
@@ -290,6 +295,112 @@ final class SemanticSegmenter implements AutoCloseable {
         }
     }
 
+    private volatile String modelPreparationStatus = USE_SWINL ? "正在加载 Swin-L 语义模型" : null;
+    private volatile PhoneSemanticState phoneSemanticState = PhoneSemanticState.LOADING;
+
+    PhoneSemanticState phoneSemanticState() { return phoneSemanticState; }
+
+    void selectSwinlCamera(boolean phone) {
+        if (!USE_SWINL || closed || wantsPhoneSwinl == phone) return;
+        wantsPhoneSwinl = phone;
+        if (phone) phoneSemanticState = PhoneSemanticState.LOADING;
+        modelPreparationStatus = "正在加载 Swin-L 语义模型";
+        enqueueSwinlPreparation();
+    }
+
+    void retryPhoneSwinl() {
+        if (!USE_SWINL || closed || !wantsPhoneSwinl || phoneSemanticState != PhoneSemanticState.FAILED) return;
+        phoneSemanticState = PhoneSemanticState.RETRYING;
+        enqueueSwinlPreparation();
+    }
+
+    private void enqueueSwinlPreparation() {
+        try {
+            executor.execute(() -> {
+                try {
+                    prepareSwinlWithRetry();
+                } catch (Exception error) {
+                    if (!closed) listener.onError(errorMessage(error));
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // The inference worker is closing.
+        }
+    }
+
+    private boolean swinlReady(boolean phone) {
+        return wantsPhoneSwinl == phone && swinlEngine != null && phoneSwinlLoaded == phone;
+    }
+
+    private void prepareSwinlWithRetry() throws Exception {
+        boolean phone = wantsPhoneSwinl;
+        try {
+            prepareCurrentSwinl(phone);
+        } catch (Exception initialError) {
+            if (!phone) throw initialError;
+            if (closed || !wantsPhoneSwinl) return;
+            recordPhoneSwinlFailure(initialError, true);
+            phoneSemanticState = PhoneSemanticState.RETRYING;
+            modelPreparationStatus = "正在重连手机语义模型";
+            listener.onStatus(modelPreparationStatus);
+            Thread.sleep(750);
+            if (closed || !wantsPhoneSwinl) return;
+            try {
+                prepareCurrentSwinl(true);
+            } catch (Exception retryError) {
+                if (closed || !wantsPhoneSwinl) return;
+                recordPhoneSwinlFailure(retryError, false);
+                phoneSemanticState = PhoneSemanticState.FAILED;
+                modelPreparationStatus = "Swin-L 语义模型准备失败";
+                throw retryError;
+            }
+        }
+    }
+
+    private void recordPhoneSwinlFailure(Exception error, boolean retrying) {
+        Log.w(TAG, "Phone Swin-L preparation failed; retrying=" + retrying, error);
+        NavigationArchive.event("phone_semantic_preparation_failed", NavigationRecording.j(
+                "phase", phoneSemanticState.name(), "error", errorMessage(error), "retrying", retrying));
+    }
+
+    private void prepareCurrentSwinl(boolean phone) throws Exception {
+        if (closed || wantsPhoneSwinl != phone || swinlReady(phone)) return;
+        closeSwinl();
+        if (phone) phoneSemanticState = PhoneSemanticState.LOADING;
+        String modelName = phone ? "65 类 Mapillary Swin-L" : "15 类导航 Swin-L";
+        modelPreparationStatus = "正在加载 " + modelName + " 语义模型";
+        listener.onStatus(modelPreparationStatus);
+        SwinlNpuEngine engine = SwinlNpuEngine.open(context, phone);
+        if (closed || wantsPhoneSwinl != phone) {
+            engine.close();
+            return;
+        }
+        modelPreparationStatus = "正在预热 " + modelName + "，等待首张局部地图";
+        if (phone) phoneSemanticState = PhoneSemanticState.WARMING;
+        listener.onStatus(modelPreparationStatus);
+        try {
+            engine.infer();
+            Log.i(TAG, "SWIN_WARMUP classes=" + (phone ? 65 : 15)
+                    + " model_ms=" + engine.modelNanos / 1_000_000 + " cold_compiles=" + engine.timings[4]);
+            if (phone) NavigationArchive.event("phone_semantic_warmup", NavigationRecording.j(
+                    "model_ms", engine.modelNanos / 1_000_000, "cold_compiles", engine.timings[4]));
+        } catch (RuntimeException error) {
+            if (phone) {
+                engine.close();
+                throw error;
+            }
+            Log.w(TAG, "Swin-L warm-up failed; retrying with a camera frame", error);
+        }
+        if (closed || wantsPhoneSwinl != phone) {
+            engine.close();
+            return;
+        }
+        phoneSwinlLoaded = phone;
+        swinlEngine = engine;
+        if (phone) phoneSemanticState = PhoneSemanticState.READY;
+        modelPreparationStatus = null;
+    }
+
     SemanticSegmenter(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
@@ -305,17 +416,9 @@ final class SemanticSegmenter implements AutoCloseable {
                 if (octomapHandle == 0L) {
                     throw new IllegalStateException("无法创建原生 OctoMap");
                 }
-                File model = USE_SWINL ? SwinlNpuEngine.prepareModel(context) : prepareModelFile();
+                File model = USE_SWINL ? null : prepareModelFile();
                 if (USE_SWINL) {
-                    listener.onStatus("正在加载 " + BuildConfig.SEMANTIC_MODEL_NAME
-                            + "（MediaTek MDLA NPU）");
-                    File cache = new File(context.getCacheDir(), "swinl-nnapi-cache");
-                    if (!cache.isDirectory() && !cache.mkdirs()) {
-                        throw new IllegalStateException("无法创建 Swin-L NPU 缓存目录");
-                    }
-                    // Preserve the runner configuration validated for this graph:
-                    // normal compute, ordinary priority, and no hardware timing.
-                    swinlEngine = new SwinlNpuEngine(model.getAbsolutePath(), cache.getAbsolutePath());
+                    prepareSwinlWithRetry();
                     backend = "MediaTek-MDLA-SwinL-FP16";
                 } else if (USE_NEURON) {
                     listener.onStatus("正在加载 " + BuildConfig.SEMANTIC_MODEL_NAME
@@ -342,52 +445,360 @@ final class SemanticSegmenter implements AutoCloseable {
                 Log.i(TAG, "model ready backend=" + backend
                         + " input=" + MODEL_WIDTH + "x" + MODEL_HEIGHT
                         + " output=" + OUTPUT_WIDTH + "x" + OUTPUT_HEIGHT
-                        + " bytes=" + model.length());
+                        + " bytes=" + (USE_SWINL ? MODEL_BYTES : model.length()));
                 listener.onStatus(BuildConfig.SEMANTIC_MODEL_NAME + " 已加载（"
                         + backend + "），等待彩色帧");
             } catch (Exception error) {
+                if (USE_SWINL) modelPreparationStatus = "Swin-L 语义模型准备失败";
                 Log.e(TAG, "model init failed", error);
                 listener.onError(errorMessage(error));
             }
         });
     }
 
+    String modelPreparationStatus() {
+        return modelPreparationStatus;
+    }
+
     void submitRgb(byte[] rgb, int width, int height, int stride,
                    byte[] depth, int depthWidth, int depthHeight, int depthStride,
-                   float depthUnits, Intrinsic intrinsic, double frameTimestampSeconds, InferenceCapture recordingCapture) {
+                   float depthUnits, Intrinsic intrinsic, double frameTimestampSeconds, InferenceCapture recordingCapture,
+                   NavigationRecording.CameraSegment recordingSegment) {
         if (!isModelReady() || closed) {
             return;
         }
         long generation = vinsGeneration.get();
         final FrameEvidence evidence=new FrameEvidence(frameTimestampSeconds,generation,
-                System.currentTimeMillis(),SystemClock.elapsedRealtime());
-        synchronized (inputQueueLock) {
-            if (closed) return;
-            // A single owned RGB/depth pair overlaps capture/alignment with inference.
-            // Never queue an unbounded sequence of old camera frames.
-            queuedInference = () -> {
+                System.currentTimeMillis(),SystemClock.elapsedRealtime(), recordingSegment);
+        enqueueInference(() -> {
+            try {
+                if (closed || generation != vinsGeneration.get()) return;
+                if (USE_SWINL && !SemanticObservationPolicy.usable(evidence,SystemClock.elapsedRealtime())) {
+                    NavigationAudit.log("SEMANTIC_INPUT_DROP frame=" + frameTimestampSeconds
+                            + " reason=capture_expired_before_inference");
+                    return;
+                }
+                com.elabrador.mobilenavigation.archive.NavigationArchive.trackProcessing(evidence.recordingSessionId,evidence.inferenceId,"semantic_inference");
+                InferenceInputRecorder.offer(rgb,width,height,stride,depth,depthWidth,depthHeight,depthStride,depthUnits,recordingCapture,evidence);
+                Result result = runInference(rgb, width, height, stride, depth,
+                        depthWidth, depthHeight, depthStride, depthUnits, intrinsic,
+                        frameTimestampSeconds, generation, evidence);
+                if (result != null && generation == vinsGeneration.get() && !closed) {
+                    NavigationRecording.safe(() -> com.elabrador.mobilenavigation.archive.NavigationArchive.eventFor(evidence.recordingSessionId,"inference_result_use",NavigationRecording.j("inference_id",evidence.inferenceId,"status","published_to_navigation")));
+                    latestResult = result;
+                    listener.onResult(result);
+                }
+            } catch (Exception error) {
+                NavigationRecording.safe(() -> com.elabrador.mobilenavigation.archive.NavigationArchive.eventFor(evidence.recordingSessionId,"inference_failed",NavigationRecording.j("inference_id",evidence.inferenceId,"error",error.toString())));
+                Log.e(TAG, "inference failed", error);
+                if (generation == vinsGeneration.get() && !closed) {
+                    listener.onError(errorMessage(error));
+                }
+            } finally {
+                com.elabrador.mobilenavigation.archive.NavigationArchive.completeProcessing(evidence.recordingSessionId,evidence.inferenceId);
+            }
+        });
+    }
+
+    interface GlassesPlanListener {
+        void onResult(GlassesSemanticMap.Projection projection, long modelMillis, long planNanos);
+    }
+
+    private GlassesSemanticMap glassesMap;
+    private volatile GlassesSemanticMap.View glassesView;
+    private final AtomicBoolean glassesProjectionQueued = new AtomicBoolean();
+    private long lastPhoneProjectionRequestMillis;
+    private final AtomicBoolean phoneMapUpdatePending = new AtomicBoolean();
+    private volatile PhoneCloud pendingPhoneCloud;
+
+    private static final class PhoneCloud {
+        final GlassesSemanticMap.View capture;
+        final PhoneVisualInertialTracker tracker;
+        final long generation;
+        final long modelMillis;
+        final SemanticPointCloud.Data cloud;
+        final int[] colors;
+        final float[] groundFitPoints;
+
+        PhoneCloud(GlassesSemanticMap.View capture, PhoneVisualInertialTracker tracker, long generation,
+                   long modelMillis, SemanticPointCloud.Data cloud, int[] colors, float[] groundFitPoints) {
+            this.capture = capture;
+            this.tracker = tracker;
+            this.generation = generation;
+            this.modelMillis = modelMillis;
+            this.cloud = cloud;
+            this.colors = colors;
+            this.groundFitPoints = groundFitPoints;
+        }
+    }
+
+    boolean canAcceptGlassesFrame(boolean phoneCamera) {
+        // Phone depth already delivers a bounded stream. While Swin-L is running its
+        // newest matched RGB/depth observation may replace the one waiting in the queue.
+        return USE_SWINL && !closed && swinlReady(phoneCamera) && (phoneCamera || !inferencePending.get());
+    }
+
+    void updateGlassesView(GlassesSemanticMap.View view, GlassesPlanListener callback) {
+        glassesView = view;
+        if (closed) return;
+        if (view == null || view.getPose() == null || !view.getNavigationActive()) {
+            PhoneCloud pending = pendingPhoneCloud;
+            if (pending != null && !phoneCaptureCurrent(pending.capture, pending.tracker, pending.generation)) {
                 try {
-                    if (closed || generation != vinsGeneration.get()) return;
-                    com.elabrador.mobilenavigation.archive.NavigationArchive.trackProcessing(evidence.recordingSessionId,evidence.inferenceId,"semantic_inference");
-                    InferenceInputRecorder.offer(rgb,width,height,stride,depth,depthWidth,depthHeight,depthStride,depthUnits,recordingCapture,evidence);
-                    Result result = runInference(rgb, width, height, stride, depth,
-                            depthWidth, depthHeight, depthStride, depthUnits, intrinsic,
-                            frameTimestampSeconds, generation, evidence);
-                    if (result != null && generation == vinsGeneration.get() && !closed) {
-                        NavigationRecording.safe(() -> com.elabrador.mobilenavigation.archive.NavigationArchive.eventFor(evidence.recordingSessionId,"inference_result_use",NavigationRecording.j("inference_id",evidence.inferenceId,"status","published_to_navigation")));
-                        latestResult = result;
-                        listener.onResult(result);
+                    mapExecutor.execute(() -> {
+                        if (pendingPhoneCloud == pending) pendingPhoneCloud = null;
+                    });
+                } catch (RejectedExecutionException ignored) {
+                    // The map worker is closing.
+                }
+            }
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (view.getPhoneCamera() && pendingPhoneCloud == null && now - lastPhoneProjectionRequestMillis < 150L) return;
+        if (!glassesProjectionQueued.compareAndSet(false, true)) return;
+        if (view.getPhoneCamera()) lastPhoneProjectionRequestMillis = now;
+        try {
+            mapExecutor.execute(() -> {
+                glassesProjectionQueued.set(false);
+                try {
+                    long modelMillis = view.getPhoneCamera() ? insertWaitingPhoneCloud() : -1;
+                    publishGlassesProjection(callback, modelMillis);
+                } catch (Exception error) {
+                    Log.e(TAG, "Glasses map projection failed", error);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            glassesProjectionQueued.set(false);
+        }
+    }
+
+    void clearGlassesMap() {
+        glassesView = null;
+        if (closed) return;
+        try {
+            mapExecutor.execute(() -> {
+                pendingPhoneCloud = null;
+                if (glassesMap != null) glassesMap.reset();
+            });
+        } catch (RejectedExecutionException ignored) {
+            // The map worker is closing.
+        }
+    }
+
+    void submitGlassesFrame(byte[] rgb, float[] depth, float focalPx, float focalY, float cx, float cy, GlassesSemanticMap.View capture,
+                            GlassesPlanListener callback, PhoneVisualInertialTracker tracker, long captureGeneration) {
+        boolean phone = capture.getPhoneCamera();
+        if (!canAcceptGlassesFrame(phone) || (!phone && capture.getPose() == null) ||
+                !capture.getEvidence().fresh(SystemClock.elapsedRealtime())) return;
+        enqueueInference(() -> {
+            FrameEvidence evidence = capture.getEvidence();
+            if (closed || !swinlReady(phone) || !evidence.fresh(SystemClock.elapsedRealtime()) ||
+                    !(phone ? phoneCaptureCurrent(capture, tracker, captureGeneration) : matchesGlassesView(capture))) return;
+            try {
+                SwinlNpuEngine engine = swinlEngine;
+                int width = MonocularDepth.WIDTH, height = MonocularDepth.HEIGHT;
+                engine.prepareRgb(rgb, width * 3, 0, 0, width, height);
+                if (phone) {
+                    Log.d(TAG, "phone_semantic_begin age_ms=" + evidence.ageMillis(SystemClock.elapsedRealtime()));
+                    NavigationArchive.trackProcessing(evidence.recordingSessionId, evidence.inferenceId, "phone_semantic_inference");
+                    NavigationRecording.safe(() -> {
+                        NavigationArchive.eventFor(evidence.recordingSessionId, "phone_semantic_started",
+                                NavigationRecording.evidence(evidence));
+                        InferenceInputRecorder.offerPhone(rgb, depth, focalPx, focalY, cx, cy, evidence);
+                    });
+                }
+                engine.infer();
+                long modelMillis = millis(engine.modelNanos);
+                if (phone) {
+                    NavigationRecording.safe(() -> {
+                        NavigationRecording.semantic(engine.mask, engine.confidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, evidence);
+                        JSONObject timing = NavigationRecording.evidence(evidence);
+                        NavigationRecording.put(timing, "model_ms", modelMillis);
+                        NavigationArchive.eventFor(evidence.recordingSessionId, "phone_semantic_completed", timing);
+                    });
+                    // The phone model already emits original Mapillary class IDs.
+                    queuePhoneMapUpdate(depth, focalPx, focalY, cx, cy, capture, callback, modelMillis,
+                            engine.mask, engine.confidence, tracker, captureGeneration);
+                } else {
+                    NavigationSemanticLabels.toMapillary(engine.mask, maskBuffer);
+                    mapExecutor.submit(() -> {
+                        insertMonocularMap(depth, focalPx, focalY, cx, cy, capture, callback, modelMillis,
+                                maskBuffer, engine.confidence);
+                        return null;
+                    }).get();
+                }
+            } catch (Exception error) {
+                if (phone) {
+                    JSONObject problem = NavigationRecording.evidence(evidence);
+                    NavigationRecording.put(problem, "error", error.toString());
+                    NavigationArchive.problemFor(evidence.recordingSessionId, "phone_semantic_failed", problem);
+                }
+                Log.e(TAG, "Glasses semantic mapping failed", error);
+                if (!closed) listener.onError(errorMessage(error));
+            } finally {
+                if (phone) NavigationArchive.completeProcessing(evidence.recordingSessionId, evidence.inferenceId);
+            }
+        });
+    }
+
+    private void queuePhoneMapUpdate(float[] depth, float focalPx, float focalY, float cx, float cy,
+                                     GlassesSemanticMap.View capture, GlassesPlanListener callback,
+                                     long modelMillis, int[] mask, float[] confidence,
+                                     PhoneVisualInertialTracker tracker, long captureGeneration) {
+        if (!phoneCaptureCurrent(capture, tracker, captureGeneration)) {
+            phoneMapStatus(capture, "capture_or_tracking_no_longer_current");
+            return;
+        }
+        if (!phoneMapUpdatePending.compareAndSet(false, true)) {
+            phoneMapStatus(capture, "map_worker_busy");
+            return;
+        }
+        int[] frozenMask = mask.clone();
+        float[] frozenConfidence = confidence.clone();
+        try {
+            mapExecutor.execute(() -> {
+                try {
+                    if (!phoneCaptureCurrent(capture, tracker, captureGeneration)) {
+                        phoneMapStatus(capture, "capture_or_tracking_no_longer_current");
+                        return;
+                    }
+                    int[] colors = MapillaryMetadata.colors(context);
+                    SemanticPointCloud.Data cloud = GlassesCamera.INSTANCE.semanticCloud(depth, focalPx,
+                            frozenMask, frozenConfidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, colors, focalY, cx, cy);
+                    if (cloud.confidence.length == 0) {
+                        phoneMapStatus(capture, "no_valid_depth");
+                        return;
+                    }
+                    float[] fitPoints = SourceGroundConfidence.depthFitPoints(depth, MonocularDepth.WIDTH,
+                            MonocularDepth.HEIGHT, focalPx, focalY, cx, cy);
+                    long previousModelMillis = insertWaitingPhoneCloud();
+                    if (!phoneCaptureCurrent(capture, tracker, captureGeneration)) return;
+                    PhoneCloud next = new PhoneCloud(capture, tracker, captureGeneration,
+                            modelMillis, cloud, colors, fitPoints);
+                    GlassesPose pose = findPhoneCloudPose(next);
+                    if (pose != null) {
+                        boolean inserted = insertPhoneCloud(next, pose);
+                        if (inserted || previousModelMillis >= 0) {
+                            publishGlassesProjection(callback, inserted ? modelMillis : previousModelMillis);
+                        }
+                    } else {
+                        // Match the ROS TF message filter's single waiting slot.
+                        if (pendingPhoneCloud != null) phoneMapStatus(pendingPhoneCloud.capture, "replaced_waiting_for_pose");
+                        pendingPhoneCloud = next;
+                        phoneMapStatus(capture, "waiting_for_capture_pose");
+                        Log.d(TAG, "phone_cloud_waiting_pose capture_ms=" + capture.getEvidence().captureElapsedMillis);
+                        FrameEvidence evidence = capture.getEvidence();
+                        if (evidence.recordingSessionId != null)
+                            NavigationArchive.eventFor(evidence.recordingSessionId, "phone_cloud_waiting_pose",
+                                    NavigationRecording.evidence(evidence));
+                        long resolvedModelMillis = insertWaitingPhoneCloud();
+                        if (resolvedModelMillis >= 0 || previousModelMillis >= 0) {
+                            publishGlassesProjection(callback,
+                                    resolvedModelMillis >= 0 ? resolvedModelMillis : previousModelMillis);
+                        }
                     }
                 } catch (Exception error) {
-                    NavigationRecording.safe(() -> com.elabrador.mobilenavigation.archive.NavigationArchive.eventFor(evidence.recordingSessionId,"inference_failed",NavigationRecording.j("inference_id",evidence.inferenceId,"error",error.toString())));
-                    Log.e(TAG, "inference failed", error);
-                    if (generation == vinsGeneration.get() && !closed) {
-                        listener.onError(errorMessage(error));
-                    }
+                    Log.e(TAG, "Phone semantic mapping failed", error);
+                    if (!closed) listener.onError(errorMessage(error));
                 } finally {
-                    com.elabrador.mobilenavigation.archive.NavigationArchive.completeProcessing(evidence.recordingSessionId,evidence.inferenceId);
+                    phoneMapUpdatePending.set(false);
                 }
-            };
+            });
+        } catch (RejectedExecutionException ignored) {
+            phoneMapUpdatePending.set(false);
+        }
+    }
+
+    private long insertWaitingPhoneCloud() throws Exception {
+        PhoneCloud pending = pendingPhoneCloud;
+        if (pending == null) return -1;
+        if (!phoneCaptureCurrent(pending.capture, pending.tracker, pending.generation)) {
+            phoneMapStatus(pending.capture, "capture_or_tracking_no_longer_current");
+            pendingPhoneCloud = null;
+            return -1;
+        }
+        GlassesPose pose = findPhoneCloudPose(pending);
+        if (pose == null) return -1;
+        pendingPhoneCloud = null;
+        if (!insertPhoneCloud(pending, pose)) return -1;
+        Log.d(TAG, "phone_cloud_pose_arrived capture_ms=" + pending.capture.getEvidence().captureElapsedMillis);
+        return pending.modelMillis;
+    }
+
+    private boolean phoneCaptureCurrent(GlassesSemanticMap.View capture,
+                                        PhoneVisualInertialTracker tracker, long generation) {
+        GlassesSemanticMap.View current = glassesView;
+        return !closed && current != null && current.getPhoneCamera() && current.getNavigationActive()
+                && current.getEvidence().generation == capture.getEvidence().generation
+                && tracker != null && tracker.isCurrentGeneration(generation)
+                && SemanticObservationPolicy.usable(capture.getEvidence(), SystemClock.elapsedRealtime());
+    }
+
+    private GlassesPose findPhoneCloudPose(PhoneCloud input) {
+        return input.tracker.poseAt(input.capture.getEvidence().captureElapsedMillis, input.generation);
+    }
+
+    private boolean insertPhoneCloud(PhoneCloud input, GlassesPose pose) {
+        FrameEvidence evidence = input.capture.getEvidence();
+        if (!phoneCaptureCurrent(input.capture, input.tracker, input.generation)) return false;
+        GlassesSemanticMap.View matched = input.capture.copy(evidence, pose, input.capture.getHeading(),
+                input.capture.getRouteBearing(), true, null, true,
+                input.capture.getPoseReceivedAt(), input.capture.getRouteBearingAt());
+        if (glassesMap == null) glassesMap = new GlassesSemanticMap(context, OCTOMAP_RESOLUTION_METERS);
+        boolean inserted = glassesMap.insert(matched, input.cloud, input.colors, input.groundFitPoints);
+        phoneMapStatus(input.capture, inserted ? "inserted" : "empty_map_update");
+        return inserted;
+    }
+
+    private static void phoneMapStatus(GlassesSemanticMap.View capture, String status) {
+        FrameEvidence evidence = capture.getEvidence();
+        if (evidence.recordingSessionId == null) return;
+        JSONObject data = NavigationRecording.evidence(evidence);
+        NavigationRecording.put(data, "status", status);
+        NavigationArchive.eventFor(evidence.recordingSessionId, "inference_result_use", data);
+    }
+
+    private void insertMonocularMap(float[] depth, float focalPx, float focalY, float cx, float cy,
+                                    GlassesSemanticMap.View capture, GlassesPlanListener callback,
+                                    long modelMillis, int[] mask, float[] confidence) throws Exception {
+        FrameEvidence evidence = capture.getEvidence();
+        if (closed || !matchesGlassesView(capture) ||
+                !SemanticObservationPolicy.usable(evidence, SystemClock.elapsedRealtime())) return;
+        int[] colors = MapillaryMetadata.colors(context);
+        SemanticPointCloud.Data cloud = GlassesCamera.INSTANCE.semanticCloud(depth, focalPx,
+                mask, confidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, colors, focalY, cx, cy);
+        if (closed || !matchesGlassesView(capture)) return;
+        if (glassesMap == null) glassesMap = new GlassesSemanticMap(context, OCTOMAP_RESOLUTION_METERS);
+        if (glassesMap.insert(capture, cloud, colors, null)) {
+            publishGlassesProjection(callback, modelMillis);
+        }
+    }
+
+    private boolean matchesGlassesView(GlassesSemanticMap.View capture) {
+        GlassesSemanticMap.View current = glassesView;
+        if (current == null || current.getEvidence().generation != capture.getEvidence().generation) return false;
+        // The phone clears its current view pose on a VINS timestamp restart.
+        GlassesPose currentPose = current.getPose();
+        if (currentPose == null) return !capture.getPhoneCamera();
+        return currentPose.getGeneration() == capture.getPose().getGeneration();
+    }
+
+    private void publishGlassesProjection(GlassesPlanListener callback, long modelMillis) throws Exception {
+        GlassesSemanticMap.View view = glassesView;
+        if (closed || glassesMap == null || view == null) return;
+        long start = SystemClock.elapsedRealtimeNanos();
+        GlassesSemanticMap.Projection result = glassesMap.project(view);
+        if (!closed && result != null) {
+            callback.onResult(result, modelMillis, SystemClock.elapsedRealtimeNanos() - start);
+        }
+    }
+
+    // Both camera sources share one Swin-L engine, with at most one owned frame waiting.
+    private void enqueueInference(Runnable inference) {
+        synchronized (inputQueueLock) {
+            if (closed) return;
+            queuedInference = inference;
             if (!inferencePending.compareAndSet(false, true)) return;
             try {
                 executor.execute(() -> {
@@ -419,7 +830,7 @@ final class SemanticSegmenter implements AutoCloseable {
     }
 
     private boolean isModelReady() {
-        if (USE_SWINL) return swinlEngine != null;
+        if (USE_SWINL) return swinlReady(false);
         if (USE_NEURON) return neuronHandle != 0L;
         return USE_PIDNET ? liteRtInterpreter != null : session != null;
     }
@@ -437,6 +848,7 @@ final class SemanticSegmenter implements AutoCloseable {
         int cropWidth = crop[2];
         int cropHeight = crop[3];
         if (USE_SWINL) {
+            if (!swinlReady(false)) return Result.waiting();
             swinlEngine.prepareRgb(rgb, stride, xOffset, yOffset, cropWidth, cropHeight);
         } else if (USE_PIDNET) {
             preparePidNetInput(rgb, stride, xOffset, yOffset, cropWidth, cropHeight);
@@ -503,7 +915,7 @@ final class SemanticSegmenter implements AutoCloseable {
         engine.infer();
         long inferred = prepared + engine.modelNanos;
         long decoded = SystemClock.elapsedRealtimeNanos();
-        System.arraycopy(engine.mask, 0, maskBuffer, 0, maskBuffer.length);
+        NavigationSemanticLabels.toMapillary(engine.mask, maskBuffer);
         System.arraycopy(engine.confidence, 0, confidenceBuffer, 0, confidenceBuffer.length);
         latestInference=new InferenceTiming(evidence,prepared-started,engine.modelNanos,
                 SystemClock.elapsedRealtimeNanos()-inferred,0);
@@ -756,6 +1168,8 @@ final class SemanticSegmenter implements AutoCloseable {
         }
         int leafCount = octomapHandle == 0L ? 0 : NativeOctomap.nativeLeafCount(octomapHandle);
         int gridKnown = 0;
+        int measuredCells = 0;
+        float observedForwardMeters = Float.NaN;
         float groundHeight = Float.NaN;
         int groundClearedCells = 0;
         int groundSupportCells = 0;
@@ -791,9 +1205,18 @@ final class SemanticSegmenter implements AutoCloseable {
             float yaw = projectionPose == null ? 0f : projectionPose.egoRightAxisYawRadians();
             MapTransform.Grid grid = USE_SWINL
                     ? MapTransform.octree2localprmapSource(context,leaves,
-                        (float)framePose.x,(float)framePose.y,(float)framePose.z,locationX,locationY,yaw)
+                        (float)framePose.x,(float)framePose.y,(float)framePose.z,locationX,locationY,yaw,
+                        false, NavigationRecording.active(evidence.recordingSegment))
                     : MapTransform.octree2localprmapHeightEgo(context,leaves,locationX,locationY,locationZ,yaw,USE_PIDNET);
             gridKnown = grid.known;
+            if (grid.diagnosticCells != null) {
+                JSONObject metadata = NavigationRecording.evidence(evidence);
+                NavigationRecording.put(metadata, "capture_pose", NavigationRecording.pose(framePose));
+                NavigationRecording.put(metadata, "map_pose", NavigationRecording.pose(projectionPose));
+                NavigationRecording.gridStages(grid, evidence, metadata);
+            }
+            measuredCells = grid.measuredCells;
+            observedForwardMeters = grid.observedForwardMeters;
             displayCostGrid=grid.displayCost;
             groundHeight = grid.groundHeight;
             groundClearedCells = grid.groundClearedCells;
@@ -855,7 +1278,7 @@ final class SemanticSegmenter implements AutoCloseable {
             latestOctomap=new OctomapSnapshot(publishedLeaves,publishedStable,result);
         if(publishedLeaves!=null) {
             float[] recordedLeaves=publishedLeaves;
-            NavigationRecording.safe(() -> NavigationRecording.map(recordedLeaves,result,recordedCapturePose,octomapHandle));
+            NavigationRecording.safe(() -> NavigationRecording.map(recordedLeaves,result,recordedCapturePose));
             NavigationRecording.safe(() -> FullMapRecorder.record(octomapHandle,evidence));
         }
         if(USE_SWINL) latestInference=new InferenceTiming(evidence,prepared-started,inferred-prepared,
@@ -864,11 +1287,12 @@ final class SemanticSegmenter implements AutoCloseable {
                 +" map_queue_ms="+millis(mapStarted-decoded));
         NavigationAudit.log(String.format(Locale.US,
                 "FRAME_AUDIT generation=%d frame=%.6f pose=%.6f age_ms=%d queue_ms=%d model_ms=%d map_ms=%d "
-                        +"prep_ms=%d decode_ms=%d cloud_ms=%d pose_wait_ms=%d insert_ms=%d grid_ms=%d class=%s known=%d",
+                        +"prep_ms=%d decode_ms=%d cloud_ms=%d pose_wait_ms=%d insert_ms=%d grid_ms=%d class=%s known=%d measured=%d observed_forward_m=%.2f",
                 generation,frameTimestampSeconds,framePose.timestamp,evidence.ageMillis(SystemClock.elapsedRealtime()),
                 millis(started)-evidence.submittedElapsedMillis,millis(inferred-prepared),millis(gridBuilt-decoded),
                   millis(prepared-started),millis(decoded-inferred),millis(cloudBuilt-mapStarted),millis(poseReady-cloudBuilt),
-                millis(mapInserted-poseReady),millis(gridBuilt-mapInserted),result.label,result.costGridKnownCount));
+                millis(mapInserted-poseReady),millis(gridBuilt-mapInserted),result.label,result.costGridKnownCount,
+                measuredCells,observedForwardMeters));
         return result;
     }
 
@@ -1066,6 +1490,11 @@ final class SemanticSegmenter implements AutoCloseable {
     }
 
     private void closeMapResources() {
+        pendingPhoneCloud = null;
+        if (glassesMap != null) {
+            glassesMap.close();
+            glassesMap = null;
+        }
         long map = octomapHandle;
         octomapHandle = 0L;
         if (map != 0L) {
@@ -1089,11 +1518,15 @@ final class SemanticSegmenter implements AutoCloseable {
         GpuDelegate gpuDelegate = liteRtGpuDelegate;
         liteRtGpuDelegate = null;
         if (gpuDelegate != null) gpuDelegate.close();
-        SwinlNpuEngine currentSwinl = swinlEngine;
-        swinlEngine = null;
-        if (currentSwinl != null) currentSwinl.close();
+        closeSwinl();
         long currentNeuronHandle = neuronHandle;
         neuronHandle = 0L;
         if (currentNeuronHandle != 0L) NativeNeuronShim.nativeDestroy(currentNeuronHandle);
+    }
+
+    private void closeSwinl() {
+        SwinlNpuEngine current = swinlEngine;
+        swinlEngine = null;
+        if (current != null) current.close();
     }
 }

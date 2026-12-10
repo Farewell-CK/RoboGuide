@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -256,6 +257,25 @@ public class LocalPlannerStateTest {
         assertNull(history.at(13.0));
         history.clear();
         assertNull(history.at(11.0));
+    }
+
+    @Test
+    public void phoneMapCanWaitForTheSecondPoseAndInterpolateLikeTf() {
+        VinsPoseHistory history = new VinsPoseHistory(10.0, Double.POSITIVE_INFINITY);
+        history.add(poseAt(9.85, 0.0, 0.0));
+        assertNull(history.at(10.0));
+
+        history.add(poseAt(10.15, 0.3, 30.0));
+        VinsMono.Pose matched = history.at(10.0);
+        assertNotNull(matched);
+        assertEquals(0.15, matched.x, 1e-9);
+        assertEquals(15.0, Math.toDegrees(matched.egoRightAxisYawRadians()), 1e-5);
+
+        history.clear();
+        history.add(poseAt(10.30, 1.0, 0.0));
+        assertNull(history.at(10.0));
+        history.add(poseAt(20.40, 1.1, 0.0));
+        assertNull(history.at(10.30));
     }
 
     @Test
@@ -599,6 +619,64 @@ public class LocalPlannerStateTest {
         assertFalse(consumer.isAlive());
         assertNotNull(result.get());
         assertEquals(2, result.get().imu.size());
+    }
+
+    @Test
+    public void phoneTimestampRestartClearsImuButRetainsPendingCameraFrames() {
+        VinsInputBuffer buffer = new VinsInputBuffer();
+        buffer.addAccelerometer(1000.0, 0f, 0f, 9.8f);
+        buffer.addGyroscope(1050.0, 1f, 0f, 0f);
+        buffer.addAccelerometer(1100.0, 0f, 0f, 9.8f);
+        buffer.addGyroscope(1150.0, 1f, 0f, 0f);
+        buffer.addImage(75.0, new byte[3], 1, 1, 3, null);
+        buffer.addImage(125.0, new byte[3], 1, 1, 3, null);
+
+        buffer.clearImu();
+
+        assertTrue(buffer.hasImage());
+        VinsInputBuffer.ImageSample first = buffer.pollImage();
+        VinsInputBuffer.ImageSample second = buffer.pollImage();
+        assertEquals(0.075, first.timestampSeconds, 1e-9);
+        assertEquals(0.125, second.timestampSeconds, 1e-9);
+        assertFalse(buffer.hasImage());
+        assertNull(buffer.consumeMeasurementForFeature(first, 0.0));
+
+        buffer.addAccelerometer(0.0, 0f, 0f, 9.8f);
+        buffer.addGyroscope(50.0, 2f, 0f, 0f);
+        buffer.addAccelerometer(100.0, 0f, 0f, 9.8f);
+        buffer.addGyroscope(150.0, 3f, 0f, 0f);
+        buffer.addAccelerometer(200.0, 0f, 0f, 9.8f);
+        VinsInputBuffer.Measurement measurement = buffer.consumeMeasurementForFeature(first, 0.0);
+
+        assertNotNull(measurement);
+        assertEquals(2, measurement.imu.size());
+        assertEquals(2f, measurement.imu.get(0).gx, 0f);
+        assertEquals(3f, measurement.imu.get(1).gx, 0f);
+    }
+
+    @Test
+    public void phoneRestartWakesAnEstimatorWaitingForImu() throws Exception {
+        VinsInputBuffer buffer = new VinsInputBuffer();
+        VinsInputBuffer.ImageSample image = new VinsInputBuffer.ImageSample(
+                0.125, new byte[1], 1, 1, 1, null);
+        AtomicBoolean active = new AtomicBoolean(true);
+        AtomicReference<VinsInputBuffer.Measurement> result = new AtomicReference<>();
+        CountDownLatch waiting = new CountDownLatch(1);
+        Thread consumer = new Thread(() -> result.set(buffer.awaitMeasurementForFeature(image, 0.0,
+                () -> {
+                    waiting.countDown();
+                    return active.get();
+                }, true)));
+        consumer.setDaemon(true);
+        consumer.start();
+        assertTrue(waiting.await(1, TimeUnit.SECONDS));
+
+        active.set(false);
+        buffer.clearImu();
+
+        consumer.join(1000L);
+        assertFalse(consumer.isAlive());
+        assertNull(result.get());
     }
 
     @Test

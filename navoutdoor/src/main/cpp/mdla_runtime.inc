@@ -142,10 +142,12 @@ struct RuntimeOptions {
     std::string target;
     bool highPriority;
     bool measureTiming;
+    bool reusableExecution = false;
 };
 
 struct ModelHolder {
     bool ready = false;
+    bool executionReusable = false;
     ANeuralNetworksModel* model = nullptr;
     ANeuralNetworksCompilation* compilation = nullptr;
     ANeuralNetworksExecution* execution = nullptr;
@@ -373,34 +375,45 @@ SubgraphResult execute_subgraph(const Subgraph& sub, const ANeuralNetworksDevice
         if (compileOnly) return result;
         if (beforeCompute) beforeCompute();
         auto ioStart = std::chrono::steady_clock::now();
-        ok(ANeuralNetworksExecution_create(holder.compilation, &holder.execution), "execution create");
-        // Hardware duration queries are useful for offline audits but add driver
-        // bookkeeping to every one of the 79 executions. Production inference
-        // keeps wall-clock timing around the compute call and disables this.
-        int timingStatus = options.measureTiming
-                ? ANeuralNetworksExecution_setMeasureTiming(holder.execution, true)
-                : ANEURALNETWORKS_BAD_STATE;
-        for (uint32_t i = 0; i < sub.inputs.size(); i++) {
-            const ValueDesc& value = sub.values[sub.inputs[i]];
-            if (value.binding == 0xFFFFFFFFu) throw std::runtime_error("unbound subgraph input");
-            SharedBuffer& buffer = buffers[value.binding];
-            if (buffer.empty()) {
-                throw std::runtime_error("missing production input buffer");
+        int timingStatus = ANEURALNETWORKS_BAD_STATE;
+        if (!holder.execution) {
+            ok(ANeuralNetworksExecution_create(holder.compilation, &holder.execution), "execution create");
+            // Hardware duration queries are useful for offline audits but add driver
+            // bookkeeping to every one of the 79 executions. Production inference
+            // keeps wall-clock timing around the compute call and disables this.
+            timingStatus = options.measureTiming
+                    ? ANeuralNetworksExecution_setMeasureTiming(holder.execution, true)
+                    : ANEURALNETWORKS_BAD_STATE;
+            for (uint32_t i = 0; i < sub.inputs.size(); i++) {
+                const ValueDesc& value = sub.values[sub.inputs[i]];
+                if (value.binding == 0xFFFFFFFFu) throw std::runtime_error("unbound subgraph input");
+                SharedBuffer& buffer = buffers[value.binding];
+                if (buffer.empty()) {
+                    throw std::runtime_error("missing production input buffer");
+                }
+                if (buffer.size() != byte_size(value.type, value.dims))
+                    throw std::runtime_error("input buffer size mismatch");
+                ok(ANeuralNetworksExecution_setInputFromMemory(holder.execution, i, nullptr, buffer.memory, 0, buffer.size()),
+                   "set input");
             }
-            if (buffer.size() != byte_size(value.type, value.dims))
-                throw std::runtime_error("input buffer size mismatch");
-            ok(ANeuralNetworksExecution_setInputFromMemory(holder.execution, i, nullptr, buffer.memory, 0, buffer.size()),
-               "set input");
-        }
-        for (uint32_t i = 0; i < sub.outputs.size(); i++) {
-            const ValueDesc& value = sub.values[sub.outputs[i]];
-            if (value.binding == 0xFFFFFFFFu) throw std::runtime_error("unbound subgraph output");
-            SharedBuffer& buffer = buffers[value.binding];
-            if (buffer.empty()) buffer.resize(byte_size(value.type, value.dims));
-            if (buffer.size() != byte_size(value.type, value.dims))
-                throw std::runtime_error("output buffer size mismatch");
-            ok(ANeuralNetworksExecution_setOutputFromMemory(holder.execution, i, nullptr, buffer.memory, 0, buffer.size()),
-               "set output");
+            for (uint32_t i = 0; i < sub.outputs.size(); i++) {
+                const ValueDesc& value = sub.values[sub.outputs[i]];
+                if (value.binding == 0xFFFFFFFFu) throw std::runtime_error("unbound subgraph output");
+                SharedBuffer& buffer = buffers[value.binding];
+                if (buffer.empty()) buffer.resize(byte_size(value.type, value.dims));
+                if (buffer.size() != byte_size(value.type, value.dims))
+                    throw std::runtime_error("output buffer size mismatch");
+                ok(ANeuralNetworksExecution_setOutputFromMemory(holder.execution, i, nullptr, buffer.memory, 0, buffer.size()),
+                   "set output");
+            }
+            // Metric3D owns stable shared-memory bindings for the lifetime of every subgraph.
+            if (options.reusableExecution) {
+                using SetReusable = int (*)(ANeuralNetworksExecution*, bool);
+                static const auto setReusable = reinterpret_cast<SetReusable>(
+                        dlsym(RTLD_DEFAULT, "ANeuralNetworksExecution_setReusable"));
+                holder.executionReusable = setReusable &&
+                        setReusable(holder.execution, true) == ANEURALNETWORKS_NO_ERROR;
+            }
         }
         auto computeStart = std::chrono::steady_clock::now();
         result.ioMs = std::chrono::duration<double, std::milli>(computeStart - ioStart).count();
@@ -419,8 +432,10 @@ SubgraphResult execute_subgraph(const Subgraph& sub, const ANeuralNetworksDevice
             if (ANeuralNetworksExecution_getDuration(holder.execution, ANEURALNETWORKS_DURATION_IN_DRIVER, &duration) == 0 && duration != UINT64_MAX)
                 result.driverMs = duration / 1000000.0;
         }
-        ANeuralNetworksExecution_free(holder.execution);
-        holder.execution = nullptr;
+        if (!holder.executionReusable) {
+            ANeuralNetworksExecution_free(holder.execution);
+            holder.execution = nullptr;
+        }
         return result;
     } catch (const std::exception& error) {
         result.ok = false;
