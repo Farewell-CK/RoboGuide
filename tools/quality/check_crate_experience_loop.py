@@ -14,7 +14,7 @@ import urllib.request
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import check_embodied_memory_loop as gate
 from mission.approval import ApprovalPolicy
@@ -29,7 +29,8 @@ from mission.grounding_context import GroundingContextSnapshot
 from mission.grounding_reader import HttpMissionGroundingReader, UrllibGroundingJsonTransport
 from mission.intent import GroundedIntent
 from mission.memory_briefing import build_memory_briefing
-from mission.models import JSONObject, MissionPlan
+from mission.models import MissionPlan
+from mission.passage_planning import PassageTask, select_passage_route
 from mission.request_engine import MissionRequestEngine
 from mission.request_record import MissionRequestLifecycle
 from mission.request_store import MissionRequestStore
@@ -43,11 +44,12 @@ INSTRUCTION = "Deliver the crate to the loading area on the first trip."
 
 
 class CarrierPlanner(gate._DeterministicPlanner):
-    """Select the shortest eligible route using the same verified briefing as the live planner."""
+    """Select the shortest eligible route from this trip and its full verified snapshot."""
 
-    def __init__(self, carrier: str) -> None:
+    def __init__(self, carrier: str, *, cargo_loaded: bool | None) -> None:
         """Bind the deployment-assigned carrier for this shift."""
         self.carrier = carrier
+        self.task = PassageTask("object.relocate@v1", "wheeled", cargo_loaded)
 
     def plan(
         self,
@@ -56,26 +58,10 @@ class CarrierPlanner(gate._DeterministicPlanner):
         capability_catalog: CanonicalCapabilityCatalog,
         grounding_context: GroundingContextSnapshot | None = None,
     ) -> MissionPlan:
-        """Apply verified payload conditions to actual topology route lengths."""
-        assert grounding_context is not None and grounding_context.scene_topology is not None
-        failures = build_memory_briefing(grounding_context).failure_summaries
-        blocked = {
-            row["passage_id"]
-            for row in failures.values()
-            if isinstance(row, dict)
-            and row.get("superseded") is False
-            and row.get("robot_kind") == "wheeled"
-            and row.get("operation_contract") == "object.relocate@v1"
-            and isinstance(row.get("conditions"), dict)
-            and cast(JSONObject, row["conditions"]).get("cargo_loaded") is True
-        }
-        route = min(
-            (
-                r
-                for r in grounding_context.scene_topology.routes
-                if blocked.isdisjoint(r.via_passages)
-            ),
-            key=lambda r: r.distance_m,
+        """Use the full snapshot and this trip's load when selecting the first traversal."""
+        assert grounding_context is not None
+        route = select_passage_route(
+            grounding_context, self.task, origin="pickup", destination="loading"
         )
         return gate._single_task_plan(
             mission_id,
@@ -85,6 +71,69 @@ class CarrierPlanner(gate._DeterministicPlanner):
             {"route_id": route.via_passages[0]},
             resource_class=f"{self.carrier}.slots/v1",
         )
+
+
+def observe_load(configuration: str) -> bool:
+    """Measure the weld in the same initial MJCF configuration used by the trip worker."""
+    raw = subprocess.check_output(
+        ["uv", "run", "--script", str(ASSETS / "simulate.py"), "--observe-load", configuration],
+        text=True,
+        timeout=30,
+    )
+    observed = json.loads(raw)["cargo_loaded"]
+    if not isinstance(observed, bool) or observed != (configuration == "loaded"):
+        raise RuntimeError("unexpected initial MuJoCo weld state")
+    return observed
+
+
+def compare_loads(
+    root: Path,
+    reader: HttpMissionGroundingReader,
+    catalog: CanonicalCapabilityCatalog,
+    controller: HttpMissionController,
+    digest: str,
+) -> list[dict[str, Any]]:
+    """Hold three drafts against the same A-carrier Artifact before any clearance."""
+    probes = []
+    for label, expected in (("loaded", "far_door"), ("empty", "near_door"), ("unknown", None)):
+        loaded = None if label == "unknown" else observe_load(label)
+        planner = CarrierPlanner("carrier-b", cargo_loaded=loaded)
+        engine = MissionRequestEngine(
+            approval_policy=ApprovalPolicy(rules=()),
+            store=MissionRequestStore(root / f"probe-{label}.sqlite"),
+            interpreter=planner,
+            planner=planner,
+            controller=controller,
+            capability_catalog=catalog,
+            grounding_reader=reader,
+        )
+        record = engine.create(INSTRUCTION, submission_mode="draft_only")
+        assert record.grounding_context is not None
+        (memory,) = record.grounding_context.memory_evidence
+        assert memory.artifact and memory.artifact["content_digest"] == digest
+        assert memory.content is not None and record.submission_evidence is None
+        route = None
+        if expected is None:
+            assert record.lifecycle is MissionRequestLifecycle.BLOCKED and record.plan is None
+            assert record.issues == ("passage_conditions_unknown",)
+        else:
+            assert record.lifecycle is MissionRequestLifecycle.AWAITING_EXECUTION
+            assert record.plan is not None
+            route = gate._plan_operations_and_params(record.plan)[0][1]["route_id"]
+            assert route == expected
+        probes.append(
+            dict(
+                load=label,
+                cargo_loaded=loaded,
+                source_digest=digest,
+                applicability=planner.task.matches(memory.content).value,
+                draft_route=route,
+                lifecycle=record.lifecycle.value,
+                issues=record.issues,
+                request_id=record.request_id,
+            )
+        )
+    return probes
 
 
 class TraceTransport(UrllibGroundingJsonTransport):
@@ -337,18 +386,27 @@ def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[st
             )
             cap["operations"][-1]["description"] += f" Assigned carrier for this shift: {carrier}."
             cap_path.write_text(json.dumps(cap))
+            capabilities = CanonicalCapabilityCatalog.from_json(cap)
+            controller = HttpMissionController(ctrl, timeout_seconds=10)
+            load_controls = []
+            if n == 2 and args.mode == "deterministic":
+                count = len(executions)
+                load_controls = compare_loads(root, reader, capabilities, controller, source_digest)
+                assert len(executions) == count
+            loaded = observe_load("loaded")
+            planner = CarrierPlanner(carrier, cargo_loaded=loaded)
             ports = (
                 gate._build_live_llm_ports(cap_path, args.live_config)
                 if args.mode == "live"
-                else (CarrierPlanner(carrier), CarrierPlanner(carrier), None, None)
+                else (planner, planner, None, None)
             )
             engine = MissionRequestEngine(
                 approval_policy=ApprovalPolicy(rules=()),
                 store=MissionRequestStore(root / f"s{n}.sqlite"),
                 interpreter=ports[0],
                 planner=ports[1],
-                controller=HttpMissionController(ctrl, timeout_seconds=10),
-                capability_catalog=CanonicalCapabilityCatalog.from_json(cap),
+                controller=controller,
+                capability_catalog=capabilities,
                 reviewer=ports[2],
                 repairer=ports[3],
                 max_repair_attempts=2 if args.mode == "live" else 0,
@@ -466,6 +524,8 @@ def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[st
                         3: "S3_carrier_b_near_door_recovered",
                         4: "S4_carrier_b_isolates_foreign_and_unauthorized",
                     }[n],
+                    cargo_loaded=loaded,
+                    load_controls=load_controls,
                     first_execute_route=event["route"],
                     delivered=delivered,
                     mission_id=record.mission_id,

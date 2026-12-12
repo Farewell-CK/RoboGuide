@@ -20,6 +20,7 @@ from typing import Any, Protocol, cast
 
 from mission.embodied_evidence import (
     EMBODIED_MEMORY_CONTENT_SCHEMAS,
+    FAILURE_EPISODE_SCHEMA,
     FAILURE_EPISODE_V2_SCHEMA,
     MAX_EMBODIED_MEMORY_BYTES,
     MAX_SCENE_TOPOLOGY_BYTES,
@@ -46,6 +47,7 @@ from mission.grounding_context import (
 )
 from mission.models import JSONObject, JSONValue
 from mission.origin_evidence import MAX_ORIGIN_BYTES, ORIGIN_SCHEMA, canonical_origin
+from mission.passage_planning import PASSAGE_COVERAGE_GAPS
 from mission.planning_world_evidence import (
     AuthoritativePlanningWorldEvidence,
     PlanningWorldEvidenceError,
@@ -348,7 +350,10 @@ class HttpMissionGroundingReader:
         """Capture independent State and Memory reads while retaining partial-failure gaps."""
         started = time.perf_counter_ns()
         metrics = GroundingCaptureMetrics(request_id=request_id)
-        gaps = _GroundingGapCollector(self._max_gaps)
+        gaps = _GroundingGapCollector(
+            self._max_gaps,
+            prioritize_coverage=FAILURE_EPISODE_V2_SCHEMA in self._admitted_memory_content_schemas,
+        )
         scene_topology = self._read_scene_topology(gaps)
         state, state_read_clock = self._read_state(gaps, metrics)
         memory_started = time.perf_counter_ns()
@@ -504,6 +509,7 @@ class HttpMissionGroundingReader:
         gaps: _GroundingGapCollector,
         metrics: GroundingCaptureMetrics,
         topology: SceneTopologyEvidence | None,
+        timeout_seconds: float,
     ) -> MemoryGroundingEvidence | None:
         """Read admitted JSON content bytes, verify SHA-256, and retain metadata on failure."""
         if item.payload_schema not in self._admitted_memory_content_schemas:
@@ -537,7 +543,7 @@ class HttpMissionGroundingReader:
             metrics.body_requests += 1
             try:
                 raw = self._content_transport.get_bytes(
-                    self._artifact_endpoint + "/v1/artifacts/" + digest[7:], self._timeout_seconds
+                    self._artifact_endpoint + "/v1/artifacts/" + digest[7:], timeout_seconds
                 )
                 metrics.body_bytes += len(raw)
             finally:
@@ -682,21 +688,58 @@ class HttpMissionGroundingReader:
             )
         else:
             evidence.sort(key=lambda item: item.evidence_id)
-        if len(evidence) > self._max_memory_evidence:
-            evidence = evidence[: self._max_memory_evidence]
+        # Scene and world are only available after verifying the body. Permit bounded
+        # replacement reads for excluded scoped candidates without expanding the snapshot.
+        scoped = FAILURE_EPISODE_V2_SCHEMA in self._admitted_memory_content_schemas
+        extra = min(32, self._max_memory_evidence) if scoped else 0
+        deadline = time.monotonic() + self._timeout_seconds
+        retained: list[MemoryGroundingEvidence] = []
+        deferred: list[MemoryGroundingEvidence] = []
+        examined = 0
+        for item in evidence:
+            if len(retained) == self._max_memory_evidence:
+                break
+            timeout = self._timeout_seconds
+            if examined >= self._max_memory_evidence:
+                timeout = deadline - time.monotonic()
+                if examined >= self._max_memory_evidence + extra or timeout <= 0:
+                    break
+                if item.payload_schema not in self._admitted_memory_content_schemas:
+                    break
+            examined += 1
+            result = self._read_memory_content(item, gaps, metrics, scene_topology, timeout)
+            if result is None:
+                continue
+            if scoped and result.content_status is MemoryContentStatus.METADATA_ONLY:
+                deferred.append(result)
+            else:
+                retained.append(result)
+        available = self._max_memory_evidence - len(retained)
+        retained.extend(deferred[:available])
+        remaining = evidence[examined:]
+        if remaining or len(deferred) > available:
             gaps.add(
                 "memory_results_truncated",
                 "memory-catalog",
                 f"retained at most {self._max_memory_evidence} Global Memory manifests",
             )
-        resolved = [
-            result
-            for item in evidence
-            if (result := self._read_memory_content(item, gaps, metrics, scene_topology))
-            is not None
-        ]
-        resolved.sort(key=lambda item: item.evidence_id)
-        return tuple(resolved)
+        if scoped and (
+            any(
+                row.payload_schema in {FAILURE_EPISODE_SCHEMA, FAILURE_EPISODE_V2_SCHEMA}
+                and row.payload_schema in self._admitted_memory_content_schemas
+                for row in remaining
+            )
+            or (self._memory_query_limit is not None and len(manifests) >= self._memory_query_limit)
+        ):
+            gaps.add(
+                "memory_coverage_incomplete",
+                "memory-catalog",
+                "scoped failure coverage limited by the catalog or verification budget",
+            )
+        # Preserve relevance order here for the byte budget. Snapshot.create canonicalizes IDs.
+        if not scoped:
+            retained.sort(key=lambda item: item.evidence_id)
+        return tuple(retained)
 
     def _get_json(self, url: str, metrics: GroundingCaptureMetrics | None = None) -> JSONObject:
         """Retry only transient acquisition failures before preserving one final source gap."""
@@ -779,15 +822,22 @@ class HttpMissionGroundingReader:
 class _GroundingGapCollector:
     """Bound retained diagnostics while counting evidence that was deliberately omitted."""
 
-    def __init__(self, maximum: int) -> None:
+    def __init__(self, maximum: int, *, prioritize_coverage: bool) -> None:
         """Initialize one capture-local collector with a strictly positive result bound."""
         self._maximum = maximum
+        self._prioritize_coverage = prioritize_coverage
         self._gaps: list[GroundingGap] = []
         self._omitted = 0
 
     def add(self, code: str, source: str, detail: str) -> None:
         """Retain one bounded diagnostic or count it when the configured limit is full."""
         gap = GroundingGap(code, source, _bounded_gap_detail(detail))
+        if self._prioritize_coverage and code in PASSAGE_COVERAGE_GAPS:
+            self._gaps.insert(0, gap)
+            if len(self._gaps) > self._maximum:
+                self._gaps.pop()
+                self._omitted += 1
+            return
         if len(self._gaps) < self._maximum:
             self._gaps.append(gap)
         else:
@@ -803,6 +853,8 @@ class _GroundingGapCollector:
             f"omitted {self._omitted + 1} additional grounding diagnostics",
         )
         if self._maximum == 1:
+            if self._prioritize_coverage and self._gaps[0].code in PASSAGE_COVERAGE_GAPS:
+                return (self._gaps[0],)
             return (summary,)
         return (*self._gaps[: self._maximum - 1], summary)
 

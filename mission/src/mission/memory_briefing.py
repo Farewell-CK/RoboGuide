@@ -11,7 +11,6 @@ from mission.embodied_evidence import (
     FAILURE_EPISODE_SCHEMA,
     FAILURE_EPISODE_V2_SCHEMA,
     OBJECT_SIGHTING_SCHEMA,
-    PASSAGE_CLEARANCE_REASONS,
     PASSAGE_STATE_SCHEMA,
 )
 from mission.grounding_context import (
@@ -23,6 +22,7 @@ from mission.grounding_context import (
     fresh_passage_statuses,
 )
 from mission.models import JSONObject, JSONValue
+from mission.passage_planning import clears_failure, passage_sample_order
 
 DEFAULT_MAX_BRIEFING_CHARS = 6000
 
@@ -156,7 +156,7 @@ def build_memory_briefing(
         for pid in sorted(known_passages):
             recs = sorted(
                 by_passage.get(pid, []),
-                key=lambda item: item.received_at_ms - _passage_age_at_publication(item),
+                key=passage_sample_order,
                 reverse=True,
             )
             hist_pairs = hist_by_passage.get(pid, [])
@@ -300,21 +300,8 @@ def build_memory_briefing(
             conditions = mem.content.get("applicable_conditions", {})
             recovery = open_reports.get(psg_opt) if isinstance(psg_opt, str) else None
             superseded_by = None
-            if recovery and mem.artifact:
-                state_ref, state_value = recovery
-                # The observation cites the immutable prior. This proves causal order even
-                # when the publisher, Controller and Mission clocks have different epochs.
-                cites_prior = state_value.get("artifact_digest") == mem.artifact.get(
-                    "content_digest"
-                )
-                clears = state_value.get("reason") in PASSAGE_CLEARANCE_REASONS
-                if cites_prior and (
-                    fcat == "passage_blocked"
-                    and not conditions
-                    or fcat in {"access_refused", "payload_constraint", "passage_blocked"}
-                    and clears
-                ):
-                    superseded_by = state_ref
+            if recovery and clears_failure(mem, recovery[1]):
+                superseded_by = recovery[0]
             failure_summaries[m_ref] = {
                 "category": fcat,
                 "operation_contract": mem.content["operation_contract"],

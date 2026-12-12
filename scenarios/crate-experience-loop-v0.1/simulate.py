@@ -5,17 +5,29 @@
 
 import json
 import math
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 import mujoco
 
 
-def simulate(attempt: str, passage: str, restricted: bool) -> dict:
-    """Move to the selected apron and measure refusal or released crate settlement."""
+def initial_state(empty: bool = False) -> tuple[mujoco.MjModel, mujoco.MjData]:
+    """Initialize the warehouse, optionally leaving the load detached for a planning probe."""
     model = mujoco.MjModel.from_xml_path(str(Path(__file__).with_name("warehouse.xml")))
     data = mujoco.MjData(model)
+    if empty:
+        data.eq_active[model.equality("load").id] = False
+        data.qpos[2:5] = [-1, 0, 0.1]
+    mujoco.mj_forward(model, data)
+    return model, data
+
+
+def simulate(attempt: str, passage: str, restricted: bool) -> dict:
+    """Move to the selected apron and measure refusal or released crate settlement."""
+    model, data = initial_state()
+    if not data.eq_active[model.equality("load").id]:
+        raise RuntimeError("crate is detached at dispatch")
     if passage not in {"near_door", "far_door"}:
         raise ValueError("unknown door")
     lane = model.site(passage).pos[1]
@@ -68,4 +80,8 @@ def simulate(attempt: str, passage: str, restricted: bool) -> dict:
 
 
 if __name__ == "__main__":
-    print(json.dumps(simulate(sys.argv[1], sys.argv[2], sys.argv[3] == "restricted")))
+    if sys.argv[1] == "--observe-load":
+        model, data = initial_state(empty=sys.argv[2] == "empty")
+        print(json.dumps({"cargo_loaded": bool(data.eq_active[model.equality("load").id])}))
+    else:
+        print(json.dumps(simulate(sys.argv[1], sys.argv[2], sys.argv[3] == "restricted")))

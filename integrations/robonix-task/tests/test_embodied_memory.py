@@ -257,6 +257,64 @@ class EmbodiedMemoryStoreTests(unittest.TestCase):
 class ConditionalFailureTests(unittest.TestCase):
     """Exercise terminal-only distillation and stable bindings over restart."""
 
+    def test_capacity_preserves_failed_terminal_and_original_binding(self) -> None:
+        """A full store cannot erase the executor terminal or accept a conflicting replay."""
+        from robonix_task.embodied_memory import SCOPED_FAILURE_PROVIDER_ID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = EmbodiedMemoryStore(Path(tmp), "a", max_records=1)
+            try:
+
+                def settle(attempt: str, task: str) -> dict:
+                    """Send a real structured refusal through the normal settlement entry."""
+                    request = dict(
+                        attempt_id=attempt,
+                        invocation=dict(
+                            mission_id="m",
+                            task_id=task,
+                            operation="object.relocate@v1",
+                            parameters={"route_id": "near_door"},
+                        ),
+                    )
+                    terminal = dict(
+                        state="FAILED",
+                        handle=attempt,
+                        detail="loaded refusal",
+                        refusal_receipt=dict(
+                            attempt_id=attempt,
+                            door_id="near_door",
+                            refusal="LOADED_CRATE_REFUSED",
+                            crate_welded=True,
+                            stop_span_seconds=4,
+                            stop_displacement_m=0,
+                            robot_speed_mps=0,
+                            unix_ns=123000000,
+                        ),
+                    )
+                    return store.settle_delivery_workflow(
+                        request,
+                        terminal,
+                        scene_id="warehouse",
+                        world_digest="sha256:" + "0" * 64,
+                        robot_kind="wheeled",
+                        region_id="pickup",
+                    )
+
+                first = settle("first", "t1")
+                second = settle("second", "t2")
+                self.assertEqual(second["state"], "FAILED")
+                self.assertEqual(second["handle"], "second")
+                self.assertEqual(second["detail"], "loaded refusal")
+                self.assertEqual(second["memory_status"], "capacity_exhausted")
+                self.assertEqual(second["refusal_receipt"]["attempt_id"], "second")
+                self.assertEqual(settle("first", "t1")["refusal_receipt"], first["refusal_receipt"])
+                with self.assertRaises(Conflict):
+                    settle("first", "t2")
+                self.assertEqual(len(store.discover(SCOPED_FAILURE_PROVIDER_ID)["manifests"]), 1)
+                self.assertFalse((store.root / "record-second.json").exists())
+            finally:
+                store.close()
+
     def test_distillation_and_cold_replay(self) -> None:
         """Only a matched measured terminal refusal creates one durable failure episode."""
         from robonix_task.embodied_memory import SCOPED_FAILURE_PROVIDER_ID

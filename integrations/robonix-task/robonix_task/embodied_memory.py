@@ -32,6 +32,10 @@ OWNER_ID = "robot-observer"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
+class MemoryCapacityExceeded(Conflict):
+    """Signal exhaustion of the local immutable receipt budget."""
+
+
 class UnqualifiedRefusal(ValueError):
     """The bound physical report supplies insufficient evidence for a failure prior."""
 
@@ -275,7 +279,7 @@ class EmbodiedMemoryStore:
                 raise Conflict("attempt_id already bound to a different embodied record")
             return {"handle": handle, "state": "SUCCEEDED", "detail": "idempotent replay"}
         if len(list(self.root.glob("record-*.json"))) >= self.max_records:
-            raise Conflict("embodied memory record capacity exhausted")
+            raise MemoryCapacityExceeded("embodied memory record capacity exhausted")
         raw = canonical(content).encode("utf-8")
         digest = "sha256:" + hashlib.sha256(raw).hexdigest()
         manifest: dict[str, Any] = {
@@ -753,6 +757,8 @@ class EmbodiedMemoryStore:
                     robot_kind=robot_kind,
                     region_id=region_id,
                 )
+            except MemoryCapacityExceeded:
+                return {**terminal, "memory_status": "capacity_exhausted"}
             except UnqualifiedRefusal:
                 # The local terminal and the eligibility of its Memory prior are independent.
                 return terminal
