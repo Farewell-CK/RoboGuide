@@ -1,0 +1,177 @@
+"""Select route candidates using verified evidence before rendering bounded briefings."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import cast
+
+from mission.embodied_evidence import (
+    FAILURE_EPISODE_SCHEMA,
+    FAILURE_EPISODE_V2_SCHEMA,
+    PASSAGE_CLEARANCE_REASONS,
+    PASSAGE_STATE_SCHEMA,
+    SceneRouteOption,
+)
+from mission.grounding_context import (
+    GroundingContextSnapshot,
+    GroundingFreshness,
+    MemoryContentStatus,
+    MemoryGroundingEvidence,
+    StateGroundingEvidence,
+    fresh_passage_statuses,
+)
+from mission.models import JSONObject
+
+PASSAGE_COVERAGE_GAPS = frozenset(
+    {
+        "memory_coverage_incomplete",
+        "grounding_snapshot_truncated",
+        "state_results_truncated",
+        "state_unavailable",
+        "memory_unavailable",
+        "state_record_rejected",
+        "memory_content_rejected",
+        "memory_manifest_rejected",
+    }
+)
+
+
+class PassagePlanningBlocked(Exception):
+    """The current evidence cannot support a route draft for this task."""
+
+
+class Applicability(StrEnum):
+    """Relation between an observed prior and this trip's confirmed conditions."""
+
+    MATCH = "match"
+    MISMATCH = "mismatch"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class PassageTask:
+    """Operation and carrier facts supplied by the caller for this traversal."""
+
+    operation_contract: str
+    robot_kind: str
+    cargo_loaded: bool | None
+
+    def matches(self, failure: JSONObject) -> Applicability:
+        """Keep refusal codes as historical evidence and compare only actual task conditions."""
+        if (
+            failure["operation_contract"] != self.operation_contract
+            or failure["robot_kind"] != self.robot_kind
+        ):
+            return Applicability.MISMATCH
+        conditions = failure.get("applicable_conditions", {})
+        if not isinstance(conditions, dict):
+            return Applicability.UNKNOWN
+        if "cargo_loaded" in conditions:
+            required = conditions["cargo_loaded"]
+            if type(required) is not bool or type(self.cargo_loaded) is not bool:
+                return Applicability.UNKNOWN
+            if required != self.cargo_loaded:
+                return Applicability.MISMATCH
+        if conditions.keys() - {"refusal_code", "cargo_loaded"}:
+            return Applicability.UNKNOWN
+        return Applicability.MATCH
+
+
+def passage_sample_order(item: StateGroundingEvidence) -> int:
+    """Order a channel sample by Controller receipt discounted by its native age."""
+    return item.received_at_ms - cast(int, cast(JSONObject, item.value)["sample_age_ms"])
+
+
+def clears_failure(memory: MemoryGroundingEvidence, observation: JSONObject) -> bool:
+    """Require a causal reference to this exact prior and clearance for restricted traffic."""
+    artifact = memory.artifact
+    failure = memory.content
+    if not artifact or not failure or not artifact.get("content_digest"):
+        return False
+    if (
+        observation.get("status") != "open"
+        or observation.get("passage_id") != failure.get("passage_id")
+        or observation.get("artifact_digest") != artifact["content_digest"]
+    ):
+        return False
+    conditions = failure.get("applicable_conditions", {})
+    if not isinstance(conditions, dict) or conditions.keys() - {"refusal_code", "cargo_loaded"}:
+        return False
+    if "cargo_loaded" in conditions and type(conditions["cargo_loaded"]) is not bool:
+        return False
+    category = failure["failure_category"]
+    if category == "passage_blocked" and not failure.get("applicable_conditions"):
+        return True
+    return (
+        category in {"access_refused", "payload_constraint", "passage_blocked"}
+        and observation.get("reason") in PASSAGE_CLEARANCE_REASONS
+    )
+
+
+def select_passage_route(
+    snapshot: GroundingContextSnapshot,
+    task: PassageTask,
+    *,
+    origin: str,
+    destination: str,
+) -> SceneRouteOption:
+    """Choose the shortest eligible route for this endpoint pair, or hold without dispatch."""
+    topology = snapshot.scene_topology
+    if topology is None:
+        raise PassagePlanningBlocked("passage_topology_unavailable")
+    if any(gap.code in PASSAGE_COVERAGE_GAPS for gap in snapshot.gaps):
+        raise PassagePlanningBlocked("passage_evidence_incomplete")
+    statuses = fresh_passage_statuses(snapshot.state_evidence)
+    blocked = {pid for pid, values in statuses.items() if values != {"open"}}
+    openings: dict[str, StateGroundingEvidence] = {}
+    for state in snapshot.state_evidence:
+        if (
+            state.payload_schema == PASSAGE_STATE_SCHEMA
+            and state.freshness is GroundingFreshness.FRESH
+            and statuses.get(state.object_id) == {"open"}
+        ):
+            previous = openings.get(state.object_id)
+            if previous is None or passage_sample_order(state) > passage_sample_order(previous):
+                openings[state.object_id] = state
+    uncertain: set[str] = set()
+    for memory in snapshot.memory_evidence:
+        if (
+            memory.content_status is not MemoryContentStatus.VERIFIED_CONTENT
+            or memory.payload_schema not in {FAILURE_EPISODE_SCHEMA, FAILURE_EPISODE_V2_SCHEMA}
+        ):
+            continue
+        failure = memory.content
+        if not failure or failure.get("failure_category") not in {
+            "access_refused",
+            "payload_constraint",
+            "passage_blocked",
+            "clearance_insufficient",
+        }:
+            continue
+        pid = failure.get("passage_id")
+        if not isinstance(pid, str) or pid in blocked:
+            continue
+        match = task.matches(failure)
+        opening = openings.get(pid)
+        if match is Applicability.MISMATCH or (
+            opening is not None and clears_failure(memory, cast(JSONObject, opening.value))
+        ):
+            continue
+        if match is Applicability.UNKNOWN:
+            uncertain.add(pid)
+        else:
+            blocked.add(pid)
+    candidates = [
+        route
+        for route in topology.routes
+        if route.from_region == origin
+        and route.to_region == destination
+        and blocked.isdisjoint(route.via_passages)
+    ]
+    if not candidates:
+        raise PassagePlanningBlocked("no_eligible_passage_route")
+    best = min(candidates, key=lambda route: (route.distance_m, route.route_id))
+    if not uncertain.isdisjoint(best.via_passages):
+        raise PassagePlanningBlocked("passage_conditions_unknown")
+    return best

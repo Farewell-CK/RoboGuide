@@ -37,6 +37,7 @@ from mission.grounding_context import (
 from mission.grounding_reader import EmptyMissionGroundingReader, MissionGroundingReader
 from mission.intent import GroundedIntent
 from mission.models import JSONObject, MissionPlan
+from mission.passage_planning import PassagePlanningBlocked
 from mission.planners import MissionPlanner
 from mission.planning_profile import DeploymentPlanningProfile
 from mission.posture_verifier import PostureGoalVerifier
@@ -763,6 +764,7 @@ class MissionRequestEngine:
     def _process_traced(self, record: MissionRequestRecord) -> MissionRequestRecord:
         """Interpret and plan until clarification, approval, or submission is required."""
         stage = "grounding"
+        refresh = record.lifecycle is MissionRequestLifecycle.BLOCKED and record.plan is None
         try:
             record = self._update(
                 record,
@@ -778,7 +780,7 @@ class MissionRequestEngine:
                 recovery_evidence=None,
             )
             grounding_context = record.grounding_context
-            if grounding_context is None:
+            if grounding_context is None or refresh:
                 grounding_context = self._grounding_reader.capture(
                     record.request_id, record.dialogue, self._clock()
                 )
@@ -810,6 +812,15 @@ class MissionRequestEngine:
             latest = getattr(error, "record", None)
             if isinstance(latest, MissionRequestRecord):
                 record = latest
+            if stage == "planner" and isinstance(error, PassagePlanningBlocked):
+                return self._update(
+                    record,
+                    lifecycle=MissionRequestLifecycle.BLOCKED,
+                    plan=None,
+                    draft_digest=None,
+                    approval_required=False,
+                    issues=(str(error),),
+                )
             return self._update(
                 record,
                 lifecycle=MissionRequestLifecycle.FAILED,
