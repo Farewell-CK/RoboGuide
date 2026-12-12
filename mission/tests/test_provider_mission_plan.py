@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from mission.contract_values import JSONObject, JSONValue, MissionPlanError
 from mission.models import MissionPlan
 from mission.provider_mission_plan import (
@@ -132,6 +133,24 @@ def _audit_optional_properties(
 
     canonical_properties = canonical.get("properties")
     provider_properties = provider.get("properties")
+    provider_required = provider.get("required")
+    branches = provider.get("anyOf")
+    if isinstance(canonical_properties, dict) and isinstance(branches, list):
+        # Each dependent property must admit omission in at least one complete branch.
+        assert branches
+        alternatives: list[JSONObject] = []
+        for branch in branches:
+            assert isinstance(branch, dict)
+            alternatives.append(branch)
+            properties = cast(JSONObject, branch["properties"])
+            assert set(properties) == set(canonical_properties)
+            assert branch["required"] == list(properties)
+            assert branch["additionalProperties"] is False
+        provider_required = alternatives[0]["required"]
+        provider_properties = {
+            key: {"anyOf": [cast(JSONObject, branch["properties"])[key] for branch in alternatives]}
+            for key in canonical_properties
+        }
     if isinstance(canonical_properties, dict) and isinstance(provider_properties, dict):
         canonical_required_value = canonical.get("required", [])
         canonical_required = (
@@ -139,7 +158,6 @@ def _audit_optional_properties(
             if isinstance(canonical_required_value, list)
             else set()
         )
-        provider_required = provider.get("required")
         assert isinstance(provider_required, list)
         assert set(provider_required) == set(provider_properties)
         for name, canonical_property in canonical_properties.items():
@@ -490,6 +508,54 @@ def test_compact_planner_output_does_not_mask_invalid_drafts(problem: str) -> No
         MissionPlan.from_json(normalized)
 
 
+def test_compact_planner_restricts_relation_references_and_shared_view_bindings() -> None:
+    """Compact output still ties reference and export metadata to their discriminators."""
+    canonical, _, _, _ = _compact_fixture()
+    schema = build_mission_plan_provider_schema(
+        canonical,
+        mission_id="mission-one",
+        profile=HOST_OBJECTIVE_PROFILE,
+        compact_planner_output=True,
+    )
+    validator = Draft202012Validator(schema)
+    relations = validator.evolve(schema={"$ref": "#/$defs/relation"})
+    active = {
+        "id": "link",
+        "kind": "requires-active",
+        "source": {"task_id": "first", "role_id": "observer"},
+        "target": {"task_id": "second", "role_id": "worker"},
+        "state_key": None,
+        "frame_id": None,
+        "requirement": None,
+        "policy_id": None,
+        "reference": None,
+    }
+    reference = {"map_id": "map", "revision_id": "r1", "frame_id": "frame"}
+    spatial = dict(active, kind="shared-spatial-reference", reference=reference)
+    relations.validate(active)
+    relations.validate(spatial)
+    assert not relations.is_valid(dict(active, reference=reference))
+    assert not relations.is_valid(dict(spatial, reference=None))
+
+    bindings = validator.evolve(schema={"$ref": "#/$defs/shared_view/properties/bindings/items"})
+    execution = {
+        "context_role_id": "observer",
+        "field": "execution",
+        "state_export_id": None,
+        "payload_schema": None,
+    }
+    bindings.validate(execution)
+    for field in ("pose", "velocity"):
+        exported = dict(
+            execution, field=field, state_export_id="observer", payload_schema="state/v1"
+        )
+        bindings.validate(exported)
+        for key in ("state_export_id", "payload_schema"):
+            assert not bindings.is_valid({**execution, key: exported[key]})
+            for invalid in (None, "", "   "):
+                assert not bindings.is_valid({**exported, key: invalid})
+
+
 def test_compact_planner_schema_uses_static_closed_variants() -> None:
     """Static compact schemas preserve cache identity and the full reference schema."""
     canonical, _, _, _ = _compact_fixture()
@@ -516,3 +582,19 @@ def test_compact_planner_schema_uses_static_closed_variants() -> None:
         build_mission_plan_provider_schema(
             _canonical_schema(), mission_id="mission-one", compact_planner_output=True
         )
+
+
+@pytest.mark.parametrize("basis", ["execution-report", "verifier-evidence"])
+def test_satisfaction_requires_the_verifier_key_after_normalization(basis: str) -> None:
+    """Required verifier nulls and real verifier policies both survive canonical parsing."""
+    provider = _provider_plan()
+    task = cast(list[JSONObject], provider["tasks"])[0]
+    satisfaction = cast(JSONObject, task["satisfaction"])
+    if basis == "execution-report":
+        satisfaction.update(basis=basis, verifier=None)
+    else:
+        assert satisfaction["basis"] == basis and isinstance(satisfaction["verifier"], dict)
+    normalized = normalize_mission_plan_provider_output(provider, _canonical_schema())
+    plan = MissionPlan.from_json(normalized)
+    assert cast(list[JSONObject], normalized["tasks"])[0]["satisfaction"] == satisfaction
+    assert cast(list[JSONObject], plan.to_json()["tasks"])[0]["satisfaction"] == satisfaction

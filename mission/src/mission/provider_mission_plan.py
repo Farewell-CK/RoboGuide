@@ -116,7 +116,6 @@ def _restrict_coordination(schema: JSONObject) -> None:
     kinds = _array(kind.get("enum"), "relation.kind.enum")
     if not all(name in kinds for name in EXECUTABLE_RELATION_KINDS):
         raise ProviderMissionPlanError("canonical executable relation vocabulary is incomplete")
-    kind["enum"] = [*sorted(EXECUTABLE_RELATION_KINDS)]
 
     # The strict projection drops if/then. Split the Context at the array item
     # so a cooperative mode cannot select the nullable shared_view branch.
@@ -145,6 +144,87 @@ def _restrict_coordination(schema: JSONObject) -> None:
     contexts["items"] = {"anyOf": [contexts["items"], cooperative]}
 
 
+def _strict_branch(schema: JSONObject, first: str, **overrides: JSONObject) -> JSONObject:
+    """Specialize a projected object, keeping distinct leading keys across alternatives."""
+    properties = _object(schema.get("properties"), "branch.properties").copy()
+    if first not in properties or not properties.keys() >= overrides.keys():
+        raise ProviderMissionPlanError("unexpected provider branch properties")
+    properties.update(overrides)
+    fields = {first: properties.pop(first), **properties}
+    return {**schema, "properties": fields, "required": list(fields)}
+
+
+def _restrict_dependent_fields(provider: JSONObject, *, restrict_satisfaction: bool = True) -> None:
+    """Tie nullable fields to their discriminators after optional-null projection."""
+    definitions = _object(provider.get("$defs"), "schema.$defs")
+    if restrict_satisfaction:
+        satisfaction = _object(definitions.get("satisfaction"), "satisfaction")
+        fields = _object(satisfaction.get("properties"), "satisfaction.properties")
+        basis = _object(fields.get("basis"), "satisfaction.basis")
+        verifier = _object(fields.get("verifier"), "satisfaction.verifier")
+        choices = _array(verifier.get("anyOf"), "satisfaction.verifier.anyOf")
+        policies = [
+            item for item in choices if isinstance(item, dict) and item.get("type") == "object"
+        ]
+        if len(policies) != 1:
+            raise ProviderMissionPlanError("unexpected canonical verifier policy")
+        definitions["satisfaction"] = {
+            "anyOf": [
+                _strict_branch(
+                    satisfaction,
+                    "basis",
+                    basis={**basis, "enum": ["execution-report"]},
+                    verifier={"type": "null"},
+                ),
+                _strict_branch(
+                    satisfaction,
+                    "expected_effect",
+                    basis={**basis, "enum": ["verifier-evidence"]},
+                    verifier=policies[0],
+                ),
+            ]
+        }
+
+    relation = _object(definitions.get("relation"), "relation")
+    definitions["relation"] = {
+        "anyOf": [
+            _strict_branch(
+                relation, "kind", kind={"enum": ["requires-active"]}, reference={"type": "null"}
+            ),
+            _strict_branch(
+                relation,
+                "id",
+                kind={"enum": ["shared-spatial-reference"]},
+                reference={"$ref": "#/$defs/spatial_reference"},
+            ),
+        ]
+    }
+
+    view = _object(definitions.get("shared_view"), "shared_view")
+    fields = _object(view.get("properties"), "shared_view.properties")
+    bindings = _object(fields.get("bindings"), "shared_view.bindings")
+    binding = _object(bindings.get("items"), "shared_view.bindings.items")
+    nonblank: JSONObject = {"type": "string", "minLength": 1, "pattern": r"\S"}
+    bindings["items"] = {
+        "anyOf": [
+            _strict_branch(
+                binding,
+                "field",
+                field={"enum": ["execution"]},
+                state_export_id={"type": "null"},
+                payload_schema={"type": "null"},
+            ),
+            _strict_branch(
+                binding,
+                "context_role_id",
+                field={"enum": ["pose", "velocity"]},
+                state_export_id=nonblank,
+                payload_schema=nonblank,
+            ),
+        ]
+    }
+
+
 def build_mission_plan_provider_schema(
     schema: JSONObject,
     *,
@@ -164,6 +244,7 @@ def build_mission_plan_provider_schema(
     _restrict_coordination(adapted)
     projected = _project_strict_provider_schema(adapted)
     provider = _object(projected, "provider schema")
+    _restrict_dependent_fields(provider, restrict_satisfaction=not compact_planner_output)
     if not mission_id:
         raise ProviderMissionPlanError("provider Mission identity must be nonblank")
     root_properties = _object(provider.get("properties"), "provider schema.properties")

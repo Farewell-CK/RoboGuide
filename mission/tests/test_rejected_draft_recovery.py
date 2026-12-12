@@ -217,6 +217,7 @@ def _engine(
     *,
     budget: int = 0,
     assessments: int = 1,
+    catalog: CanonicalCapabilityCatalog = CATALOG,
 ) -> MissionRequestEngine:
     """Compose one engine with a real store and the given recovery budget."""
     return MissionRequestEngine(
@@ -224,7 +225,7 @@ def _engine(
         FakeInterpreter([_assessment() for _ in range(assessments)]),
         planner,
         FakeController(_controller_inventory()),
-        CATALOG,
+        catalog,
         frozenset(),
         SequenceIds(),
         SequenceClock(),

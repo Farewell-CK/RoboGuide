@@ -10,6 +10,7 @@ from typing import cast
 
 import pytest
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from mission.capability_catalog import CAPABILITY_CATALOG_V04_SCHEMA, CanonicalCapabilityCatalog
 from mission.contract_values import MissionPlanError
 from mission.grounding_context import (
     PHYSICAL_ENTITY_REFERENCE_SCHEMA,
@@ -202,7 +203,8 @@ def _guidance(instructions: str) -> str:
     )
 
 
-def test_all_deliberation_paths_receive_the_same_coordination_contract() -> None:
+@pytest.mark.parametrize("with_exports", [False, True])
+def test_all_deliberation_paths_receive_the_same_coordination_contract(with_exports: bool) -> None:
     """All four adapter paths deliver identical semantics without claiming model adherence."""
     raw = _coordination_plan()
     transport = FakeTransport(
@@ -217,6 +219,21 @@ def test_all_deliberation_paths_receive_the_same_coordination_contract() -> None
     planner = ResponsesMissionPlanner(settings, {"OPENAI_API_KEY": "test-only-key"}, transport)
     repairer = ResponsesMissionRepairer(settings, {"OPENAI_API_KEY": "test-only-key"}, transport)
     intent, catalog, grounding = _intent(raw), _current_catalog(), _grounding()
+    if with_exports:
+        catalog = CanonicalCapabilityCatalog.from_json(
+            dict(
+                catalog.to_json(),
+                schema_version=CAPABILITY_CATALOG_V04_SCHEMA,
+                state_exports=[
+                    {
+                        "field": "pose",
+                        "state_export_id": "observer-pose",
+                        "payload_schema": "pose/v1",
+                        "description": "Observer pose",
+                    }
+                ],
+            )
+        )
     plan = planner.plan("mission-inspection", intent, catalog, grounding)
     previous = _provider_plan(raw)
     _context(previous).pop("shared_view")
@@ -238,6 +255,8 @@ def test_all_deliberation_paths_receive_the_same_coordination_contract() -> None
         )
         == plan
     )
+    for request in transport.requests:
+        assert json.loads(cast(str, request[2]["input"]))["capability_catalog"] == catalog.to_json()
     instructions = [cast(str, request[2]["instructions"]) for request in transport.requests]
     assert instructions[0] == instructions[1]
     assert len({_guidance(text) for text in instructions}) == 1
@@ -353,6 +372,23 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
     relation = cast(list[JSONObject], context["relations"])[0]
     relation.update(state_key=None, frame_id=None, reference=None, requirement=None, policy_id=None)
     contexts.validate([context])
+    reference: JSONObject = {"map_id": "map", "revision_id": "r1", "frame_id": "frame"}
+    relation["reference"] = reference
+    assert not contexts.is_valid([context])
+    relation["reference"] = None
+    for key in ("state_export_id", "payload_schema"):
+        binding[key] = "unexpected"
+        assert not contexts.is_valid([context])
+        binding[key] = None
+    for field in ("pose", "velocity"):
+        binding.update(field=field, state_export_id="observer", payload_schema="state/v1")
+        contexts.validate([context])
+        for key in ("state_export_id", "payload_schema"):
+            original_value = binding[key]
+            for invalid in (None, "", "   "):
+                binding[key] = invalid
+                assert not contexts.is_valid([context])
+            binding[key] = original_value
     assert not contexts.is_valid([dict(context, shared_view=None)])
     assert not contexts.is_valid([dict(context, relations=[])])
     assert not contexts.is_valid([dict(context, shared_view=dict(view, bindings=[]))])
@@ -363,9 +399,28 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
     relation.update(
         kind="shared-spatial-reference",
         state_key=None,
-        reference={"map_id": "map", "revision_id": "r1", "frame_id": "frame"},
+        reference=reference,
     )
     contexts.validate([context])
+    invalid_references: list[JSONValue] = [None, "map", {"map_id": "map"}]
+    for invalid_reference in invalid_references:
+        relation["reference"] = invalid_reference
+        assert not contexts.is_valid([context])
+
+    definitions = cast(JSONObject, projected["$defs"])
+    satisfaction = validator.evolve(schema=definitions["satisfaction"])
+    policy = {
+        "contract": {"namespace": "safety", "name": "observe", "version": "v1"},
+        "predicate": "observed",
+        "max_evidence_age_ms": 100,
+    }
+    report = {"expected_effect": "observed", "basis": "execution-report", "verifier": None}
+    satisfaction.validate(report)
+    assert not satisfaction.is_valid(dict(report, verifier=policy))
+    evidence = dict(report, basis="verifier-evidence")
+    assert not satisfaction.is_valid(evidence)
+    assert not satisfaction.is_valid(dict(evidence, verifier={}))
+    satisfaction.validate(dict(evidence, verifier=policy))
 
 
 @pytest.mark.parametrize("writer", ["planner", "repairer"])
@@ -376,6 +431,9 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
         ("state", "state_key must be nonblank text", "reserved relation kinds"),
         ("frame", "frame_id must be nonblank text", "reserved relation kinds"),
         ("spatial", "reference.frame_id must be nonblank text", "grounded map_id"),
+        ("reference", "reference must be an object", "revision_id"),
+        ("verifier", "verifier must be present exactly", "verifier-evidence"),
+        ("binding", "state_export_id must be nonblank text", "capability_catalog.state_exports"),
         ("unsupported", "group-member-state, which is valid contract syntax", "requires-active"),
     ],
 )
@@ -390,6 +448,16 @@ def test_v010_coordination_recovery_preserves_original_rejections(
     relation = cast(list[JSONObject], context["relations"])[0]
     if defect == "view":
         context["shared_view"] = None
+    elif defect == "reference":
+        relation.update(kind="shared-spatial-reference", reference=None)
+    elif defect == "verifier":
+        task = cast(list[JSONObject], invalid["tasks"])[0]
+        cast(JSONObject, task["satisfaction"])["basis"] = "verifier-evidence"
+    elif defect == "binding":
+        view = cast(JSONObject, context["shared_view"])
+        cast(list[JSONObject], view["bindings"])[0].update(
+            field="pose", state_export_id=None, payload_schema=None
+        )
     elif defect == "frame":
         relation.update(kind="relative-distance", frame_id=" ")
     elif defect == "spatial":

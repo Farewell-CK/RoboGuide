@@ -19,6 +19,7 @@ from mission.models import (
     TaskSatisfactionBasis,
 )
 
+CAPABILITY_CATALOG_V04_SCHEMA = "roboguide.capability-catalog/v0.4"
 CAPABILITY_CATALOG_SCHEMA = "roboguide.capability-catalog/v0.3"
 _PREVIOUS_CAPABILITY_CATALOG_SCHEMA = "roboguide.capability-catalog/v0.2"
 _LEGACY_CAPABILITY_CATALOG_SCHEMA = "roboguide.capability-catalog/v0.1"
@@ -331,12 +332,62 @@ class CanonicalCapabilityContract:
 
 
 @dataclass(frozen=True, slots=True)
+class CanonicalStateExportDefinition:
+    """Declare a shared field's State contract independently of its providers."""
+
+    state_export_id: str
+    field: str
+    payload_schema: str
+    description: str
+
+    @classmethod
+    def from_json(cls, value: JSONValue, path: str) -> CanonicalStateExportDefinition:
+        """Parse one closed pose or velocity declaration without deployment bindings."""
+        item = _object(value, path)
+        _exact_keys(item, {"state_export_id", "field", "payload_schema", "description"}, path)
+        field = _text(item["field"], f"{path}.field")
+        if field not in {"pose", "velocity"}:
+            raise CapabilityCatalogError(f"{path}.field is unsupported: {field}")
+        return cls(
+            state_export_id=_text(item["state_export_id"], f"{path}.state_export_id"),
+            field=field,
+            payload_schema=_text(item["payload_schema"], f"{path}.payload_schema"),
+            description=_text(item["description"], f"{path}.description"),
+        )
+
+    def to_json(self) -> JSONObject:
+        """Expose the exact declared contract to all planning stages."""
+        return {
+            "state_export_id": self.state_export_id,
+            "field": self.field,
+            "payload_schema": self.payload_schema,
+            "description": self.description,
+        }
+
+
+def _state_exports(value: JSONValue) -> tuple[CanonicalStateExportDefinition, ...]:
+    """Order exports deterministically and refuse ambiguous field identities."""
+    declarations = [
+        CanonicalStateExportDefinition.from_json(item, f"state_exports[{index}]")
+        for index, item in enumerate(_array(value, "state_exports"))
+    ]
+    if len({(item.field, item.state_export_id) for item in declarations}) != len(declarations):
+        raise CapabilityCatalogError("state_exports contains duplicate (field, state_export_id)")
+    return tuple(
+        sorted(
+            declarations, key=lambda item: (item.field, item.state_export_id, item.payload_schema)
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class CanonicalCapabilityCatalog:
     """Hold the stable Mission semantic vocabulary independently of live providers."""
 
     schema_version: str
     capabilities: tuple[CanonicalCapabilityDefinition, ...]
     contracts: tuple[CanonicalCapabilityContract, ...]
+    state_exports: tuple[CanonicalStateExportDefinition, ...] = ()
 
     @classmethod
     def load(cls, path: Path) -> CanonicalCapabilityCatalog:
@@ -353,25 +404,22 @@ class CanonicalCapabilityCatalog:
     def from_json(cls, value: object) -> CanonicalCapabilityCatalog:
         """Parse a complete Catalog and establish deterministic contract ordering."""
         item = _object(value, "capability_catalog")
-        schema_version = _text(item["schema_version"], "capability_catalog.schema_version")
+        schema_version = _text(item.get("schema_version"), "capability_catalog.schema_version")
         if schema_version in {
+            CAPABILITY_CATALOG_V04_SCHEMA,
             CAPABILITY_CATALOG_SCHEMA,
             _PREVIOUS_CAPABILITY_CATALOG_SCHEMA,
         }:
-            _exact_keys(
-                item,
-                {"schema_version", "capabilities", "operations"},
-                "capability_catalog",
-            )
+            keys = {"schema_version", "capabilities", "operations"}
+            if schema_version == CAPABILITY_CATALOG_V04_SCHEMA:
+                keys.add("state_exports")
+            _exact_keys(item, keys, "capability_catalog")
+            operation_field = "operations"
         elif schema_version == _LEGACY_CAPABILITY_CATALOG_SCHEMA:
             _exact_keys(item, {"schema_version", "contracts"}, "capability_catalog")
+            operation_field = "contracts"
         else:
             raise CapabilityCatalogError(f"unsupported Capability Catalog: {schema_version}")
-        operation_field = (
-            "operations"
-            if schema_version in {CAPABILITY_CATALOG_SCHEMA, _PREVIOUS_CAPABILITY_CATALOG_SCHEMA}
-            else "contracts"
-        )
         contracts = tuple(
             sorted(
                 (
@@ -402,7 +450,7 @@ class CanonicalCapabilityCatalog:
                     key=lambda definition: _contract_id(definition.contract),
                 )
             )
-            if schema_version in {CAPABILITY_CATALOG_SCHEMA, _PREVIOUS_CAPABILITY_CATALOG_SCHEMA}
+            if schema_version != _LEGACY_CAPABILITY_CATALOG_SCHEMA
             else tuple(
                 CanonicalCapabilityDefinition(contract.contract, contract.description, ())
                 for contract in contracts
@@ -429,6 +477,9 @@ class CanonicalCapabilityCatalog:
             schema_version=schema_version,
             capabilities=capabilities,
             contracts=contracts,
+            state_exports=_state_exports(item["state_exports"])
+            if schema_version == CAPABILITY_CATALOG_V04_SCHEMA
+            else (),
         )
 
     def validate_intent(self, intent: ExecutionIntent, path: str) -> None:
@@ -447,6 +498,8 @@ class CanonicalCapabilityCatalog:
 
     def validate_plan(self, plan: MissionPlan) -> None:
         """Validate every Role requirement and intent without consulting live providers."""
+        if self.schema_version == CAPABILITY_CATALOG_V04_SCHEMA:
+            self._validate_state_exports(plan)
         for task_index, task in enumerate(plan.tasks):
             for role_index, role in enumerate(task.roles):
                 role_capabilities = {_contract_id(item.contract) for item in role.capabilities}
@@ -505,19 +558,37 @@ class CanonicalCapabilityCatalog:
                         f"{_contract_id(verifier.contract)}"
                     )
 
+    def _validate_state_exports(self, plan: MissionPlan) -> None:
+        """Require every non-execution binding to match a complete declared triple."""
+        declared = {
+            (item.field, item.state_export_id, item.payload_schema) for item in self.state_exports
+        }
+        for index, context in enumerate(plan.contexts):
+            if context.shared_view is None:
+                continue
+            for offset, binding in enumerate(context.shared_view.bindings):
+                if binding.field == "execution":
+                    continue
+                selected = (binding.field, binding.state_export_id, binding.payload_schema)
+                if selected not in declared:
+                    raise CapabilityCatalogError(
+                        f"contexts[{index}].shared_view.bindings[{offset}] {selected!r} "
+                        "must match capability_catalog.state_exports "
+                        f"(field, state_export_id, payload_schema): {sorted(declared)!r}"
+                    )
+
     def contract_ids(self) -> tuple[str, ...]:
         """Return stable canonical identities for diagnostics and deterministic tests."""
         return tuple(_contract_id(definition.contract) for definition in self.contracts)
 
     def to_json(self) -> JSONObject:
         """Serialize the complete deployment-independent Planner/Reviewer context."""
+        result: JSONObject = {"schema_version": self.schema_version}
         if self.schema_version == _LEGACY_CAPABILITY_CATALOG_SCHEMA:
-            return {
-                "schema_version": self.schema_version,
-                "contracts": [definition.to_legacy_json() for definition in self.contracts],
-            }
-        return {
-            "schema_version": self.schema_version,
-            "capabilities": [definition.to_json() for definition in self.capabilities],
-            "operations": [definition.to_json() for definition in self.contracts],
-        }
+            result["contracts"] = [definition.to_legacy_json() for definition in self.contracts]
+        else:
+            result["capabilities"] = [definition.to_json() for definition in self.capabilities]
+            result["operations"] = [definition.to_json() for definition in self.contracts]
+        if self.schema_version == CAPABILITY_CATALOG_V04_SCHEMA or self.state_exports:
+            result["state_exports"] = [item.to_json() for item in self.state_exports]
+        return result
