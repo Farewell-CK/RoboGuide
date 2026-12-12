@@ -12,6 +12,8 @@ from copy import deepcopy
 from typing import cast
 
 from mission.contract_values import (
+    COUPLING_MODES,
+    EXECUTABLE_RELATION_KINDS,
     MISSION_PLAN_ACTOR_VERSION,
     MISSION_PLAN_CAPACITY_VERSION,
     MISSION_PLAN_MEMORY_VERSION,
@@ -105,6 +107,44 @@ def adapt_mission_plan_schema_for_provider(schema: JSONObject) -> JSONObject:
     return adapted
 
 
+def _restrict_coordination(schema: JSONObject) -> None:
+    """Constrain generation on the private copy before strict nullable projection."""
+    definitions = _object(schema.get("$defs"), "schema.$defs")
+    relation = _object(definitions.get("relation"), "relation")
+    fields = _object(relation.get("properties"), "relation.properties")
+    kind = _object(fields.get("kind"), "relation.kind")
+    kinds = _array(kind.get("enum"), "relation.kind.enum")
+    if not all(name in kinds for name in EXECUTABLE_RELATION_KINDS):
+        raise ProviderMissionPlanError("canonical executable relation vocabulary is incomplete")
+    kind["enum"] = [*sorted(EXECUTABLE_RELATION_KINDS)]
+
+    # The strict projection drops if/then. Split the Context at the array item
+    # so a cooperative mode cannot select the nullable shared_view branch.
+    root = _object(schema.get("properties"), "schema.properties")
+    contexts = _object(root.get("contexts"), "contexts")
+    context = _object(definitions.get("context"), "context")
+    properties = _object(context.get("properties"), "context.properties")
+    mode = _object(properties.get("coupling_mode"), "context.coupling_mode")
+    declared_modes = _array(mode.get("enum"), "context.coupling_mode.enum")
+    if (
+        contexts.get("items") != {"$ref": "#/$defs/context"}
+        or not all(isinstance(name, str) for name in declared_modes)
+        or set(declared_modes) != COUPLING_MODES
+    ):
+        raise ProviderMissionPlanError("canonical Context schema is unexpected")
+    cooperative = deepcopy(context)
+    modes = {"concurrent-cooperation", "tightly-coupled-cooperation"}
+    mode["enum"] = [*sorted(COUPLING_MODES - modes)]
+    required = _array(cooperative.get("required"), "context.required")
+    required.extend(["coupling_mode", "shared_view"])
+    fields = _object(cooperative.get("properties"), "context.properties")
+    _object(fields.get("relations"), "context.relations")["minItems"] = 1
+    # Distinct leading keys let structured decoders select the branch immediately.
+    fields.pop("coupling_mode")
+    cooperative["properties"] = {"coupling_mode": {"enum": [*sorted(modes)]}, **fields}
+    contexts["items"] = {"anyOf": [contexts["items"], cooperative]}
+
+
 def build_mission_plan_provider_schema(
     schema: JSONObject,
     *,
@@ -121,6 +161,7 @@ def build_mission_plan_provider_schema(
     if profile not in PROVIDER_PLAN_PROFILES:
         raise ProviderMissionPlanError("unsupported provider plan profile")
     adapted = adapt_mission_plan_schema_for_provider(schema)
+    _restrict_coordination(adapted)
     projected = _project_strict_provider_schema(adapted)
     provider = _object(projected, "provider schema")
     if not mission_id:

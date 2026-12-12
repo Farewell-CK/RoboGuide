@@ -35,7 +35,7 @@ from mission.intent import GroundedIntent
 from mission.memory_briefing import build_memory_briefing
 from mission.models import JSONObject, JSONValue, MissionPlan
 from mission.operation_effect_review import operation_effect_composition_review
-from mission.plan_validation import PlanValidationError, reference_issues
+from mission.plan_validation import PlanValidationError, draft_recovery_feedback, reference_issues
 from mission.planning_profile import DeploymentPlanningProfile
 from mission.planning_world_evidence import planning_world_review_payload
 from mission.provenance import (
@@ -955,13 +955,7 @@ class ResponsesMissionPlanner:
             grounded_intent,
             capability_catalog,
             grounding_context,
-            feedback=cast(
-                JSONValue,
-                {
-                    "previous_rejected_provider_output": previous_provider_output,
-                    "validation_errors": validation_errors,
-                },
-            ),
+            feedback=draft_recovery_feedback(previous_provider_output, validation_errors),
         )
 
     def _plan_attempt(
@@ -1424,10 +1418,7 @@ class ResponsesMissionRepairer:
             review,
             capability_catalog,
             grounding_context,
-            feedback={
-                "previous_rejected_provider_output": previous_provider_output,
-                "validation_errors": cast(JSONValue, validation_errors),
-            },
+            feedback=draft_recovery_feedback(previous_provider_output, validation_errors),
         )
 
     def _repair_attempt(
