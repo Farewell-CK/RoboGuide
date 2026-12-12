@@ -8,6 +8,7 @@ import pytest
 from mission.approval import ApprovalPolicy
 from mission.capability_catalog import CanonicalCapabilityCatalog
 from mission.embodied_evidence import (
+    FAILURE_EPISODE_SCHEMA,
     FAILURE_EPISODE_V2_SCHEMA,
     PASSAGE_STATE_SCHEMA,
     canonical_embodied_bytes,
@@ -40,6 +41,7 @@ def reader_for(
     *,
     query_limit: int | None = None,
     unauthorized_noise: bool = False,
+    schema: str = FAILURE_EPISODE_V2_SCHEMA,
 ) -> HttpMissionGroundingReader:
     """Expose per-entry selectors, canonical bodies and a separate World response."""
     manifests: list[JSONValue] = []
@@ -47,7 +49,7 @@ def reader_for(
     for index, fields in enumerate(history):
         memory_id = f"failure-{index}"
         content: JSONObject = dict(
-            schema_version=FAILURE_EPISODE_V2_SCHEMA,
+            schema_version=schema,
             memory_id=memory_id,
             episode_id=f"episode-{index}",
             region_id="pickup",
@@ -67,11 +69,20 @@ def reader_for(
             localization_verified=False,
             applicable_conditions={"cargo_loaded": True, "refusal_code": "LOADED_CRATE_REFUSED"},
         )
+        if schema == FAILURE_EPISODE_SCHEMA:
+            for key in (
+                "scene_id",
+                "world_digest",
+                "source_execution_id",
+                "motion_authorized",
+                "localization_verified",
+                "applicable_conditions",
+            ):
+                del content[key]
+            content["failure_category"] = "passage_blocked"
         content.update(fields)
         raw = canonical_embodied_bytes(content)
-        manifest, digest = _manifest_for(
-            memory_id, "r1", "experience", FAILURE_EPISODE_V2_SCHEMA, raw, 1000 + index
-        )
+        manifest, digest = _manifest_for(memory_id, "r1", "experience", schema, raw, 1000 + index)
         manifest["source_execution_id"] = f"exec-{index}"
         if unauthorized_noise and index:
             manifest["provider_id"] = "outside"
@@ -104,7 +115,7 @@ def reader_for(
         transport=transport,
         content_transport=transport,
         admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
-        admitted_memory_content_schemas=frozenset({FAILURE_EPISODE_V2_SCHEMA}),
+        admitted_memory_content_schemas=frozenset({schema}),
         admitted_memory_providers=frozenset({"embodied-store"}),
         expected_world_digest=WORLD,
         scene_topology_path=SCENE / "scene-topology.json",
@@ -308,3 +319,13 @@ def test_full_catalog_page_requires_more_evidence() -> None:
     with pytest.raises(PassagePlanningBlocked, match="passage_evidence_incomplete"):
         choose(reader_for([{"scene_id": "elsewhere"}], [], query_limit=1))
     assert choose(reader_for([{}], [], query_limit=2)) == "detour"
+
+
+def test_legacy_only_failure_admission_holds_on_unread_prior() -> None:
+    """An applicable legacy refusal beyond the verified window still prevents dispatch."""
+    assert choose(reader_for([{}], [], schema=FAILURE_EPISODE_SCHEMA)) == "detour"
+    history: list[JSONObject] = [{}] + [{"operation_contract": "mobility.navigate@v1"}] * 32
+    reader = reader_for(history, [], schema=FAILURE_EPISODE_SCHEMA)
+    with pytest.raises(PassagePlanningBlocked, match="passage_evidence_incomplete"):
+        choose(reader)
+    assert reader.last_metrics.body_requests == 32

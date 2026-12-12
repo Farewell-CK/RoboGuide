@@ -293,6 +293,9 @@ class HttpMissionGroundingReader:
         if memory_query_limit is not None and not 1 <= memory_query_limit <= 512:
             raise GroundingReadError("grounding memory_query_limit must be between 1 and 512")
         self._admitted_memory_content_schemas = admitted_memory_content_schemas
+        self._admitted_failure_schemas = admitted_memory_content_schemas.intersection(
+            {FAILURE_EPISODE_SCHEMA, FAILURE_EPISODE_V2_SCHEMA}
+        )
         self._scene_topology_path = scene_topology_path
         if expected_world_digest is not None and not re.fullmatch(
             r"sha256:[0-9a-f]{64}", expected_world_digest
@@ -352,7 +355,7 @@ class HttpMissionGroundingReader:
         metrics = GroundingCaptureMetrics(request_id=request_id)
         gaps = _GroundingGapCollector(
             self._max_gaps,
-            prioritize_coverage=FAILURE_EPISODE_V2_SCHEMA in self._admitted_memory_content_schemas,
+            prioritize_coverage=bool(self._admitted_failure_schemas),
         )
         scene_topology = self._read_scene_topology(gaps)
         state, state_read_clock = self._read_state(gaps, metrics)
@@ -723,18 +726,14 @@ class HttpMissionGroundingReader:
                 "memory-catalog",
                 f"retained at most {self._max_memory_evidence} Global Memory manifests",
             )
-        if scoped and (
-            any(
-                row.payload_schema in {FAILURE_EPISODE_SCHEMA, FAILURE_EPISODE_V2_SCHEMA}
-                and row.payload_schema in self._admitted_memory_content_schemas
-                for row in remaining
-            )
+        if self._admitted_failure_schemas and (
+            any(row.payload_schema in self._admitted_failure_schemas for row in remaining)
             or (self._memory_query_limit is not None and len(manifests) >= self._memory_query_limit)
         ):
             gaps.add(
                 "memory_coverage_incomplete",
                 "memory-catalog",
-                "scoped failure coverage limited by the catalog or verification budget",
+                "failure coverage limited by the catalog or verification budget",
             )
         # Preserve relevance order here for the byte budget. Snapshot.create canonicalizes IDs.
         if not scoped:

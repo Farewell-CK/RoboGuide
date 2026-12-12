@@ -29,7 +29,8 @@ The reader may replace excluded candidates by inspecting up to 32 more candidate
 one extra window. Replacement reads share the time remaining from one transport timeout
 measured since verification began. Provider, scope and visibility checks precede body reads.
 The catalog has no continuation signal. A full explicitly limited page or unread admitted
-failure candidates produce a coverage gap, preserved even when exclusion diagnostics overflow.
+failure candidates produce a coverage gap for either failure version, including v0.1-only
+readers. The reader preserves that gap even when exclusion diagnostics overflow.
 A truncated or rejected input can hold the passage planner. This conservative policy can
 reduce availability when many unrelated authorized records hide relevant evidence.
 
