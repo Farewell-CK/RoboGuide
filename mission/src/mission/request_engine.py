@@ -1247,14 +1247,20 @@ class MissionRequestEngine:
 
     def _hold_passage(self, record: MissionRequestRecord, reason: str) -> MissionRequestRecord:
         """Invalidate an unsubmitted grant and require an explicit replan with new evidence."""
-        if self._submission_attempted(record) or record.deployment_recovery is not None:
-            # A prior submission or deployment decision must keep its original evidence.
+        session = record.deployment_recovery
+        if self._submission_attempted(record) or (
+            session and session.attempts and session.attempts[-1].outcome == "pending"
+        ):
+            # A prior submission or an in-flight reconsideration retains its original evidence.
             raise MissionRequestError("passage recheck refused: " + reason)
         return self._update(
             record,
             lifecycle=MissionRequestLifecycle.BLOCKED,
             plan=None,
             draft_digest=None,
+            # Successful preflight leaves an interim draft-bound recovery marker.
+            # Discard it with the grant. Keep all completed reconsideration history.
+            recovery_evidence=None,
             approval_required=False,
             approval_reasons=(),
             submission_intent=(

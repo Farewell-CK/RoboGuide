@@ -9,10 +9,11 @@ from typing import Any, cast
 import pytest
 from mission.approval import ApprovalPolicy, ApprovalRule
 from mission.capability_catalog import CanonicalCapabilityCatalog
+from mission.deployment_assessment import InitialOperationAssessment
 from mission.failure_index import FailureDeadline
 from mission.grounding_reader import HttpMissionGroundingReader
 from mission.intent import GroundedIntent
-from mission.models import JSONObject
+from mission.models import JSONObject, MissionPlan
 from mission.passage_planning import PassageScope, PassageTask
 from mission.request_engine import MissionRequestEngine
 from mission.request_record import MissionRequestLifecycle
@@ -22,6 +23,7 @@ from mission.responses import (
     ResponsesMissionRepairer,
     ResponsesMissionReviewer,
 )
+from test_deployment_assessment import feedback
 from test_embodied_memory_loop import (
     _AdaptiveStubPlanner,
     _NoopSubmitter,
@@ -85,6 +87,7 @@ def make_engine(
     *,
     review: bool = True,
     approval: bool = False,
+    preflight: bool = False,
 ) -> tuple[MissionRequestEngine, _NoopSubmitter]:
     """Use real normalization and review with scripted responses and no remote calls."""
     local = _local_settings()
@@ -103,6 +106,8 @@ def make_engine(
     replies = [_response(_review_output())] if repair else []
     replies.append(_response({"approved": True, "issues": []}))
     submitter = _NoopSubmitter()
+    if preflight:
+        submitter = _PreflightSubmitter()
     engine = MissionRequestEngine(
         store=MissionRequestStore(tmp_path / "requests.sqlite"),
         interpreter=_StubInterpreter(),
@@ -115,6 +120,7 @@ def make_engine(
         else None,
         max_repair_attempts=int(bool(repair)),
         controller=submitter,
+        controller_preflight_enabled=preflight,
         capability_catalog=CATALOG,
         approval_policy=ApprovalPolicy(
             rules=(ApprovalRule("delivery", SCOPE.task.operation_contract),) if approval else ()
@@ -192,3 +198,44 @@ def test_delayed_submission_rechecks_without_reusing_grant(tmp_path: Path, appro
     assert held.lifecycle is MissionRequestLifecycle.BLOCKED
     assert held.submission_intent and held.submission_intent.revision is None
     assert held.issues == ("closed_or_conflicting",) and not submitter.submitted
+
+
+class _PreflightSubmitter(_NoopSubmitter):
+    """Permit initial support without sending a Controller submission."""
+
+    def __init__(self) -> None:
+        """Count preflights independently of actual calls to submit_plan."""
+        super().__init__()
+        self.checked = 0
+
+    def assess_initial_support(self, plan: MissionPlan) -> InitialOperationAssessment:
+        """Return a positive assessment bound to exactly this draft."""
+        self.checked += 1
+        return feedback(plan, "not_blocked")
+
+
+def test_passage_hold_after_preflight_survives_restart_and_retry(tmp_path: Path) -> None:
+    """A preflight receipt cannot trap a closed-route draft in Submitting."""
+    states: list[JSONObject] = []
+    reader = historical_reader("active", states)
+    engine, ctrl = make_engine(tmp_path, reader, "supply_gate", preflight=True)
+    draft = engine.create(ORDER, submission_mode="draft_only")
+    assert draft.draft_digest
+    states.append(_passage_world_record("supply_gate", status="closed", valid_for_ms=60000))
+    held = engine.execute(draft.request_id, draft.draft_revision, draft.draft_digest)
+    assert isinstance(ctrl, _PreflightSubmitter) and ctrl.checked == 1 and not ctrl.submitted
+    assert held.lifecycle is MissionRequestLifecycle.BLOCKED and held.issues == (
+        "closed_or_conflicting",
+    )
+    assert held.plan is None and held.draft_digest is None and held.recovery_evidence is None
+    assert held.submission_intent and held.submission_intent.revision is None
+    assert held.submission_evidence is None
+    restored, next_ctrl = make_engine(tmp_path, reader, "service_gate", preflight=True)
+    assert restored.get(held.request_id).to_json() == held.to_json()
+    retry = restored.retry(held.request_id)
+    assert retry.lifecycle is MissionRequestLifecycle.AWAITING_EXECUTION
+    assert retry.draft_revision > draft.draft_revision and retry.draft_digest
+    assert retry.grounding_context != held.grounding_context and not next_ctrl.submitted
+    accepted = restored.execute(retry.request_id, retry.draft_revision, retry.draft_digest)
+    assert accepted.lifecycle is MissionRequestLifecycle.ACCEPTED
+    assert next_ctrl.submitted == [draft.mission_id]
