@@ -11,6 +11,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from mission.approval import ApprovalPolicy, ApprovalRule, ApprovalScalar
+from mission.embodied_evidence import FAILURE_EPISODE_V2_SCHEMA
+from mission.failure_index import FailureDeadline
 
 _DEFAULT_ARTIFACT_ENDPOINT = "http://127.0.0.1:8090"
 _DEFAULT_GROUNDING_TIMEOUT_SECONDS = 5.0
@@ -49,6 +51,8 @@ class MissionServiceSettings:
     execution_planning_evidence_required: bool
     max_request_bytes: int
     approval_policy: ApprovalPolicy
+    grounding_failure_index_enabled: bool = False
+    grounding_failure_deadlines: tuple[FailureDeadline, ...] = ()
     grounding_admitted_memory_providers: frozenset[str] | None = None
     grounding_expected_world_digest: str | None = None
     grounding_memory_content_schemas: frozenset[str] = frozenset()
@@ -210,7 +214,15 @@ def load_service_settings(
     )
     if world_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", world_digest):
         raise MissionServiceConfigError("invalid grounding_expected_world_digest")
+    index_enabled = _optional_bool(service, "grounding_failure_index_enabled", False)
+    deadlines = _failure_deadlines(service.get("grounding_failure_deadlines", []))
+    if (deadlines or index_enabled) and FAILURE_EPISODE_V2_SCHEMA not in _optional_text_set(
+        service, "grounding_memory_content_schemas"
+    ):
+        raise MissionServiceConfigError("failure indexing requires failure-episode/v0.2")
     return MissionServiceSettings(
+        grounding_failure_index_enabled=index_enabled,
+        grounding_failure_deadlines=deadlines,
         grounding_expected_world_digest=world_digest,
         grounding_admitted_memory_providers=_optional_text_set(
             service, "grounding_admitted_memory_providers"
@@ -543,3 +555,21 @@ def _rule_text_array(rule: Mapping[str, object], key: str, path: str) -> tuple[s
     ):
         raise MissionServiceConfigError(f"{path}.{key} must contain nonblank text")
     return tuple(value)
+
+
+def _failure_deadlines(value: object) -> tuple[FailureDeadline, ...]:
+    """Load explicit MI-clock deadlines for immutable failure digests."""
+    if not isinstance(value, list):
+        raise MissionServiceConfigError("grounding_failure_deadlines must be an array")
+    rules: dict[str, FailureDeadline] = {}
+    for row in value:
+        if not isinstance(row, dict) or set(row) != {"digest", "review_at_ms", "expires_at_ms"}:
+            raise MissionServiceConfigError("invalid failure deadline fields")
+        try:
+            rule = FailureDeadline(row["digest"], row["review_at_ms"], row["expires_at_ms"])
+        except (TypeError, ValueError) as error:
+            raise MissionServiceConfigError("invalid failure deadline") from error
+        if rule.digest in rules:
+            raise MissionServiceConfigError("duplicate failure deadline")
+        rules[rule.digest] = rule
+    return tuple(rules.values())

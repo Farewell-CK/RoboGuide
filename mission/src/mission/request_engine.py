@@ -37,7 +37,7 @@ from mission.grounding_context import (
 from mission.grounding_reader import EmptyMissionGroundingReader, MissionGroundingReader
 from mission.intent import GroundedIntent
 from mission.models import JSONObject, MissionPlan
-from mission.passage_planning import PassagePlanningBlocked
+from mission.passage_planning import PassagePlanningBlocked, indexed_failures_changed
 from mission.planners import MissionPlanner
 from mission.planning_profile import DeploymentPlanningProfile
 from mission.posture_verifier import PostureGoalVerifier
@@ -549,6 +549,10 @@ class MissionRequestEngine:
         if original is None:
             return
         current = self._grounding_reader.capture(record.request_id, record.dialogue, self._clock())
+        if indexed_failures_changed(original, current):
+            raise MissionRequestError(
+                "indexed failure evidence changed before approval; regenerate plan"
+            )
         orig_state_outage = any(g.source == "controller-state" for g in original.gaps)
         curr_state_outage = any(g.source == "controller-state" for g in current.gaps)
         if curr_state_outage and not orig_state_outage:

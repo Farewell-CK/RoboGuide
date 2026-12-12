@@ -1,0 +1,28 @@
+<mujoco model="north-wing-supplies">
+  <option timestep="0.005" integrator="implicitfast"/>
+  <worldbody>
+    <geom type="plane" size="6 6 0.1"/>
+    <geom name="west_wall" type="box" pos="-2.4 2 .42" size=".6 .08 .42"/>
+    <geom name="west_divider" type="box" pos="-.75 2 .42" size=".45 .08 .42"/>
+    <geom name="east_divider" type="box" pos="1.25 2 .42" size=".95 .08 .42"/>
+    <geom name="east_wall" type="box" pos="3.4 2 .42" size=".6 .08 .42"/>
+    <site name="staff_gate" pos="0 2 .12"/>
+    <site name="supply_gate" pos="-1.5 2 .12"/>
+    <site name="service_gate" pos="2.5 2 .12"/>
+    <site name="ward" pos="0 4 .12"/>
+    <body name="cart" pos="0 0 .18">
+      <joint name="lateral" type="slide" axis="1 0 0" damping="20"/>
+      <joint name="along" type="slide" axis="0 1 0" damping="20"/>
+      <geom type="box" size=".15 .19 .09" mass="4" contype="2" conaffinity="1"/>
+    </body>
+    <body name="tote" pos="0 0 .38">
+      <freejoint/>
+      <geom type="box" size=".11 .12 .1" mass=".65" contype="4" conaffinity="1"/>
+    </body>
+  </worldbody>
+  <equality><weld name="trolley_load" body1="cart" body2="tote"/></equality>
+  <actuator>
+    <position joint="lateral" kp="60"/>
+    <position joint="along" kp="60"/>
+  </actuator>
+</mujoco>

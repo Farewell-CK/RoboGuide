@@ -11,8 +11,9 @@ import tempfile
 import threading
 import time
 import urllib.request
-from contextlib import ExitStack
-from dataclasses import asdict
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +158,8 @@ def execute_trip(
     *,
     world: dict[str, Any],
     log: list[dict[str, Any]],
+    assets: Path = ASSETS,
+    origin: str = "pickup",
 ) -> dict[str, Any]:
     """Measure the local terminal outcome and pass it directly through product settlement."""
     execute_ns = time.monotonic_ns()
@@ -167,10 +170,10 @@ def execute_trip(
             "uv",
             "run",
             "--script",
-            str(ASSETS / "simulate.py"),
+            str(assets / "simulate.py"),
             attempt,
             route,
-            "restricted" if world["restricted"] else "open",
+            world.get("restriction", "restricted" if world["restricted"] else "open"),
         ],
         text=True,
         timeout=12,
@@ -183,7 +186,7 @@ def execute_trip(
         scene_id=world["scene"],
         world_digest=world["digest"],
         robot_kind="wheeled",
-        region_id="pickup",
+        region_id=origin,
     )
     log.append(
         dict(
@@ -208,8 +211,32 @@ def stop_child(proc: subprocess.Popen[bytes]) -> None:
             proc.wait()
 
 
-def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[str, Any]]:
-    """Run S1–S3 together or S4 against an independent catalog preserving the first cohort."""
+@dataclass
+class DeliveryCluster:
+    """Private processes and evidence channels scoped to one simulation run."""
+
+    ctrl: str
+    art: str
+    stores: dict[str, EmbodiedMemoryStore]
+    world: dict[str, Any]
+    executions: list[dict[str, Any]]
+    children: list[subprocess.Popen[bytes]]
+    get: Callable[[str], Any]
+    opener: urllib.request.OpenerDirector
+
+
+@contextmanager
+def delivery_cluster(
+    root: Path,
+    args: argparse.Namespace,
+    *,
+    assets: Path,
+    model: str,
+    scene: str,
+    origin: str,
+    passage: str,
+) -> Iterator[DeliveryCluster]:
+    """Start two private delivery Nodes and isolate the local simulation and storage."""
     root.mkdir()
     children: list[subprocess.Popen[bytes]] = []
     executions: list[dict[str, Any]] = []
@@ -217,12 +244,11 @@ def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[st
     ctrl = f"http://127.0.0.1:{http_port}"
     art = f"http://127.0.0.1:{artifact_port}"
     world: dict[str, Any] = dict(
-        scene="outer-warehouse",
-        digest="sha256:" + hashlib.sha256((ASSETS / "warehouse.xml").read_bytes()).hexdigest(),
+        scene=scene,
+        digest="sha256:" + hashlib.sha256((assets / model).read_bytes()).hexdigest(),
         restricted=True,
     )
     stores = {}
-    outcomes = []
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def get(url: str) -> Any:
@@ -272,7 +298,9 @@ def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[st
                 request: dict[str, Any], current: EmbodiedMemoryStore = store
             ) -> dict[str, Any]:
                 """Route the Node invocation to its own local simulation and receipt store."""
-                return execute_trip(current, request, world=world, log=executions)
+                return execute_trip(
+                    current, request, world=world, log=executions, assets=assets, origin=origin
+                )
 
             server = gate._make_node_fixture_server(store, {}, [], deliver)
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -286,7 +314,7 @@ def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[st
                     artifact_origin=art,
                     local_port=server.server_port,
                     state_dir=state,
-                    passage_id="near_door",
+                    passage_id=passage,
                     delivery_profile=(SCOPED_FAILURE_PROVIDER_ID, FAILURE_EPISODE_V2_SCHEMA),
                 )
             )
@@ -297,6 +325,23 @@ def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[st
             children,
             label="carriers reachable",
         )
+        yield DeliveryCluster(ctrl, art, stores, world, executions, children, get, opener)
+
+
+def cohort(root: Path, args: argparse.Namespace, isolated: bool) -> list[dict[str, Any]]:
+    """Run S1–S3 together or S4 against an independent catalog preserving the first cohort."""
+    outcomes = []
+    with delivery_cluster(
+        root,
+        args,
+        assets=ASSETS,
+        model="warehouse.xml",
+        scene="outer-warehouse",
+        origin="pickup",
+        passage="near_door",
+    ) as run:
+        ctrl, art, stores, world = run.ctrl, run.art, run.stores, run.world
+        executions, children, get, opener = run.executions, run.children, run.get, run.opener
         if isolated:
             synthetic = {
                 "attempt_id": "foreign-attempt",

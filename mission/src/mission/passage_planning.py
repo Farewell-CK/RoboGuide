@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import json
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import cast
 
@@ -78,6 +80,31 @@ class PassageTask:
         return Applicability.MATCH
 
 
+@dataclass(frozen=True, slots=True)
+class PassageScope:
+    """Restrict a dedicated reader to one task profile and one pair of endpoints."""
+
+    task: PassageTask
+    origin: str
+    destination: str
+
+    @property
+    def fingerprint(self) -> str:
+        """Bind reusable snapshots to the same load, operation, robot and endpoints."""
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+
+def failure_phase(snapshot: GroundingContextSnapshot, memory: MemoryGroundingEvidence) -> str:
+    """Recover the review disposition frozen with this verified representative."""
+    for gap in snapshot.gaps:
+        if gap.source == memory.evidence_id and gap.code in {
+            "failure_expired",
+            "failure_needs_review",
+        }:
+            return gap.code.removeprefix("failure_")
+    return "active"
+
+
 def passage_sample_order(item: StateGroundingEvidence) -> int:
     """Order a channel sample by Controller receipt discounted by its native age."""
     return item.received_at_ms - cast(int, cast(JSONObject, item.value)["sample_age_ms"])
@@ -117,6 +144,10 @@ def select_passage_route(
     destination: str,
 ) -> SceneRouteOption:
     """Choose the shortest eligible route for this endpoint pair, or hold without dispatch."""
+    if "#passage-scope=" in snapshot.selection_policy_ref:
+        expected = PassageScope(task, origin, destination).fingerprint
+        if not snapshot.selection_policy_ref.endswith("#passage-scope=" + expected):
+            raise PassagePlanningBlocked("passage_scope_mismatch")
     topology = snapshot.scene_topology
     if topology is None:
         raise PassagePlanningBlocked("passage_topology_unavailable")
@@ -158,7 +189,7 @@ def select_passage_route(
             opening is not None and clears_failure(memory, cast(JSONObject, opening.value))
         ):
             continue
-        if match is Applicability.UNKNOWN:
+        if match is Applicability.UNKNOWN or failure_phase(snapshot, memory) != "active":
             uncertain.add(pid)
         else:
             blocked.add(pid)
@@ -175,3 +206,33 @@ def select_passage_route(
     if not uncertain.isdisjoint(best.via_passages):
         raise PassagePlanningBlocked("passage_conditions_unknown")
     return best
+
+
+def indexed_failures_changed(
+    original: GroundingContextSnapshot, current: GroundingContextSnapshot
+) -> bool:
+    """Guard delayed approval against a changed selection, group or local review decision."""
+    if not any(
+        tag in policy
+        for tag in ("#failure-index=", "#review=")
+        for policy in (original.selection_policy_ref, current.selection_policy_ref)
+    ):
+        return False
+    if original.selection_policy_ref != current.selection_policy_ref or any(
+        gap.code in PASSAGE_COVERAGE_GAPS for gap in current.gaps
+    ):
+        return True
+
+    def identity(snapshot: GroundingContextSnapshot) -> tuple[object, ...]:
+        """Compare stable identities without crossing observation clock domains."""
+        return (
+            snapshot.scene_topology,
+            tuple(
+                m.evidence_id
+                for m in snapshot.memory_evidence
+                if m.payload_schema in {FAILURE_EPISODE_SCHEMA, FAILURE_EPISODE_V2_SCHEMA}
+            ),
+            tuple(g for g in snapshot.gaps if g.code.startswith("failure_")),
+        )
+
+    return identity(original) != identity(current)

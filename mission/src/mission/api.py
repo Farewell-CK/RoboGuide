@@ -291,6 +291,8 @@ def build_engine(
             admitted_world_payload_schemas=(service_settings.grounding_world_payload_schemas),
             admitted_memory_providers=service_settings.grounding_admitted_memory_providers,
             expected_world_digest=service_settings.grounding_expected_world_digest,
+            failure_index_enabled=service_settings.grounding_failure_index_enabled,
+            failure_deadlines=service_settings.grounding_failure_deadlines,
             admitted_memory_content_schemas=(service_settings.grounding_memory_content_schemas),
             max_gaps=service_settings.max_grounding_gaps,
             entity_planning_enabled=service_settings.entity_planning_enabled,
