@@ -17,6 +17,7 @@ from mission.contract_values import (
     MISSION_PLAN_ACTOR_VERSION,
     MISSION_PLAN_CAPACITY_VERSION,
     MISSION_PLAN_MEMORY_VERSION,
+    MISSION_PLAN_OBSERVATION_VIEW_VERSION,
     MISSION_PLAN_SCOPED_MEMORY_VERSION,
     MISSION_PLAN_VERSION,
     JSONObject,
@@ -41,12 +42,14 @@ def _canonical_provider_version(schema: JSONObject) -> str:
         MISSION_PLAN_VERSION,
         MISSION_PLAN_MEMORY_VERSION,
         MISSION_PLAN_CAPACITY_VERSION,
+        MISSION_PLAN_OBSERVATION_VIEW_VERSION,
         MISSION_PLAN_SCOPED_MEMORY_VERSION,
     ):
         raise ProviderMissionPlanError(
             "provider MissionPlan adapter requires "
             f"{MISSION_PLAN_VERSION}, explicit {MISSION_PLAN_MEMORY_VERSION} "
-            f"or {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_SCOPED_MEMORY_VERSION}"
+            f"{MISSION_PLAN_CAPACITY_VERSION}, {MISSION_PLAN_SCOPED_MEMORY_VERSION} "
+            f"or {MISSION_PLAN_OBSERVATION_VIEW_VERSION}"
         )
     return selected
 
@@ -204,6 +207,12 @@ def _restrict_dependent_fields(provider: JSONObject, *, restrict_satisfaction: b
     fields = _object(view.get("properties"), "shared_view.properties")
     bindings = _object(fields.get("bindings"), "shared_view.bindings")
     binding = _object(bindings.get("items"), "shared_view.bindings.items")
+    properties = _object(binding.get("properties"), "binding.properties")
+    field = _object(properties.get("field"), "binding.field")
+    declared = _array(field.get("enum"), "binding.field.enum")
+    state_fields = [name for name in declared if name != "execution"]
+    if "execution" not in declared or not state_fields:
+        raise ProviderMissionPlanError("canonical Group view field vocabulary is incomplete")
     nonblank: JSONObject = {"type": "string", "minLength": 1, "pattern": r"\S"}
     bindings["items"] = {
         "anyOf": [
@@ -217,7 +226,7 @@ def _restrict_dependent_fields(provider: JSONObject, *, restrict_satisfaction: b
             _strict_branch(
                 binding,
                 "context_role_id",
-                field={"enum": ["pose", "velocity"]},
+                field={"enum": state_fields},
                 state_export_id=nonblank,
                 payload_schema=nonblank,
             ),
@@ -280,11 +289,12 @@ def build_mission_plan_provider_schema(
 def _check_compact_planner_contract(schema: JSONObject, profile: str) -> None:
     """Limit the compact Planner wire format to the exact maintained contract."""
     if (
-        _canonical_provider_version(schema) != MISSION_PLAN_CAPACITY_VERSION
+        _canonical_provider_version(schema)
+        not in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_OBSERVATION_VIEW_VERSION}
         or profile != HOST_OBJECTIVE_PROFILE
     ):
         raise ProviderMissionPlanError(
-            "compact Planner output requires v0.10 and host-objective-v1"
+            "compact Planner output requires v0.10 or v0.12 and host-objective-v1"
         )
 
 

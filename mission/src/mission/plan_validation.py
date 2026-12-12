@@ -36,8 +36,8 @@ def draft_recovery_feedback(previous: JSONObject, errors: list[JSONObject]) -> J
             )
         elif ".shared_view.bindings[" in message:
             hints.append(
-                "For execution set state_export_id and payload_schema to null. For pose or "
-                "velocity copy both nonblank values from the matching field in "
+                "For execution set state_export_id and payload_schema to null. For pose, velocity, "
+                "or observation (v0.12 only), copy both nonblank values from the matching field in "
                 "capability_catalog.state_exports (v0.4). If no trusted contract is supplied, "
                 "preserve the gap. Never guess identifiers or substitute execution."
             )
@@ -47,7 +47,7 @@ def draft_recovery_feedback(previous: JSONObject, errors: list[JSONObject]) -> J
                 "independent. An actual handoff needs sequential-handoff and depends_on. "
                 "For real cooperation supply shared_view with boolean include_freshness, "
                 "nonempty unique bindings (context_role_id, field) and executable relations. "
-                "Do not substitute execution for required pose or velocity exports."
+                "Do not substitute execution for required pose, velocity, or observation exports."
             )
         elif message.endswith(
             (

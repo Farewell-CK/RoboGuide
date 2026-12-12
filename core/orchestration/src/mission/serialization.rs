@@ -28,6 +28,7 @@ fn has_binding_semantics(plan: &MissionPlan) -> bool {
             | domain::MISSION_PLAN_SCHEMA_V0_9
             | domain::MISSION_PLAN_SCHEMA_V0_10
             | domain::MISSION_PLAN_SCHEMA_V0_11
+            | domain::MISSION_PLAN_SCHEMA_V0_12
     )
 }
 
@@ -109,7 +110,7 @@ fn normalized_mission_plan_json(plan: &MissionPlan) -> serde_json::Value {
                             "parameters": intent.parameters().iter().map(|(key, value)| (key.clone(), execution_value_json(value))).collect::<serde_json::Map<_,_>>(),
                         }
                     });
-                    if matches!(plan.schema_version(), domain::MISSION_PLAN_SCHEMA_V0_9 | domain::MISSION_PLAN_SCHEMA_V0_10 | domain::MISSION_PLAN_SCHEMA_V0_11) {
+                    if matches!(plan.schema_version(), domain::MISSION_PLAN_SCHEMA_V0_9 | domain::MISSION_PLAN_SCHEMA_V0_10 | domain::MISSION_PLAN_SCHEMA_V0_11 | domain::MISSION_PLAN_SCHEMA_V0_12) {
                         value["requirements"]["memories"] = serde_json::json!(role.memories());
                     }
                     value
@@ -190,6 +191,7 @@ fn is_v0_6_compatible(plan: &MissionPlan) -> bool {
             | domain::MISSION_PLAN_SCHEMA_V0_9
             | domain::MISSION_PLAN_SCHEMA_V0_10
             | domain::MISSION_PLAN_SCHEMA_V0_11
+            | domain::MISSION_PLAN_SCHEMA_V0_12
     ) {
         return false;
     }
@@ -448,6 +450,7 @@ fn group_view_field_name(field: domain::GroupViewField) -> &'static str {
     match field {
         domain::GroupViewField::Pose => "pose",
         domain::GroupViewField::Velocity => "velocity",
+        domain::GroupViewField::Observation => "observation",
         domain::GroupViewField::Execution => "execution",
     }
 }

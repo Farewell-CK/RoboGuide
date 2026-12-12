@@ -53,16 +53,19 @@ def test_memory_prerequisites_survive_parse_checkpoint_and_round_trip() -> None:
     assert MissionPlan.from_json(admitted.to_json()) == admitted
 
 
-def test_scoped_typed_source_requires_exact_v011_and_preserves_canonical_bytes() -> None:
+@pytest.mark.parametrize("schema_version", ["v0.11", "v0.12"])
+def test_scoped_typed_source_preserves_canonical_bytes(schema_version: str) -> None:
     """Only semantic source meaning is added; provider, Node and deployment choices stay absent."""
     from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
     document = plan()
-    document["schema_version"] = "roboguide.mission-plan/v0.11"
+    document["schema_version"] = "roboguide.mission-plan/" + schema_version
     memory = cast(list[JSONObject], requirements(document)["memories"])[0]
     memory["kind"] = "spatial"
     memory["source_contract"] = "scoped_typed_map"
-    schema = json.loads(Path("contracts/mission/v0.11/mission-plan.schema.json").read_bytes())
+    schema = json.loads(
+        Path(f"contracts/mission/{schema_version}/mission-plan.schema.json").read_bytes()
+    )
     Draft202012Validator(schema).validate(document)
     parsed = MissionPlan.from_json(document)
     assert parsed.to_json() == document
@@ -77,7 +80,10 @@ def test_scoped_typed_source_requires_exact_v011_and_preserves_canonical_bytes()
         MissionPlan.from_json(document)
 
 
-def test_scoped_source_survives_provider_dto_without_compatibility_downgrade() -> None:
+@pytest.mark.parametrize("schema_version", ["v0.11", "v0.12"])
+def test_scoped_source_survives_provider_dto_without_compatibility_downgrade(
+    schema_version: str,
+) -> None:
     """Nullable provider adaptation must retain the source gate under its exact selected schema."""
     from mission.provider_mission_plan import (
         ProviderMissionPlanError,
@@ -86,12 +92,14 @@ def test_scoped_source_survives_provider_dto_without_compatibility_downgrade() -
     )
 
     document = plan()
-    document["schema_version"] = "roboguide.mission-plan/v0.11"
+    document["schema_version"] = "roboguide.mission-plan/" + schema_version
     memory = cast(list[JSONObject], requirements(document)["memories"])[0]
     memory.update(kind="spatial", source_contract="scoped_typed_map")
     schema = cast(
         JSONObject,
-        json.loads(Path("contracts/mission/v0.11/mission-plan.schema.json").read_bytes()),
+        json.loads(
+            Path(f"contracts/mission/{schema_version}/mission-plan.schema.json").read_bytes()
+        ),
     )
     provider = copy.deepcopy(document)
     for task in cast(list[JSONObject], provider["tasks"]):

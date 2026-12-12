@@ -88,6 +88,9 @@ pub enum GroupViewField {
     Pose,
     /// Member velocity in the declared shared frame.
     Velocity,
+    /// Opaque observation selected by exact State export identity and payload schema.
+    #[serde(rename = "observation")]
+    Observation,
     /// Member execution lifecycle state.
     Execution,
 }
@@ -293,7 +296,7 @@ impl GroupViewBinding {
     /// Validates whether this binding uses the authority appropriate to its field.
     fn validate(&self) -> Result<(), DomainError> {
         match self.field {
-            GroupViewField::Pose | GroupViewField::Velocity => {
+            GroupViewField::Pose | GroupViewField::Velocity | GroupViewField::Observation => {
                 if self
                     .state_export_id
                     .as_deref()
@@ -305,7 +308,7 @@ impl GroupViewBinding {
                 {
                     return Err(DomainError::InvalidMissionPlan {
                         reason:
-                            "spatial Group view fields require a State export and payload schema"
+                            "State-backed Group view fields require a State export and payload schema"
                                 .to_string(),
                     });
                 }

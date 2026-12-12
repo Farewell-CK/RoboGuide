@@ -9,11 +9,11 @@ use domain::{
     GroupViewBinding, GroupViewField, MISSION_PLAN_SCHEMA_V0_2, MISSION_PLAN_SCHEMA_V0_3,
     MISSION_PLAN_SCHEMA_V0_4, MISSION_PLAN_SCHEMA_V0_5, MISSION_PLAN_SCHEMA_V0_6,
     MISSION_PLAN_SCHEMA_V0_7, MISSION_PLAN_SCHEMA_V0_8, MISSION_PLAN_SCHEMA_V0_9,
-    MISSION_PLAN_SCHEMA_V0_10, MISSION_PLAN_SCHEMA_V0_11, MapId, MapRevisionId,
-    MapRevisionSelector, MissionActor, MissionGoal, MissionId, MissionPlan, OperationRef,
-    PeerChannelSpec, PhysicalEntityId, PlannedExecutionRef, PlannedTask, RelationStateRequirement,
-    ResourceRequirement, RoleId, RoleRequirement, SharedSpatialReference, TaskContinuity,
-    TaskGraph, TaskId, TaskRequirement, TaskSatisfactionBasis, TaskTiming,
+    MISSION_PLAN_SCHEMA_V0_10, MISSION_PLAN_SCHEMA_V0_11, MISSION_PLAN_SCHEMA_V0_12, MapId,
+    MapRevisionId, MapRevisionSelector, MissionActor, MissionGoal, MissionId, MissionPlan,
+    OperationRef, PeerChannelSpec, PhysicalEntityId, PlannedExecutionRef, PlannedTask,
+    RelationStateRequirement, ResourceRequirement, RoleId, RoleRequirement, SharedSpatialReference,
+    TaskContinuity, TaskGraph, TaskId, TaskRequirement, TaskSatisfactionBasis, TaskTiming,
     VerifierSatisfactionSpec,
 };
 use std::collections::BTreeMap;
@@ -75,67 +75,24 @@ fn decode_contract(json: &str) -> Result<MissionPlan, OrchestrationError> {
             | MISSION_PLAN_SCHEMA_V0_9
             | MISSION_PLAN_SCHEMA_V0_10
             | MISSION_PLAN_SCHEMA_V0_11
+            | MISSION_PLAN_SCHEMA_V0_12
     ) {
         return Err(OrchestrationError::Mission(format!(
             "unsupported MissionPlan schema {}",
             document.schema_version
         )));
     }
-    let relation_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_3
-            | MISSION_PLAN_SCHEMA_V0_4
-            | MISSION_PLAN_SCHEMA_V0_5
-            | MISSION_PLAN_SCHEMA_V0_6
-            | MISSION_PLAN_SCHEMA_V0_7
-            | MISSION_PLAN_SCHEMA_V0_8
-            | MISSION_PLAN_SCHEMA_V0_9
-            | MISSION_PLAN_SCHEMA_V0_10
-            | MISSION_PLAN_SCHEMA_V0_11
-    );
-    let mode_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_4
-            | MISSION_PLAN_SCHEMA_V0_5
-            | MISSION_PLAN_SCHEMA_V0_6
-            | MISSION_PLAN_SCHEMA_V0_7
-            | MISSION_PLAN_SCHEMA_V0_8
-            | MISSION_PLAN_SCHEMA_V0_9
-            | MISSION_PLAN_SCHEMA_V0_10
-            | MISSION_PLAN_SCHEMA_V0_11
-    );
-    let scheduling_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_5
-            | MISSION_PLAN_SCHEMA_V0_6
-            | MISSION_PLAN_SCHEMA_V0_7
-            | MISSION_PLAN_SCHEMA_V0_8
-            | MISSION_PLAN_SCHEMA_V0_9
-            | MISSION_PLAN_SCHEMA_V0_10
-            | MISSION_PLAN_SCHEMA_V0_11
-    );
-    let satisfaction_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_6
-            | MISSION_PLAN_SCHEMA_V0_7
-            | MISSION_PLAN_SCHEMA_V0_8
-            | MISSION_PLAN_SCHEMA_V0_9
-            | MISSION_PLAN_SCHEMA_V0_10
-            | MISSION_PLAN_SCHEMA_V0_11
-    );
-    let normalized_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_7
-            | MISSION_PLAN_SCHEMA_V0_8
-            | MISSION_PLAN_SCHEMA_V0_9
-            | MISSION_PLAN_SCHEMA_V0_10
-            | MISSION_PLAN_SCHEMA_V0_11
-    );
-    let scoped_contract = document.schema_version == MISSION_PLAN_SCHEMA_V0_11;
-    let capacity_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_10 | MISSION_PLAN_SCHEMA_V0_11
-    );
+    let version = document.schema_version.as_str();
+    let observation_contract = version == MISSION_PLAN_SCHEMA_V0_12;
+    let scoped_contract = observation_contract || version == MISSION_PLAN_SCHEMA_V0_11;
+    let capacity_contract = scoped_contract || version == MISSION_PLAN_SCHEMA_V0_10;
+    let memory_contract = capacity_contract || version == MISSION_PLAN_SCHEMA_V0_9;
+    let binding_semantics_contract = memory_contract || version == MISSION_PLAN_SCHEMA_V0_8;
+    let normalized_contract = binding_semantics_contract || version == MISSION_PLAN_SCHEMA_V0_7;
+    let satisfaction_contract = normalized_contract || version == MISSION_PLAN_SCHEMA_V0_6;
+    let scheduling_contract = satisfaction_contract || version == MISSION_PLAN_SCHEMA_V0_5;
+    let mode_contract = scheduling_contract || version == MISSION_PLAN_SCHEMA_V0_4;
+    let relation_contract = mode_contract || version == MISSION_PLAN_SCHEMA_V0_3;
     if !scoped_contract
         && document
             .tasks
@@ -147,13 +104,9 @@ fn decode_contract(json: &str) -> Result<MissionPlan, OrchestrationError> {
             .any(|requirement| requirement.source_contract.is_some())
     {
         return Err(OrchestrationError::Mission(
-            "scoped typed-map source declarations require exact MissionPlan v0.11".into(),
+            "scoped typed-map source declarations require MissionPlan v0.11 or later".into(),
         ));
     }
-    let memory_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_9 | MISSION_PLAN_SCHEMA_V0_10 | MISSION_PLAN_SCHEMA_V0_11
-    );
     let has_capacity = |resources: &[ResourceRequirementDocument]| {
         resources
             .iter()
@@ -196,13 +149,6 @@ fn decode_contract(json: &str) -> Result<MissionPlan, OrchestrationError> {
             "Memory prerequisites require MissionPlan v0.9".into(),
         ));
     }
-    let binding_semantics_contract = matches!(
-        document.schema_version.as_str(),
-        MISSION_PLAN_SCHEMA_V0_8
-            | MISSION_PLAN_SCHEMA_V0_9
-            | MISSION_PLAN_SCHEMA_V0_10
-            | MISSION_PLAN_SCHEMA_V0_11
-    );
     let MissionDocument {
         id,
         objective,
@@ -221,6 +167,7 @@ fn decode_contract(json: &str) -> Result<MissionPlan, OrchestrationError> {
                 relation_contract,
                 mode_contract,
                 binding_semantics_contract,
+                observation_contract,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -279,7 +226,9 @@ fn decode_contract(json: &str) -> Result<MissionPlan, OrchestrationError> {
     if normalized_contract {
         MissionPlan::new_with_actors(goal, actors, graph, contexts)
             .map(|plan| {
-                if scoped_contract {
+                if observation_contract {
+                    plan.with_v0_12_contract()
+                } else if scoped_contract {
                     plan.with_v0_11_contract()
                 } else if capacity_contract {
                     plan.with_v0_10_contract()
@@ -304,6 +253,7 @@ fn context_from_document(
     relation_contract: bool,
     mode_contract: bool,
     binding_semantics_contract: bool,
+    observation_contract: bool,
 ) -> Result<CoordinationContext, OrchestrationError> {
     let context_id = CoordinationContextId::new(context.id)
         .map_err(|error| OrchestrationError::Mission(error.to_string()))?;
@@ -391,7 +341,7 @@ fn context_from_document(
     }
     let shared_view = context
         .shared_view
-        .map(shared_view_from_document)
+        .map(|view| shared_view_from_document(view, observation_contract))
         .transpose()?;
     let peer_channel = context.peer_channel.map(peer_channel_from_document);
     CoordinationContext::new_with_coordination(
@@ -884,6 +834,7 @@ fn coupling_mode_from_document(
 /// Converts a wire shared view into its typed domain declaration.
 fn shared_view_from_document(
     view: SharedViewDocument,
+    observation_contract: bool,
 ) -> Result<GroupSharedViewSpec, OrchestrationError> {
     let bindings = view
         .bindings
@@ -892,6 +843,12 @@ fn shared_view_from_document(
             let field = match binding.field.as_str() {
                 "pose" => GroupViewField::Pose,
                 "velocity" => GroupViewField::Velocity,
+                "observation" if observation_contract => GroupViewField::Observation,
+                "observation" => {
+                    return Err(OrchestrationError::Mission(
+                        "Group shared view field observation requires MissionPlan v0.12".into(),
+                    ));
+                }
                 "execution" => GroupViewField::Execution,
                 unknown => {
                     return Err(OrchestrationError::Mission(format!(
@@ -911,21 +868,25 @@ fn shared_view_from_document(
                     }
                     Ok(GroupViewBinding::new_execution(context_role_id))
                 }
-                GroupViewField::Pose | GroupViewField::Velocity => GroupViewBinding::new(
-                    context_role_id,
-                    field,
-                    binding.state_export_id.ok_or_else(|| {
-                        OrchestrationError::Mission(
-                            "spatial Group view binding requires state_export_id".to_string(),
-                        )
-                    })?,
-                    binding.payload_schema.ok_or_else(|| {
-                        OrchestrationError::Mission(
-                            "spatial Group view binding requires payload_schema".to_string(),
-                        )
-                    })?,
-                )
-                .map_err(|error| OrchestrationError::Mission(error.to_string())),
+                GroupViewField::Pose | GroupViewField::Velocity | GroupViewField::Observation => {
+                    GroupViewBinding::new(
+                        context_role_id,
+                        field,
+                        binding.state_export_id.ok_or_else(|| {
+                            OrchestrationError::Mission(
+                                "State-backed Group view binding requires state_export_id"
+                                    .to_string(),
+                            )
+                        })?,
+                        binding.payload_schema.ok_or_else(|| {
+                            OrchestrationError::Mission(
+                                "State-backed Group view binding requires payload_schema"
+                                    .to_string(),
+                            )
+                        })?,
+                    )
+                    .map_err(|error| OrchestrationError::Mission(error.to_string()))
+                }
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
