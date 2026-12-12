@@ -22,7 +22,26 @@ def draft_recovery_feedback(previous: JSONObject, errors: list[JSONObject]) -> J
         message = error.get("message")
         if error.get("stage") != "plan_validation" or not isinstance(message, str):
             continue
-        if message.endswith(("requires a Group shared view", "requires an execution relation")):
+        if ".satisfaction.verifier" in message:
+            hints.append(
+                "Match satisfaction.basis to the required evidence. execution-report requires "
+                "verifier=null. verifier-evidence requires a verifier object with a declared "
+                "contract, predicate and max_evidence_age_ms. Never downgrade required evidence."
+            )
+        elif ".relations[" in message and message.endswith(".reference must be an object"):
+            hints.append(
+                "shared-spatial-reference requires a reference object with grounded map_id, "
+                "revision_id and frame_id. For requires-active use reference=null. "
+                "Never invent a frame or change the relation to hide a missing reference."
+            )
+        elif ".shared_view.bindings[" in message:
+            hints.append(
+                "For execution set state_export_id and payload_schema to null. For pose or "
+                "velocity copy both nonblank values from the matching field in "
+                "capability_catalog.state_exports (v0.4). If no trusted contract is supplied, "
+                "preserve the gap. Never guess identifiers or substitute execution."
+            )
+        elif message.endswith(("requires a Group shared view", "requires an execution relation")):
             hints.append(
                 "Check Context coupling_mode and Task overrides. Parallel work alone needs "
                 "independent. An actual handoff needs sequential-handoff and depends_on. "
