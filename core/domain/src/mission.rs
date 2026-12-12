@@ -346,6 +346,9 @@ pub struct MissionPlan {
     /// Retains explicit semantic scoped-map admission even when its first input set is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     declared_scoped_memory_contract: bool,
+    /// Retains explicit v0.12 admission even when no observations are selected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    declared_observation_view_contract: bool,
 }
 
 impl MissionPlan {
@@ -550,6 +553,7 @@ impl MissionPlan {
             declared_memory_contract: false,
             declared_capacity_contract: false,
             declared_scoped_memory_contract: false,
+            declared_observation_view_contract: false,
         })
     }
 
@@ -581,11 +585,28 @@ impl MissionPlan {
         self
     }
 
+    /// Retains the observation view contract and all earlier normalized plan features.
+    pub fn with_v0_12_contract(mut self) -> Self {
+        self = self.with_v0_11_contract();
+        self.declared_observation_view_contract = true;
+        self
+    }
+
     /// Returns the minimum wire schema able to represent this domain shape.
     ///
     /// Retains an admitted v0.8 version even when optional binding semantics are empty.
     /// Legacy plans without them remain serializable as v0.7.
     pub fn schema_version(&self) -> &'static str {
+        if self.declared_observation_view_contract
+            || self
+                .contexts
+                .iter()
+                .filter_map(CoordinationContext::shared_view)
+                .flat_map(GroupSharedViewSpec::bindings)
+                .any(|binding| binding.field() == GroupViewField::Observation)
+        {
+            return MISSION_PLAN_SCHEMA_V0_12;
+        }
         if self.declared_scoped_memory_contract
             || self
                 .task_graph

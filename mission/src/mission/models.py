@@ -22,17 +22,21 @@ from mission.contract_values import (
     EXECUTABLE_RELATION_KINDS,
     GROUP_VIEW_FIELDS,
     MAP_ID_PATTERN,
-    MISSION_PLAN_ACTOR_VERSION,
+    MISSION_PLAN_ACTOR_VERSIONS,
+    MISSION_PLAN_BINDING_VERSIONS,
     MISSION_PLAN_CAPACITY_VERSION,
+    MISSION_PLAN_CAPACITY_VERSIONS,
     MISSION_PLAN_COMPAT_VERSION,
     MISSION_PLAN_COUPLING_VERSION,
     MISSION_PLAN_MEMORY_VERSION,
+    MISSION_PLAN_OBSERVATION_VIEW_VERSION,
     MISSION_PLAN_SATISFACTION_VERSION,
     MISSION_PLAN_SCHEDULING_VERSION,
     MISSION_PLAN_SCOPED_MEMORY_VERSION,
     MISSION_PLAN_VERSION,
     RELATION_KINDS,
     RESOURCE_KINDS,
+    SUPPORTED_MISSION_PLAN_VERSIONS,
     U32_MAX,
     U64_MAX,
     JSONObject,
@@ -91,6 +95,8 @@ __all__ = [
     "MISSION_PLAN_MEMORY_VERSION",
     "MISSION_PLAN_CAPACITY_VERSION",
     "MISSION_PLAN_SCOPED_MEMORY_VERSION",
+    "MISSION_PLAN_OBSERVATION_VIEW_VERSION",
+    "SUPPORTED_MISSION_PLAN_VERSIONS",
     "MissionActor",
     "MissionContext",
     "MissionPlan",
@@ -132,15 +138,7 @@ class MissionActor:
         _bounded_keys(
             item,
             {"id"},
-            {"physical_entity"}
-            if version
-            in {
-                MISSION_PLAN_VERSION,
-                MISSION_PLAN_MEMORY_VERSION,
-                MISSION_PLAN_CAPACITY_VERSION,
-                MISSION_PLAN_SCOPED_MEMORY_VERSION,
-            }
-            else set(),
+            {"physical_entity"} if version in MISSION_PLAN_BINDING_VERSIONS else set(),
             path,
         )
         entity = (
@@ -153,25 +151,14 @@ class MissionActor:
     def to_json(self, version: str) -> JSONObject:
         """Serialize one logical Actor declaration."""
         result: JSONObject = {"id": self.actor_id}
-        if self.physical_entity is not None and version in {
-            MISSION_PLAN_VERSION,
-            MISSION_PLAN_MEMORY_VERSION,
-            MISSION_PLAN_CAPACITY_VERSION,
-            MISSION_PLAN_SCOPED_MEMORY_VERSION,
-        }:
+        if self.physical_entity is not None and version in MISSION_PLAN_BINDING_VERSIONS:
             result["physical_entity"] = self.physical_entity
         return result
 
 
 def _actor_contract(version: str) -> bool:
     """Return whether the version declares Mission actors (v0.7+)."""
-    return version in {
-        MISSION_PLAN_ACTOR_VERSION,
-        MISSION_PLAN_VERSION,
-        MISSION_PLAN_MEMORY_VERSION,
-        MISSION_PLAN_CAPACITY_VERSION,
-        MISSION_PLAN_SCOPED_MEMORY_VERSION,
-    }
+    return version in MISSION_PLAN_ACTOR_VERSIONS
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,17 +218,7 @@ class MissionPlan:
         item = _object(value, "mission_plan")
         _exact_keys(item, {"schema_version", "mission", "contexts", "tasks"}, "mission_plan")
         version = _text(item["schema_version"], "schema_version")
-        if version not in {
-            MISSION_PLAN_COMPAT_VERSION,
-            MISSION_PLAN_COUPLING_VERSION,
-            MISSION_PLAN_SCHEDULING_VERSION,
-            MISSION_PLAN_SATISFACTION_VERSION,
-            MISSION_PLAN_ACTOR_VERSION,
-            MISSION_PLAN_VERSION,
-            MISSION_PLAN_MEMORY_VERSION,
-            MISSION_PLAN_CAPACITY_VERSION,
-            MISSION_PLAN_SCOPED_MEMORY_VERSION,
-        }:
+        if version not in SUPPORTED_MISSION_PLAN_VERSIONS:
             raise MissionPlanError(f"unsupported schema_version: {version}")
         tasks = tuple(
             MissionTask.from_json(task, f"tasks[{index}]", version)
@@ -289,12 +266,7 @@ class MissionPlan:
             context_roles = {role.role_id: role for role in task_context.roles}
             for role in task.roles:
                 if role.context_role is None:
-                    if self.schema_version in {
-                        MISSION_PLAN_VERSION,
-                        MISSION_PLAN_MEMORY_VERSION,
-                        MISSION_PLAN_CAPACITY_VERSION,
-                        MISSION_PLAN_SCOPED_MEMORY_VERSION,
-                    }:
+                    if self.schema_version in MISSION_PLAN_BINDING_VERSIONS:
                         raise MissionPlanError(
                             f"task {task.task_id} role {role.role_id} lacks context role"
                         )
@@ -307,10 +279,7 @@ class MissionPlan:
                 for demand in role.resources:
                     if demand.allocation_mode != "divisible":
                         continue
-                    if self.schema_version not in {
-                        MISSION_PLAN_CAPACITY_VERSION,
-                        MISSION_PLAN_SCOPED_MEMORY_VERSION,
-                    }:
+                    if self.schema_version not in MISSION_PLAN_CAPACITY_VERSIONS:
                         raise MissionPlanError(
                             "shared resource declarations require exact MissionPlan v0.10"
                         )
@@ -332,8 +301,7 @@ class MissionPlan:
         for context in self.contexts:
             for context_role in context.roles:
                 if context_role.resource_envelope and (
-                    self.schema_version
-                    not in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_SCOPED_MEMORY_VERSION}
+                    self.schema_version not in MISSION_PLAN_CAPACITY_VERSIONS
                     or len(context_role.resource_envelope) > 1
                     or any(
                         limit.kind != "compute" or limit.allocation_mode != "divisible"

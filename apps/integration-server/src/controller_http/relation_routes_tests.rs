@@ -94,16 +94,28 @@ fn register_coop_nodes(
                     resources: Vec::new(),
                     metadata: Default::default(),
                     node_contract_version: "roboguide.node.v0.3".into(),
-                    state_exports: vec![StateExportDescriptor {
-                        export_id: "safety-pose".into(),
-                        local_system_id: "safety".into(),
-                        object_class: StateObjectClass::Node as i32,
-                        object_type: "pose".into(),
-                        object_id: "cane-a".into(),
-                        semantic: StateSemantic::Reported as i32,
-                        payload_schema: "roboguide.pose/v1".into(),
-                        valid_for_ms: 60_000,
-                    }],
+                    state_exports: vec![
+                        StateExportDescriptor {
+                            export_id: "safety-pose".into(),
+                            local_system_id: "safety".into(),
+                            object_class: StateObjectClass::Node as i32,
+                            object_type: "pose".into(),
+                            object_id: "cane-a".into(),
+                            semantic: StateSemantic::Reported as i32,
+                            payload_schema: "roboguide.pose/v1".into(),
+                            valid_for_ms: 60_000,
+                        },
+                        StateExportDescriptor {
+                            export_id: "zone-status".into(),
+                            local_system_id: "safety".into(),
+                            object_class: StateObjectClass::Node as i32,
+                            object_type: "zone-status".into(),
+                            object_id: "cane-a".into(),
+                            semantic: StateSemantic::Reported as i32,
+                            payload_schema: "test.zone/v1".into(),
+                            valid_for_ms: 60_000,
+                        },
+                    ],
                     memory_providers: Vec::new(),
                     capability_profiles: Vec::new(),
                     operation_support: Vec::new(),
@@ -977,4 +989,99 @@ async fn relation_violation_engages_safety_hold_and_rejects_reconcile() {
     )
     .await;
     assert!(rejected.starts_with("HTTP/1.1 409"), "{rejected}");
+}
+
+/// Admits an observation through HTTP, selects live State, and restores the exact plan from SQL.
+#[tokio::test]
+async fn observation_shared_view_survives_http_admission_and_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = state::SqliteEventLog::open(directory.path().join("events.sqlite3")).unwrap();
+    let controller = controller(&log);
+    let now = runtime::SystemMonotonicClock::new().now();
+    register_coop_nodes(&controller, "obs", now.as_millis());
+    let admin = scoped_principal(RECOVERY_ADMIN_ROLE, "*");
+    let legacy = concurrent_cooperation_plan("mission-observation");
+    let base = orchestration::decode_mission_plan(&legacy.to_string()).unwrap();
+    let mut plan = orchestration::mission_plan_document(&base.with_v0_12_contract());
+    plan["contexts"][0]["shared_view"]["bindings"][0] = serde_json::json!({
+        "context_role_id":"safety", "field":"observation",
+        "state_export_id":"zone-status", "payload_schema":"test.zone/v1"
+    });
+    let submit = route(
+        &controller,
+        &log,
+        &admin,
+        &request(
+            "POST",
+            "/v1/missions",
+            &serde_json::to_vec(&plan).unwrap(),
+            None,
+        ),
+    )
+    .await;
+    assert!(submit.starts_with("HTTP/1.1 202"), "{submit}");
+    let restored = restore_controller_from_log(&log, now.as_millis() + 1);
+    let mission = domain::MissionId::new("mission-observation").unwrap();
+    assert_eq!(
+        orchestration::mission_plan_document(
+            restored
+                .lock()
+                .unwrap()
+                .orchestrator
+                .execution(&mission)
+                .unwrap()
+                .plan()
+        ),
+        plan
+    );
+
+    let payload = serde_json::json!({"occupied":false,"valid":false});
+    controller
+        .lock()
+        .unwrap()
+        .bridge
+        .consume(
+            GrpcNodeEvent::NodeMessage {
+                node_id: "cane-a".into(),
+                session_id: "session-cane-obs".into(),
+                message: NodeMessage {
+                    message: Some(NodePayload::StateObservationBatch(StateObservationBatch {
+                        session_id: "session-cane-obs".into(),
+                        sequence: 2,
+                        observations: vec![StateObservation {
+                            export_id: "zone-status".into(),
+                            json_value: serde_json::to_vec(&payload).unwrap(),
+                            ..Default::default()
+                        }],
+                    })),
+                },
+            },
+            runtime::SystemMonotonicClock::new().now(),
+            &domain::CorrelationId::new("obs-status").unwrap(),
+        )
+        .unwrap();
+    let response = route(
+        &controller,
+        &log,
+        &admin,
+        &request(
+            "GET",
+            "/v1/missions/mission-observation/shared-view?context_id=guidance-context",
+            b"",
+            None,
+        ),
+    )
+    .await;
+    let (status, body) = parse_http_json(&response);
+    assert!(status.starts_with("HTTP/1.1 200"), "{response}");
+    let entry = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["field"] == "observation")
+        .unwrap();
+    assert_eq!(entry["state_export_id"], "zone-status");
+    assert_eq!(entry["payload_schema"], "test.zone/v1");
+    assert_eq!(entry["freshness"], "Fresh");
+    assert_eq!(entry["record"]["value"], payload);
 }

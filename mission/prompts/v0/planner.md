@@ -199,8 +199,10 @@ A Group shared view declares exactly what the cooperation consumes:
 - An execution-only view is appropriate only when the actual cooperation needs execution state
   alone. It cannot substitute for required pose or velocity sharing or justify otherwise unnecessary
   cooperation.
-- Every `pose` or `velocity` binding requires a nonblank `state_export_id` and `payload_schema`
-  explicitly supplied by a trusted state contract in the planning input. Never guess deployment
+- `pose`, `velocity`, and (only in `roboguide.mission-plan/v0.12`) `observation` are State-backed.
+  Each requires exact nonblank `state_export_id` and `payload_schema` values for that field from
+  `capability_catalog.state_exports` (v0.4) or explicitly supplied by a trusted state contract in
+  the planning input. Never substitute execution or null for an observation. Never guess deployment
   identifiers, use placeholder strings, or treat null as a valid pose/velocity export declaration.
   A capability name, robot label, or operation/resource profile does not supply a State contract.
 - When a required State contract is absent, preserve the real state-sharing requirement and expose

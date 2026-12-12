@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from mission.contract_values import MISSION_PLAN_CAPACITY_VERSION
+from mission.contract_values import (
+    MISSION_PLAN_CAPACITY_VERSION,
+    MISSION_PLAN_OBSERVATION_VIEW_VERSION,
+)
 from mission.provider_mission_plan import (
     ECHO_OBJECTIVE_PROFILE,
     HOST_OBJECTIVE_PROFILE,
@@ -122,11 +125,12 @@ class MissionSettings:
         if self.provider_plan_profile not in PROVIDER_PLAN_PROFILES:
             raise MissionConfigError("unsupported mission.provider_plan_profile")
         if self.llm.planner_compact_output and (
-            self.contract_version != MISSION_PLAN_CAPACITY_VERSION
+            self.contract_version
+            not in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_OBSERVATION_VIEW_VERSION}
             or self.provider_plan_profile != HOST_OBJECTIVE_PROFILE
         ):
             raise MissionConfigError(
-                "mission.llm.planner_compact_output requires MissionPlan v0.10 and "
+                "mission.llm.planner_compact_output requires MissionPlan v0.10 or v0.12 and "
                 "host-objective-v1"
             )
 

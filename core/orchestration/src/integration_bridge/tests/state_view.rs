@@ -5,6 +5,59 @@ use super::*;
 /// A Group view selects exact authorized exports and exposes receive-time freshness states.
 #[test]
 fn group_shared_view_uses_exact_export_schema_and_freshness() {
+    check_group_view(&view_fixture(), domain::GroupViewField::Pose);
+}
+
+/// Exercises the same opaque State selection with a v0.12 observation and an unrelated export.
+#[test]
+fn observation_shared_view_preserves_exact_export_and_freshness() {
+    let plan = crate::decode_mission_plan(&observation_document().to_string()).unwrap();
+    check_group_view(&plan, domain::GroupViewField::Observation);
+}
+
+/// Verifies canonical serialization, the version fence and both nonblank State selectors.
+#[test]
+fn observation_binding_requires_v012_and_round_trips() {
+    let document = observation_document();
+    let plan = crate::decode_mission_plan(&document.to_string()).unwrap();
+    assert_eq!(crate::mission_plan_document(&plan), document);
+    for version in [
+        domain::MISSION_PLAN_SCHEMA_V0_10,
+        domain::MISSION_PLAN_SCHEMA_V0_11,
+    ] {
+        let mut old = document.clone();
+        old["schema_version"] = version.into();
+        let error = crate::decode_mission_plan(&old.to_string()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("observation requires MissionPlan v0.12"),
+            "{error}"
+        );
+    }
+    for key in ["state_export_id", "payload_schema"] {
+        let mut invalid = document.clone();
+        invalid["contexts"][0]["shared_view"]["bindings"][0][key] = " ".into();
+        assert!(crate::decode_mission_plan(&invalid.to_string()).is_err());
+        invalid["contexts"][0]["shared_view"]["bindings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(crate::decode_mission_plan(&invalid.to_string()).is_err());
+    }
+}
+
+/// Upgrades the same fixture and checks version retention even before selecting an observation.
+fn observation_document() -> serde_json::Value {
+    let mut doc = crate::mission_plan_document(&view_fixture().with_v0_12_contract());
+    let decoded = crate::decode_mission_plan(&doc.to_string()).unwrap();
+    assert_eq!(decoded.schema_version(), domain::MISSION_PLAN_SCHEMA_V0_12);
+    doc["contexts"][0]["shared_view"]["bindings"][0]["field"] = "observation".into();
+    doc
+}
+
+/// Returns the legacy view used to compare exact State selection across versions.
+fn view_fixture() -> domain::MissionPlan {
     let source =
         include_str!("../../../../../scenarios/execution-relations-v0.1/mission-plan.json");
     let mut document: serde_json::Value =
@@ -28,7 +81,11 @@ fn group_shared_view_uses_exact_export_schema_and_freshness() {
         ],
         "include_freshness": true
     });
-    let plan = crate::decode_mission_plan(&document.to_string()).expect("v0.4 plan validates");
+    crate::decode_mission_plan(&document.to_string()).expect("v0.4 plan validates")
+}
+
+/// Drives registration, binding and State ingress for each selected field.
+fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
     let context_id = plan.contexts()[0].context_id().clone();
     let task = &plan.task_graph().tasks()[0];
     let requirement = task.requirement();
@@ -115,7 +172,7 @@ fn group_shared_view_uses_exact_export_schema_and_freshness() {
         .control
         .create_mission_group(
             group_id.clone(),
-            &plan,
+            plan,
             TimestampMs::new(3),
             &correlation,
             &mut bridge.events,
@@ -196,7 +253,7 @@ fn group_shared_view_uses_exact_export_schema_and_freshness() {
     ));
 
     let unknown = bridge
-        .group_shared_view(&plan, &group_id, &context_id, TimestampMs::new(4))
+        .group_shared_view(plan, &group_id, &context_id, TimestampMs::new(4))
         .expect("Group view is readable before evidence arrives");
     assert_eq!(unknown.entries().len(), 2);
     assert_eq!(
@@ -253,9 +310,14 @@ fn group_shared_view_uses_exact_export_schema_and_freshness() {
         .expect("State evidence is accepted");
 
     let fresh = bridge
-        .group_shared_view(&plan, &group_id, &context_id, TimestampMs::new(50))
+        .group_shared_view(plan, &group_id, &context_id, TimestampMs::new(50))
         .expect("fresh view is readable");
     assert_eq!(fresh.entries().len(), 2);
+    assert_eq!(fresh.entries()[0].field(), field);
+    assert_eq!(
+        fresh.entries()[0].payload_schema(),
+        Some("roboguide.pose/v1")
+    );
     assert_eq!(fresh.entries()[0].state_export_id(), Some("safety-pose"));
     assert_eq!(
         fresh.entries()[0].freshness(),
@@ -315,7 +377,7 @@ fn group_shared_view_uses_exact_export_schema_and_freshness() {
         .observe_localization_evidence(&evidence, TimestampMs::new(50), &correlation)
         .expect("current-attempt localization evidence is accepted");
     let execution_view = bridge
-        .group_shared_view(&plan, &group_id, &context_id, TimestampMs::new(50))
+        .group_shared_view(plan, &group_id, &context_id, TimestampMs::new(50))
         .expect("Runtime execution view is readable");
     assert_eq!(
         execution_view.entries()[1].execution_status(),
@@ -332,7 +394,7 @@ fn group_shared_view_uses_exact_export_schema_and_freshness() {
         Some("execution-view")
     );
     let stale = bridge
-        .group_shared_view(&plan, &group_id, &context_id, TimestampMs::new(111))
+        .group_shared_view(plan, &group_id, &context_id, TimestampMs::new(111))
         .expect("stale evidence remains inspectable");
     assert_eq!(
         stale.entries()[0].freshness(),

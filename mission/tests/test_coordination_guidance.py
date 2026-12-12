@@ -10,7 +10,11 @@ from typing import cast
 
 import pytest
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
-from mission.capability_catalog import CAPABILITY_CATALOG_V04_SCHEMA, CanonicalCapabilityCatalog
+from mission.capability_catalog import (
+    CAPABILITY_CATALOG_V04_SCHEMA,
+    CanonicalCapabilityCatalog,
+    CapabilityCatalogError,
+)
 from mission.contract_values import MissionPlanError
 from mission.grounding_context import (
     PHYSICAL_ENTITY_REFERENCE_SCHEMA,
@@ -26,7 +30,11 @@ from mission.planning_world_evidence import (
     PlanningWorldGap,
     PlanningWorldRelation,
 )
-from mission.provider_mission_plan import build_mission_plan_provider_schema
+from mission.provider_mission_plan import (
+    HOST_OBJECTIVE_PROFILE,
+    build_mission_plan_provider_schema,
+    normalize_mission_plan_provider_output,
+)
 from mission.rejected_draft import RejectedPlanError
 from mission.responses import (
     ResponsesMissionPlanner,
@@ -271,6 +279,8 @@ def test_all_deliberation_paths_receive_the_same_coordination_contract(with_expo
         "A Task-level `independent` override does not remove a Context's required",
         "`execution` bindings expose Runtime logical execution state",
         "They do not provide pose or velocity observations",
+        "(only in `roboguide.mission-plan/v0.12`) `observation` are State-backed",
+        "`capability_catalog.state_exports` (v0.4)",
         "It cannot substitute for required pose or velocity sharing",
         "explicitly supplied by a trusted state contract in the planning input",
         "Never guess deployment identifiers, use placeholder strings, "
@@ -351,7 +361,7 @@ def test_writer_executable_coordination_and_delegation_rules(writer: str) -> Non
         assert rule in prompt
 
 
-@pytest.mark.parametrize("version", ["v0.8", "v0.9", "v0.10", "v0.11"])
+@pytest.mark.parametrize("version", ["v0.8", "v0.9", "v0.10", "v0.11", "v0.12"])
 def test_provider_requires_cooperative_view_and_executable_relations(version: str) -> None:
     """Exercise the actual strict Context projection without narrowing the canonical contract."""
     schema = json.loads(Path(f"contracts/mission/{version}/mission-plan.schema.json").read_bytes())
@@ -362,7 +372,7 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
     contexts = validator.evolve(schema=cast(JSONObject, projected["properties"])["contexts"])
     context = _context(_coordination_plan())
     context["peer_channel"] = None
-    if version in {"v0.10", "v0.11"}:
+    if version in {"v0.10", "v0.11", "v0.12"}:
         for role in cast(list[JSONObject], context["roles"]):
             role["resource_envelope"] = None
     view = cast(JSONObject, context["shared_view"])
@@ -380,6 +390,8 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
         binding[key] = "unexpected"
         assert not contexts.is_valid([context])
         binding[key] = None
+    binding.update(field="observation", state_export_id="zones", payload_schema="zone/v1")
+    assert contexts.is_valid([context]) == (version == "v0.12")
     for field in ("pose", "velocity"):
         binding.update(field=field, state_export_id="observer", payload_schema="state/v1")
         contexts.validate([context])
@@ -914,3 +926,114 @@ def test_dag_ordering_cannot_be_replaced_with_an_active_relation() -> None:
     cast(list[JSONObject], raw["tasks"])[1]["depends_on"] = ["watch"]
     with pytest.raises(MissionPlanError, match="DAG"):
         MissionPlan.from_json(raw)
+
+
+def _observation_plan() -> tuple[JSONObject, JSONObject]:
+    """Select a single opaque observation without any deployment identifiers."""
+    raw = _coordination_plan()
+    raw["schema_version"] = "roboguide.mission-plan/v0.12"
+    binding: JSONObject = {
+        "context_role_id": "watch",
+        "field": "observation",
+        "state_export_id": "zone-status",
+        "payload_schema": "zone/v1",
+    }
+    cast(JSONObject, _context(raw)["shared_view"])["bindings"] = [binding]
+    return raw, binding
+
+
+@pytest.mark.parametrize("version", ["v0.8", "v0.9", "v0.10", "v0.11"])
+def test_legacy_contract_refuses_observation(version: str) -> None:
+    """Refuse the new field in both frozen schemas and Python parsing."""
+    raw, _ = _observation_plan()
+    raw["schema_version"] = "roboguide.mission-plan/" + version
+    schema = json.loads(Path(f"contracts/mission/{version}/mission-plan.schema.json").read_bytes())
+    assert not Draft202012Validator(schema).is_valid(raw)
+    with pytest.raises(MissionPlanError, match="observation requires MissionPlan v0.12"):
+        MissionPlan.from_json(raw)
+
+
+def test_observation_requires_exact_state_export() -> None:
+    """Validate canonical conditional keys and the complete v0.4 declaration triple."""
+    raw, binding = _observation_plan()
+    schema = json.loads(Path("contracts/mission/v0.12/mission-plan.schema.json").read_bytes())
+    validator = Draft202012Validator(schema)
+    validator.validate(raw)
+    plan = MissionPlan.from_json(raw)
+    plan.validate_implementation_support()
+    assert MissionPlan.from_json(plan.to_json()) == plan
+    export: JSONObject = dict(binding, description="Reported zone status")
+    del export["context_role_id"]
+    catalog = dict(
+        _current_catalog().to_json(),
+        schema_version=CAPABILITY_CATALOG_V04_SCHEMA,
+        state_exports=[export],
+    )
+    CanonicalCapabilityCatalog.from_json(catalog).validate_plan(plan)
+    for key in ("field", "state_export_id", "payload_schema"):
+        changed = dict(export)
+        changed[key] = "pose" if key == "field" else "other"
+        with pytest.raises(CapabilityCatalogError, match="must match capability_catalog"):
+            CanonicalCapabilityCatalog.from_json(
+                dict(catalog, state_exports=[changed])
+            ).validate_plan(plan)
+    for key in ("state_export_id", "payload_schema"):
+        original = binding.pop(key)
+        assert not validator.is_valid(raw)
+        with pytest.raises(MissionPlanError, match=key):
+            MissionPlan.from_json(raw)
+        for invalid in (None, "", "   "):
+            binding[key] = invalid
+            assert not validator.is_valid(raw)
+            with pytest.raises(MissionPlanError, match=key):
+                MissionPlan.from_json(raw)
+        binding[key] = original
+    binding["field"] = "execution"
+    assert not validator.is_valid(raw)
+    with pytest.raises(MissionPlanError, match="execution field"):
+        MissionPlan.from_json(raw)
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_observation_provider_round_trip(compact: bool) -> None:
+    """Validate a full strict provider response and preserve opaque selectors on normalization."""
+    raw, _ = _observation_plan()
+    schema = json.loads(Path("contracts/mission/v0.12/mission-plan.schema.json").read_bytes())
+    projected = build_mission_plan_provider_schema(
+        schema,
+        mission_id="mission-inspection",
+        profile=HOST_OBJECTIVE_PROFILE,
+        compact_planner_output=compact,
+    )
+    dto = _provider_plan(dict(raw, schema_version="roboguide.mission-plan/v0.8"))
+    dto.update(schema_version=raw["schema_version"], provider_profile=HOST_OBJECTIVE_PROFILE)
+    mission = cast(JSONObject, dto["mission"])
+    objective = cast(str, mission.pop("objective"))
+    for actor in cast(list[JSONObject], mission["actors"]):
+        actor["physical_entity"] = None
+    context = _context(dto)
+    context["peer_channel"] = None
+    for role in cast(list[JSONObject], context["roles"]):
+        role["resource_envelope"] = None
+    cast(JSONObject, context["shared_view"])["spatial_reference"] = None
+    for relation in cast(list[JSONObject], context["relations"]):
+        relation.update(
+            state_key=None, frame_id=None, reference=None, requirement=None, policy_id=None
+        )
+    for task in cast(list[JSONObject], dto["tasks"]):
+        task["coupling_mode"] = None
+        if compact:
+            task["timing"] = None
+            del cast(JSONObject, task["satisfaction"])["verifier"]
+        else:
+            for role in cast(list[JSONObject], task["roles"]):
+                cast(JSONObject, role["requirements"])["memories"] = None
+    Draft202012Validator(projected).validate(dto)
+    normalized = normalize_mission_plan_provider_output(
+        dto,
+        schema,
+        profile=HOST_OBJECTIVE_PROFILE,
+        objective=objective,
+        compact_planner_output=compact,
+    )
+    assert MissionPlan.from_json(normalized) == MissionPlan.from_json(raw)
