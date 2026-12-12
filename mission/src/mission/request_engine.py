@@ -27,6 +27,7 @@ from mission.deployment_recovery import (
     frozen_document,
 )
 from mission.embodied_evidence import PASSAGE_CLEARANCE_REASONS, PASSAGE_STATE_SCHEMA
+from mission.failure_refresh import FailureIndexWorker, FailureRefreshPolicy
 from mission.grounding_context import (
     GroundingContextSnapshot,
     GroundingFreshness,
@@ -34,10 +35,20 @@ from mission.grounding_context import (
     dialogue_digest,
     fresh_passage_statuses,
 )
-from mission.grounding_reader import EmptyMissionGroundingReader, MissionGroundingReader
+from mission.grounding_reader import (
+    EmptyMissionGroundingReader,
+    GroundingReadError,
+    HttpMissionGroundingReader,
+    MissionGroundingReader,
+)
 from mission.intent import GroundedIntent
 from mission.models import JSONObject, MissionPlan
-from mission.passage_planning import PassagePlanningBlocked, indexed_failures_changed
+from mission.passage_planning import (
+    PassagePlanningBlocked,
+    PassageScope,
+    indexed_failures_changed,
+    validate_passage_plan,
+)
 from mission.planners import MissionPlanner
 from mission.planning_profile import DeploymentPlanningProfile
 from mission.posture_verifier import PostureGoalVerifier
@@ -153,6 +164,8 @@ class MissionRequestEngine:
         posture_verifier: PostureGoalVerifier | None = None,
         verify_grounding_freshness_on_approval: bool = False,
         planning_profile: DeploymentPlanningProfile | None = None,
+        passage_scope: PassageScope | None = None,
+        failure_refresh: FailureRefreshPolicy | None = None,
     ) -> None:
         """Retain bounded dependencies and fail interrupted transitions closed on startup."""
         if max_repair_attempts < 0:
@@ -169,6 +182,14 @@ class MissionRequestEngine:
         self._controller = controller
         self._capability_catalog = capability_catalog
         self._planning_profile = planning_profile
+        if (
+            isinstance(grounding_reader, HttpMissionGroundingReader)
+            and grounding_reader.passage_scope
+        ):
+            if passage_scope is not None and passage_scope != grounding_reader.passage_scope:
+                raise MissionRequestError("passage guard and reader scopes differ")
+            passage_scope = grounding_reader.passage_scope
+        self._passage_scope = passage_scope
         self._approval_policy = (
             ApprovalPolicy.from_contracts(approval_policy)
             if isinstance(approval_policy, frozenset)
@@ -186,6 +207,7 @@ class MissionRequestEngine:
         self._provenance_identity = json.dumps(
             {
                 "implementation": implementation_identity(),
+                **({"passage_scope": passage_scope.fingerprint} if passage_scope else {}),
                 "provider": self._provider_identity,
                 "catalog_digest": canonical_plan_digest(capability_catalog.to_json()),
                 "approval_policy_digest": canonical_plan_digest(asdict(self._approval_policy)),
@@ -223,6 +245,11 @@ class MissionRequestEngine:
             raise MissionRequestError("verify_grounding_freshness_on_approval must be a Boolean")
         self._verify_grounding_freshness_on_approval = verify_grounding_freshness_on_approval
         self._grounding_reader = grounding_reader or EmptyMissionGroundingReader()
+        self.failure_worker: FailureIndexWorker | None = None
+        if failure_refresh:
+            if not isinstance(grounding_reader, HttpMissionGroundingReader):
+                raise MissionRequestError("failure refresh requires a verified HTTP reader")
+            self.failure_worker = FailureIndexWorker(grounding_reader, failure_refresh)
         self._identity_lock = threading.Lock()
         self._request_locks_guard = threading.Lock()
         self._request_locks: dict[str, _RequestLockEntry] = {}
@@ -368,6 +395,10 @@ class MissionRequestEngine:
                 observer_ready = False
             result["posture_verifier"] = "ready" if observer_ready else "unavailable"
             result["ready"] = result["ready"] is True and observer_ready
+        if self.failure_worker:
+            status = self.failure_worker.status()
+            result["failure_index"] = status
+            result["ready"] = result["ready"] is True and status == "ready"
         return result
 
     def bind_request_tenant(self, request_id: str, tenant_id: str) -> None:
@@ -783,6 +814,8 @@ class MissionRequestEngine:
                 failure_evidence=None,
                 recovery_evidence=None,
             )
+            if self._passage_scope and self.failure_worker and not self.failure_worker.permits():
+                return self._hold_passage(record, "passage_index_unavailable")
             grounding_context = record.grounding_context
             if grounding_context is None or refresh:
                 grounding_context = self._grounding_reader.capture(
@@ -1212,6 +1245,60 @@ class MissionRequestEngine:
                     ),
                 )
 
+    def _hold_passage(self, record: MissionRequestRecord, reason: str) -> MissionRequestRecord:
+        """Invalidate an unsubmitted grant and require an explicit replan with new evidence."""
+        session = record.deployment_recovery
+        if self._submission_attempted(record) or (
+            session and session.attempts and session.attempts[-1].outcome == "pending"
+        ):
+            # A prior submission or an in-flight reconsideration retains its original evidence.
+            raise MissionRequestError("passage recheck refused: " + reason)
+        return self._update(
+            record,
+            lifecycle=MissionRequestLifecycle.BLOCKED,
+            plan=None,
+            draft_digest=None,
+            # Successful preflight leaves an interim draft-bound recovery marker.
+            # Discard it with the grant. Keep all completed reconsideration history.
+            recovery_evidence=None,
+            approval_required=False,
+            approval_reasons=(),
+            submission_intent=(
+                SubmissionIntent(record.submission_intent.mode)
+                if record.submission_intent
+                else None
+            ),
+            issues=(reason,),
+        )
+
+    def _check_passage(
+        self, record: MissionRequestRecord, plan: MissionPlan, *, refresh: bool
+    ) -> MissionRequestRecord | None:
+        """Validate any final writer and repeat the decision before a scoped handoff."""
+        scope = self._passage_scope
+        if scope is None:
+            return None
+        if self.failure_worker and not self.failure_worker.permits():
+            return self._hold_passage(record, "passage_index_unavailable")
+        context = self._require_grounding_context(record)
+        try:
+            validate_passage_plan(context, scope, plan)
+            if refresh:
+                current = self._grounding_reader.capture(
+                    record.request_id, record.dialogue, self._clock()
+                )
+                self._validate_grounding_context(record, current)
+                validate_passage_plan(current, scope, plan)
+                if indexed_failures_changed(context, current) or not _fresh_recovery_bindings(
+                    context
+                ).issubset(_fresh_recovery_bindings(current)):
+                    raise PassagePlanningBlocked("passage_evidence_changed")
+        except GroundingReadError:
+            return self._hold_passage(record, "passage_evidence_incomplete")
+        except PassagePlanningBlocked as error:
+            return self._hold_passage(record, str(error))
+        return None
+
     def _advance_admitted_draft(self, record: MissionRequestRecord) -> MissionRequestRecord:
         """Apply approval policy after configured semantic and deterministic admission gates."""
         plan = record.plan
@@ -1220,6 +1307,9 @@ class MissionRequestEngine:
         assessment = record.assessment
         if assessment is None:
             raise MissionRequestError("approved request has no grounded intent assessment")
+        held = self._check_passage(record, plan, refresh=False)
+        if held is not None:
+            return held
         decision = self._approval_policy.evaluate(plan, assessment.grounded_intent())
         if record.submission_intent is not None and not record.submission_intent.permits(
             record.draft_revision, record.draft_digest
@@ -1264,6 +1354,9 @@ class MissionRequestEngine:
             record, assessment = self._assess_deployment(record, plan)
             if assessment is None or assessment.decision != "not_blocked":
                 return self._recover_deployment_hold(record, assessment)
+        held = self._check_passage(record, plan, refresh=True)
+        if held is not None:
+            return held
         record = self._update(
             record,
             lifecycle=MissionRequestLifecycle.SUBMITTING,

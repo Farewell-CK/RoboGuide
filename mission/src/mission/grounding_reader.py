@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from email.message import Message
 from pathlib import Path
@@ -372,6 +372,11 @@ class HttpMissionGroundingReader:
             self._selection_policy_ref += "#passage-scope=" + passage_scope.fingerprint
 
     @property
+    def passage_scope(self) -> PassageScope | None:
+        """Expose the same fixed traversal profile to the draft admission boundary."""
+        return self._passage_scope
+
+    @property
     def last_metrics(self) -> GroundingCaptureMetrics:
         """Return a detached copy of the latest completed capture measurements."""
         return replace(self._last_metrics)
@@ -688,19 +693,32 @@ class HttpMissionGroundingReader:
         )
         return evidence, limited
 
-    def refresh_failure_index(self, *, max_bodies: int = 32) -> GroundingCaptureMetrics:
+    def refresh_failure_index(
+        self, *, max_bodies: int = 32, cancelled: Callable[[], bool] | None = None
+    ) -> GroundingCaptureMetrics:
         """Verify a bounded batch between requests. Never install planning evidence here."""
         if self._failure_index is None or type(max_bodies) is not int or not 1 <= max_bodies <= 64:
             raise GroundingReadError("enable failure indexing and request 1..64 bodies")
         metrics = GroundingCaptureMetrics()
         gaps = _GroundingGapCollector(self._max_gaps, prioritize_coverage=True)
         started = time.monotonic()
+        if self._passage_scope is not None:
+            topology = self._read_scene_topology(gaps)
+            if topology is None or not any(
+                route.from_region == self._passage_scope.origin
+                and route.to_region == self._passage_scope.destination
+                and len(route.via_passages) == 1
+                for route in topology.routes
+            ):
+                raise GroundingReadError("configured crossing topology is unavailable")
         evidence, limited = self._memory_catalog(gaps, metrics)
         if limited or any(g.code == "memory_manifest_rejected" for g in gaps.finish()):
             raise GroundingReadError("cannot refresh from an incomplete Memory catalog")
         failures = [item for item in evidence if item.payload_schema == FAILURE_EPISODE_V2_SCHEMA]
         attempts = 0
         for item in failures:
+            if cancelled is not None and cancelled():
+                break
             if self._failure_index.lookup(item) is not None:
                 metrics.index_hits += 1
                 continue

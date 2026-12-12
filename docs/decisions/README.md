@@ -267,3 +267,4 @@ Original records retain their status, date and language. / 原件保留原状态
 | [0263-conditional-scoped-experience-and-auto-distillation](0263-conditional-scoped-experience-and-auto-distillation.md) | ADR-0263 Conditional scoped experience and automatic distillation |
 | [0264-passage-planning-with-bounded-memory](0264-passage-planning-with-bounded-memory.md) | ADR-0264 Passage planning with bounded memory |
 | [0265-verified-passage-index](0265-verified-passage-index.md) | ADR-0265 Verified passage index and failure review |
+| [0266-memory-v1-admission-and-service-lifecycle](0266-memory-v1-admission-and-service-lifecycle.md) | ADR-0266 Memory V1 passage admission and service lifecycle |
