@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 from typing import cast
 
 import pytest
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from mission.contract_values import MissionPlanError
 from mission.grounding_context import (
     PHYSICAL_ENTITY_REFERENCE_SCHEMA,
@@ -22,6 +25,7 @@ from mission.planning_world_evidence import (
     PlanningWorldGap,
     PlanningWorldRelation,
 )
+from mission.provider_mission_plan import build_mission_plan_provider_schema
 from mission.rejected_draft import RejectedPlanError
 from mission.responses import (
     ResponsesMissionPlanner,
@@ -306,6 +310,130 @@ def test_all_deliberation_paths_receive_the_same_coordination_contract() -> None
         "previous_rejected_provider_output": previous,
         "validation_errors": errors,
     }
+
+
+@pytest.mark.parametrize("writer", ["planner", "repairer"])
+def test_writer_executable_coordination_and_delegation_rules(writer: str) -> None:
+    """Check both original UTF-8 assets for the same executable choices and recovery rules."""
+    prompt = Path(f"mission/prompts/v0/{writer}.md").read_bytes().decode("utf-8")
+    for rule in (
+        "requires a Group shared view",
+        "non-null Context `shared_view` with boolean",
+        "`include_freshness`, nonempty unique `bindings`",
+        "`state_key must be nonblank text`",
+        "`frame_id must be nonblank text`",
+        "Never emit `group-member-state`",
+        "`reversed_requires_active_relation`",
+        "execution in `source` and the dependent execution in `target`",
+        "Prefer explicit typed domain operations",
+        "Use `task.delegate@v1` only for an action those operations cannot cover",
+        "explicitly grounds a matching deployed `task-profile`",
+    ):
+        assert rule in prompt
+
+
+@pytest.mark.parametrize("version", ["v0.8", "v0.9", "v0.10", "v0.11"])
+def test_provider_requires_cooperative_view_and_executable_relations(version: str) -> None:
+    """Exercise the actual strict Context projection without narrowing the canonical contract."""
+    schema = json.loads(Path(f"contracts/mission/{version}/mission-plan.schema.json").read_bytes())
+    original = deepcopy(schema)
+    projected = build_mission_plan_provider_schema(schema, mission_id="mission-inspection")
+    assert schema == original
+    validator = Draft202012Validator(projected)
+    contexts = validator.evolve(schema=cast(JSONObject, projected["properties"])["contexts"])
+    context = _context(_coordination_plan())
+    context["peer_channel"] = None
+    if version in {"v0.10", "v0.11"}:
+        for role in cast(list[JSONObject], context["roles"]):
+            role["resource_envelope"] = None
+    view = cast(JSONObject, context["shared_view"])
+    view["spatial_reference"] = None
+    binding = cast(list[JSONObject], view["bindings"])[0]
+    binding.update(state_export_id=None, payload_schema=None)
+    relation = cast(list[JSONObject], context["relations"])[0]
+    relation.update(state_key=None, frame_id=None, reference=None, requirement=None, policy_id=None)
+    contexts.validate([context])
+    assert not contexts.is_valid([dict(context, shared_view=None)])
+    assert not contexts.is_valid([dict(context, relations=[])])
+    assert not contexts.is_valid([dict(context, shared_view=dict(view, bindings=[]))])
+    for mode in ("independent", "sequential-handoff"):
+        contexts.validate([dict(context, coupling_mode=mode, shared_view=None, relations=[])])
+    relation.update(kind="group-member-state", state_key="execution")
+    assert not contexts.is_valid([context])
+    relation.update(
+        kind="shared-spatial-reference",
+        state_key=None,
+        reference={"map_id": "map", "revision_id": "r1", "frame_id": "frame"},
+    )
+    contexts.validate([context])
+
+
+@pytest.mark.parametrize("writer", ["planner", "repairer"])
+@pytest.mark.parametrize(
+    ("defect", "message", "hint"),
+    [
+        ("view", "requires a Group shared view", "include_freshness"),
+        ("state", "state_key must be nonblank text", "reserved relation kinds"),
+        ("frame", "frame_id must be nonblank text", "reserved relation kinds"),
+        ("spatial", "reference.frame_id must be nonblank text", "grounded map_id"),
+        ("unsupported", "group-member-state, which is valid contract syntax", "requires-active"),
+    ],
+)
+def test_v010_coordination_recovery_preserves_original_rejections(
+    writer: str, defect: str, message: str, hint: str
+) -> None:
+    """Both writers receive field guidance alongside unchanged rejected bytes and errors."""
+    valid = _provider_plan(_coordination_plan())
+    valid["schema_version"] = "roboguide.mission-plan/v0.10"
+    invalid = deepcopy(valid)
+    context = _context(invalid)
+    relation = cast(list[JSONObject], context["relations"])[0]
+    if defect == "view":
+        context["shared_view"] = None
+    elif defect == "frame":
+        relation.update(kind="relative-distance", frame_id=" ")
+    elif defect == "spatial":
+        relation.update(
+            kind="shared-spatial-reference",
+            reference={"map_id": "map", "revision_id": "r1", "frame_id": " "},
+        )
+    else:
+        relation.update(kind="group-member-state", state_key=" " if defect == "state" else "x")
+    settings = replace(
+        _local_settings(), schema_path=Path("contracts/mission/v0.10/mission-plan.schema.json")
+    )
+    transport = FakeTransport([_response(invalid), _response(valid)])
+    env = {"OPENAI_API_KEY": "test-only"}
+    plan_json = _coordination_plan()
+    plan_json["schema_version"] = valid["schema_version"]
+    plan = MissionPlan.from_json(plan_json)
+    review = MissionPlanReview.from_json(_review_output())
+    identity = ("mission-inspection", _intent(plan_json))
+    inputs = (_current_catalog(), _grounding())
+    planner = ResponsesMissionPlanner(settings, env, transport)
+    repairer = ResponsesMissionRepairer(settings, env, transport)
+    with pytest.raises(RejectedPlanError) as caught:
+        if writer == "planner":
+            planner.plan(*identity, *inputs)
+        else:
+            repairer.repair(*identity, plan, review, *inputs)
+    error = caught.value
+    assert message in str(error)
+    assert error.provider_output == invalid
+    errors = list(error.validation_errors)
+    if writer == "planner":
+        result = planner.regenerate(*identity, *inputs, invalid, errors)
+        key = "prevalidation_recovery_feedback"
+    else:
+        result = repairer.regenerate(*identity, plan, review, *inputs, invalid, errors)
+        key = "repair_prevalidation_recovery_feedback"
+    assert result == plan
+    retry = json.loads(cast(str, transport.requests[1][2]["input"]))
+    feedback = retry.pop(key)
+    assert feedback["previous_rejected_provider_output"] == invalid
+    assert feedback["validation_errors"] == list(error.validation_errors)
+    assert hint in feedback["repair_hints"][0]
+    assert retry == json.loads(cast(str, transport.requests[0][2]["input"]))
 
 
 def test_authoritative_goal_rejects_ungrounded_executor_distinctness() -> None:
