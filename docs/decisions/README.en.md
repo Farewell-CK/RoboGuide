@@ -268,3 +268,4 @@ Original records retain their status, date and language. / 原件保留原状态
 | [0264-passage-planning-with-bounded-memory](0264-passage-planning-with-bounded-memory.md) | ADR-0264 Passage planning with bounded memory |
 | [0265-verified-passage-index](0265-verified-passage-index.md) | ADR-0265 Verified passage index and failure review |
 | [0266-memory-v1-admission-and-service-lifecycle](0266-memory-v1-admission-and-service-lifecycle.md) | ADR-0266 Memory V1 passage admission and service lifecycle |
+| [0267-capability-catalog-state-exports](0267-capability-catalog-state-exports.md) | ADR-0267 Capability Catalog State exports |
