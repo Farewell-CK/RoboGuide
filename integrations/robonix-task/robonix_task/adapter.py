@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import socket
 import threading
 import time
@@ -16,6 +17,7 @@ from typing import Any
 
 import grpc
 
+from .delivery import NativeFailureReporter
 from .journal import Conflict, Journal, canonical
 from .protocol import DELEGATION_OPERATION, Liaison, canonical_operation, execution_intent, task
 
@@ -33,12 +35,16 @@ class Adapter:
         limits: dict[str, int] | None = None,
         task_results: bool = False,
         task_profile: str | None = None,
+        failure_reporter: NativeFailureReporter | None = None,
     ) -> None:
         """Freeze local operation and result semantics for the lifetime of the journal."""
         self.client, self.enabled = client, enabled
         self.allowed = frozenset(allowed_operations)
         self.task_results = task_results
         self.task_profile = task_profile
+        self.failure_reporter = failure_reporter
+        if failure_reporter is not None and not task_results:
+            raise ValueError("failure reporting requires attributable task results")
         self.journal = Journal(
             directory,
             {
@@ -49,6 +55,7 @@ class Adapter:
                 "protocol": "dog2-c9c159e",
                 "task_results": task_results,
                 "task_profile": task_profile,
+                **({"failure_reporter": failure_reporter.profile()} if failure_reporter else {}),
             },
             **(limits or {}),
         )
@@ -57,6 +64,24 @@ class Adapter:
         self.jobs: set[Future[Any]] = set()
         self.abort_jobs: set[str] = set()
         self.closed = False
+        if self.failure_reporter:
+            for (handle,) in self.journal.db.execute(
+                "SELECT handle FROM runs WHERE state='FAILED' ORDER BY created_ns"
+            ):
+                self._report_failure(handle)
+
+    def _report_failure(self, handle: str) -> None:
+        """Isolate optional prior processing from the already durable execution outcome."""
+        if self.failure_reporter is None:
+            return
+        try:
+            row = self.journal.get(handle)
+            if row["state"] == "FAILED":
+                self.failure_reporter.report(row, self.journal.events(handle))
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as error:
+            logging.getLogger(__name__).warning(
+                "failure memory unavailable (%s)", type(error).__name__
+            )
 
     def validate(self, body: dict[str, Any]) -> None:
         """Accept only the deployment's declared operation and task profile."""
@@ -167,6 +192,7 @@ class Adapter:
                 if self.journal.get(handle)["cancel_requested"]:
                     self.cancel(handle)
             if self.task_results and self.journal.finish_task(handle):
+                self._report_failure(handle)
                 return
             if self.task_results and self.journal.finish_unscheduled_cancel(handle):
                 return

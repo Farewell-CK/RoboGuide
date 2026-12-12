@@ -11,8 +11,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from mission.approval import ApprovalPolicy, ApprovalRule, ApprovalScalar
-from mission.embodied_evidence import FAILURE_EPISODE_V2_SCHEMA
+from mission.embodied_evidence import FAILURE_EPISODE_V2_SCHEMA, PASSAGE_STATE_SCHEMA
 from mission.failure_index import FailureDeadline
+from mission.failure_refresh import FailureRefreshPolicy
+from mission.passage_planning import PassageScope, PassageTask
 
 _DEFAULT_ARTIFACT_ENDPOINT = "http://127.0.0.1:8090"
 _DEFAULT_GROUNDING_TIMEOUT_SECONDS = 5.0
@@ -52,6 +54,8 @@ class MissionServiceSettings:
     max_request_bytes: int
     approval_policy: ApprovalPolicy
     grounding_failure_index_enabled: bool = False
+    grounding_failure_refresh: FailureRefreshPolicy | None = None
+    grounding_passage_scope: PassageScope | None = None
     grounding_failure_deadlines: tuple[FailureDeadline, ...] = ()
     grounding_admitted_memory_providers: frozenset[str] | None = None
     grounding_expected_world_digest: str | None = None
@@ -215,6 +219,25 @@ def load_service_settings(
     if world_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", world_digest):
         raise MissionServiceConfigError("invalid grounding_expected_world_digest")
     index_enabled = _optional_bool(service, "grounding_failure_index_enabled", False)
+    scope = _passage_scope(service)
+    refresh = _refresh_policy(service)
+    if (scope or refresh) and (
+        not index_enabled or not _optional_text_set(service, "grounding_admitted_memory_providers")
+    ):
+        raise MissionServiceConfigError(
+            "passage scope and refresh require indexing and explicit providers"
+        )
+    if scope and (
+        not world_digest
+        or "grounding_scene_topology_path" not in service
+        or PASSAGE_STATE_SCHEMA
+        not in _optional_text_set(service, "grounding_world_payload_schemas")
+    ):
+        raise MissionServiceConfigError(
+            "passage scope requires topology, World passage admission and a world digest"
+        )
+    if refresh and "grounding_memory_query_limit" in service:
+        raise MissionServiceConfigError("failure refresh requires an unlimited catalog query")
     deadlines = _failure_deadlines(service.get("grounding_failure_deadlines", []))
     if (deadlines or index_enabled) and FAILURE_EPISODE_V2_SCHEMA not in _optional_text_set(
         service, "grounding_memory_content_schemas"
@@ -222,6 +245,8 @@ def load_service_settings(
         raise MissionServiceConfigError("failure indexing requires failure-episode/v0.2")
     return MissionServiceSettings(
         grounding_failure_index_enabled=index_enabled,
+        grounding_failure_refresh=refresh,
+        grounding_passage_scope=scope,
         grounding_failure_deadlines=deadlines,
         grounding_expected_world_digest=world_digest,
         grounding_admitted_memory_providers=_optional_text_set(
@@ -573,3 +598,47 @@ def _failure_deadlines(value: object) -> tuple[FailureDeadline, ...]:
             raise MissionServiceConfigError("duplicate failure deadline")
         rules[rule.digest] = rule
     return tuple(rules.values())
+
+
+def _passage_scope(service: Mapping[str, object]) -> PassageScope | None:
+    """Bind a dedicated single-crossing deployment without deriving facts from prompts."""
+    if "grounding_passage_scope" not in service:
+        return None
+    raw = service["grounding_passage_scope"]
+    required = {"operation_contract", "robot_kind", "origin", "destination"}
+    if not isinstance(raw, dict) or not required <= set(raw) <= required | {"cargo_loaded"}:
+        raise MissionServiceConfigError("invalid grounding_passage_scope fields")
+    op = _text(raw, "operation_contract")
+    robot = _text(raw, "robot_kind")
+    origin = _text(raw, "origin")
+    destination = _text(raw, "destination")
+    load = raw.get("cargo_loaded")
+    if (
+        not _valid_contract(op)
+        or robot not in {"quadruped", "wheeled", "drone", "manipulator", "other"}
+        or load is not None
+        and type(load) is not bool
+        or origin == destination
+    ):
+        raise MissionServiceConfigError("invalid grounding_passage_scope")
+    return PassageScope(PassageTask(op, robot, load), origin, destination)
+
+
+def _refresh_policy(service: Mapping[str, object]) -> FailureRefreshPolicy | None:
+    """Read an explicit service tenant, independent of HTTP caller headers."""
+    if "grounding_failure_refresh" not in service:
+        return None
+    raw = service["grounding_failure_refresh"]
+    if not isinstance(raw, dict) or set(raw) - {"tenant", "interval_seconds", "batch_size"}:
+        raise MissionServiceConfigError("invalid grounding_failure_refresh fields")
+    try:
+        policy = FailureRefreshPolicy(
+            _text(raw, "tenant"),
+            _optional_positive_integer(raw, "interval_seconds", 30),
+            _optional_positive_integer(raw, "batch_size", 32),
+        )
+    except ValueError as error:
+        raise MissionServiceConfigError("invalid grounding_failure_refresh policy") from error
+    if policy.tenant != "local" and "mtls_server_cert" not in service:
+        raise MissionServiceConfigError("loopback failure refresh requires the local tenant")
+    return policy

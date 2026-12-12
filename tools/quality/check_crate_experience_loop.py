@@ -35,6 +35,7 @@ from mission.passage_planning import PassageTask, select_passage_route
 from mission.request_engine import MissionRequestEngine
 from mission.request_record import MissionRequestLifecycle
 from mission.request_store import MissionRequestStore
+from robonix_task.delivery import DeliveryBinding, DeliverySettlement
 from robonix_task.embodied_memory import (
     SCOPED_FAILURE_PROVIDER_ID,
     EmbodiedMemoryStore,
@@ -159,9 +160,8 @@ def execute_trip(
     world: dict[str, Any],
     log: list[dict[str, Any]],
     assets: Path = ASSETS,
-    origin: str = "pickup",
 ) -> dict[str, Any]:
-    """Measure the local terminal outcome and pass it directly through product settlement."""
+    """Measure a local terminal without interpreting or publishing the resulting evidence."""
     execute_ns = time.monotonic_ns()
     attempt = request["attempt_id"]
     route = request["invocation"]["parameters"]["route_id"]
@@ -178,16 +178,8 @@ def execute_trip(
         text=True,
         timeout=12,
     )
-    terminal = json.loads(raw)
+    terminal: dict[str, Any] = json.loads(raw)
     terminal["handle"] = attempt
-    result = store.settle_delivery_workflow(
-        request,
-        terminal,
-        scene_id=world["scene"],
-        world_digest=world["digest"],
-        robot_kind="wheeled",
-        region_id=origin,
-    )
     log.append(
         dict(
             node=store.node_id,
@@ -197,7 +189,7 @@ def execute_trip(
             terminal=terminal,
         )
     )
-    return result
+    return terminal
 
 
 def stop_child(proc: subprocess.Popen[bytes]) -> None:
@@ -298,11 +290,12 @@ def delivery_cluster(
                 request: dict[str, Any], current: EmbodiedMemoryStore = store
             ) -> dict[str, Any]:
                 """Route the Node invocation to its own local simulation and receipt store."""
-                return execute_trip(
-                    current, request, world=world, log=executions, assets=assets, origin=origin
-                )
+                return execute_trip(current, request, world=world, log=executions, assets=assets)
 
-            server = gate._make_node_fixture_server(store, {}, [], deliver)
+            settlement = DeliverySettlement(
+                store, DeliveryBinding(world["scene"], world["digest"], "wheeled", origin)
+            )
+            server = gate._make_node_fixture_server(store, {}, [], settlement.wrap(deliver))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             stack.callback(server.server_close)
             stack.callback(server.shutdown)

@@ -46,6 +46,7 @@ def reader_for(
     states: list[JSONObject],
     *,
     query_limit: int | None = None,
+    scene: Path = SCENE,
     unauthorized_noise: bool = False,
     schema: str = FAILURE_EPISODE_V2_SCHEMA,
     scope: PassageScope | None = None,
@@ -133,7 +134,7 @@ def reader_for(
         admitted_memory_content_schemas=frozenset({schema}),
         admitted_memory_providers=frozenset({"embodied-store"}),
         expected_world_digest=WORLD,
-        scene_topology_path=SCENE / "scene-topology.json",
+        scene_topology_path=scene / "scene-topology.json",
     )
 
 
@@ -479,7 +480,9 @@ def test_review_transition_requires_a_new_draft_before_approval(tmp_path: Path) 
     artifact = reader_for([{}], []).capture("id", (), 1).memory_evidence[0].artifact
     assert artifact
     rule = FailureDeadline(str(artifact["content_digest"]), 200, 400)
-    reader = reader_for([{}], [], scope=LOADED, deadlines=(rule,))
+    # This independent approval probe uses a generic navigation planner, outside the
+    # dedicated one-crossing task profile.
+    reader = reader_for([{}], [], deadlines=(rule,))
     submitter = _NoopSubmitter()
     catalog = Path("scenarios/embodied-memory-loop-v0.1/capability-catalog.json")
     now = 100

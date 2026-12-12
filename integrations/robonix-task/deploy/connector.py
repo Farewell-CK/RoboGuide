@@ -14,7 +14,8 @@ from camera_adapter import handler_type as camera_handler
 from robonix_task.adapter import Adapter, Server
 from robonix_task.adapter import Handler as PilotHandler
 from robonix_task.chassis_state import ChassisStateObserver
-from robonix_task.embodied_memory import EmbodiedMemoryStore
+from robonix_task.delivery import DeliveryBinding, DeliverySettlement, DeliveryTerminalSource
+from robonix_task.embodied_memory import SCOPED_FAILURE_PROVIDER_ID, EmbodiedMemoryStore
 from robonix_task.host import inspect_host
 from robonix_task.observation_workers import ObservationWorkers
 from robonix_task.origin import OriginStore
@@ -35,6 +36,7 @@ def combined_handler(
     physical_entity=None,
     scene_targets=None,
     embodied=None,
+    delivery_terminals=None,
 ):
     """Keep the existing route implementations and disambiguate readiness paths."""
     camera = camera_handler(captures)
@@ -86,8 +88,12 @@ def combined_handler(
                 else:
                     prov = self.path.removeprefix("/v1/embodied/discover/")
                     try:
+                        if prov == SCOPED_FAILURE_PROVIDER_ID and delivery_terminals is not None:
+                            if not delivery_terminals.ready():
+                                self.reply(503, {"error": "delivery terminal source unavailable"})
+                                return
                         self.reply(200, embodied.discover(prov))
-                    except (ValueError, OSError):
+                    except (ValueError, OSError, TypeError, KeyError, OverflowError):
                         self.reply(503, {"error": "embodied discovery unavailable"})
             elif self.path == "/v1/embodied/readiness":
                 if embodied is None:
@@ -243,9 +249,27 @@ def main():
     parser.add_argument("--chassis-state", action="store_true")
     parser.add_argument("--physical-entity")
     parser.add_argument("--embodied-memory-root", type=Path)
+    parser.add_argument("--delivery-terminals", type=Path)
+    parser.add_argument("--delivery-scene")
+    parser.add_argument("--delivery-world-digest")
+    parser.add_argument("--delivery-robot-kind")
+    parser.add_argument("--delivery-region")
     args = parser.parse_args()
     if args.physical_entity is not None:
         entity_reference(args.physical_entity)
+    delivery_fields = (
+        args.delivery_terminals,
+        args.delivery_scene,
+        args.delivery_world_digest,
+        args.delivery_robot_kind,
+        args.delivery_region,
+    )
+    if any(field is not None for field in delivery_fields) and not (
+        all(delivery_fields) and args.node_id and args.embodied_memory_root
+    ):
+        parser.error(
+            "delivery terminals need all delivery bindings, node-id and embodied-memory-root"
+        )
     if (args.origin_root is None) != (args.origin_node_id is None):
         parser.error("origin-root and origin-node-id must be supplied together")
 
@@ -311,6 +335,19 @@ def main():
             )
             if embodied is not None:
                 cleanup.callback(embodied.close)
+            terminals = None
+            if args.delivery_terminals is not None:
+                binding = DeliveryBinding(
+                    args.delivery_scene,
+                    args.delivery_world_digest,
+                    args.delivery_robot_kind,
+                    args.delivery_region,
+                )
+                terminals = DeliveryTerminalSource(
+                    args.delivery_terminals, DeliverySettlement(embodied, binding)
+                )
+                terminals.start()
+                cleanup.callback(terminals.close)
             server.RequestHandlerClass = combined_handler(
                 captures,
                 observer,
@@ -320,6 +357,7 @@ def main():
                 args.physical_entity,
                 scene_targets,
                 embodied,
+                terminals,
             )
             server.timeout = 0.5
 

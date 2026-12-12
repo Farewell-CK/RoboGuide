@@ -1,4 +1,4 @@
-"""CLI output ownership checks for the crate gate."""
+"""Output ownership checks shared by delivery and service memory gates."""
 
 import subprocess
 import sys
@@ -7,8 +7,11 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize(
+    "gate", ["crate_experience_loop", "hospital_supply_loop", "memory_service_loop", "memory_v1"]
+)
 @pytest.mark.parametrize("symlink", [False, True])
-def test_crate_gate_preserves_existing_directory(tmp_path: Path, symlink: bool) -> None:
+def test_crate_gate_preserves_existing_directory(tmp_path: Path, symlink: bool, gate: str) -> None:
     """Reject existing content or a link before starting any simulation."""
     target = tmp_path / "existing"
     target.mkdir()
@@ -20,7 +23,7 @@ def test_crate_gate_preserves_existing_directory(tmp_path: Path, symlink: bool) 
     result = subprocess.run(
         [
             sys.executable,
-            "tools/quality/check_crate_experience_loop.py",
+            f"tools/quality/check_{gate}.py",
             "--output-dir",
             str(entry),
         ],

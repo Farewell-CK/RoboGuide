@@ -258,6 +258,8 @@ def build_engine(
         repairer=repairer,
         max_repair_attempts=(planner_settings.max_repair_attempts if reviewer is not None else 0),
         posture_verifier=posture_verifier,
+        passage_scope=service_settings.grounding_passage_scope,
+        failure_refresh=service_settings.grounding_failure_refresh,
         grounding_reader=HttpMissionGroundingReader(
             service_settings.controller_endpoint,
             service_settings.artifact_endpoint,
@@ -292,6 +294,7 @@ def build_engine(
             admitted_memory_providers=service_settings.grounding_admitted_memory_providers,
             expected_world_digest=service_settings.grounding_expected_world_digest,
             failure_index_enabled=service_settings.grounding_failure_index_enabled,
+            passage_scope=service_settings.grounding_passage_scope,
             failure_deadlines=service_settings.grounding_failure_deadlines,
             admitted_memory_content_schemas=(service_settings.grounding_memory_content_schemas),
             max_gaps=service_settings.max_grounding_gaps,
@@ -352,6 +355,11 @@ class MissionRequestHandler(BaseHTTPRequestHandler):
                 {
                     **self.server.engine.metrics(),
                     "http_connections": self.server.transport_metrics(),
+                    **(
+                        {"failure_index": self.server.engine.failure_worker.metrics()}
+                        if self.server.engine.failure_worker
+                        else {}
+                    ),
                 },
             )
             return
@@ -999,9 +1007,18 @@ class MissionRequestHttpServer(ThreadingHTTPServer):
         self._authorization_lock = threading.RLock()
         self.tls_context = tls_context
         self.mtls_enabled = tls_context is not None
+        if engine.failure_worker:
+            try:
+                engine.failure_worker.start()
+            except BaseException:
+                super().server_close()
+                self._service_lock.close()
+                raise
 
     def server_close(self) -> None:
         """Wait for owned HTTP workers before releasing the single-writer process lock."""
+        if self.engine.failure_worker:
+            self.engine.failure_worker.close()
         if self.engine.posture_verifier is not None:
             self.engine.posture_verifier.close()
         try:

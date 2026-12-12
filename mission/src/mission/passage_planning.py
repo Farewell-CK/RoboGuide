@@ -23,7 +23,7 @@ from mission.grounding_context import (
     StateGroundingEvidence,
     fresh_passage_statuses,
 )
-from mission.models import JSONObject
+from mission.models import JSONObject, MissionPlan
 
 PASSAGE_COVERAGE_GAPS = frozenset(
     {
@@ -136,16 +136,12 @@ def clears_failure(memory: MemoryGroundingEvidence, observation: JSONObject) -> 
     )
 
 
-def select_passage_route(
-    snapshot: GroundingContextSnapshot,
-    task: PassageTask,
-    *,
-    origin: str,
-    destination: str,
-) -> SceneRouteOption:
-    """Choose the shortest eligible route for this endpoint pair, or hold without dispatch."""
+def _passage_impediments(
+    snapshot: GroundingContextSnapshot, scope: PassageScope
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Use the same frozen evidence to assess deterministic and proposed routes."""
     if "#passage-scope=" in snapshot.selection_policy_ref:
-        expected = PassageScope(task, origin, destination).fingerprint
+        expected = scope.fingerprint
         if not snapshot.selection_policy_ref.endswith("#passage-scope=" + expected):
             raise PassagePlanningBlocked("passage_scope_mismatch")
     topology = snapshot.scene_topology
@@ -154,7 +150,9 @@ def select_passage_route(
     if any(gap.code in PASSAGE_COVERAGE_GAPS for gap in snapshot.gaps):
         raise PassagePlanningBlocked("passage_evidence_incomplete")
     statuses = fresh_passage_statuses(snapshot.state_evidence)
-    blocked = {pid for pid, values in statuses.items() if values != {"open"}}
+    blocked = {
+        pid: "closed_or_conflicting" for pid, values in statuses.items() if values != {"open"}
+    }
     openings: dict[str, StateGroundingEvidence] = {}
     for state in snapshot.state_evidence:
         if (
@@ -165,7 +163,7 @@ def select_passage_route(
             previous = openings.get(state.object_id)
             if previous is None or passage_sample_order(state) > passage_sample_order(previous):
                 openings[state.object_id] = state
-    uncertain: set[str] = set()
+    uncertain: dict[str, str] = {}
     for memory in snapshot.memory_evidence:
         if (
             memory.content_status is not MemoryContentStatus.VERIFIED_CONTENT
@@ -183,27 +181,86 @@ def select_passage_route(
         pid = failure.get("passage_id")
         if not isinstance(pid, str) or pid in blocked:
             continue
-        match = task.matches(failure)
+        match = scope.task.matches(failure)
         opening = openings.get(pid)
         if match is Applicability.MISMATCH or (
             opening is not None and clears_failure(memory, cast(JSONObject, opening.value))
         ):
             continue
-        if match is Applicability.UNKNOWN or failure_phase(snapshot, memory) != "active":
-            uncertain.add(pid)
+        phase = failure_phase(snapshot, memory)
+        if match is Applicability.UNKNOWN:
+            uncertain[pid] = "passage_conditions_unknown"
+        elif phase != "active":
+            uncertain[pid] = "failure_" + phase
         else:
-            blocked.add(pid)
+            blocked[pid] = "failure_active"
+    return blocked, uncertain
+
+
+def validate_passage_plan(
+    snapshot: GroundingContextSnapshot, scope: PassageScope, plan: MissionPlan
+) -> None:
+    """Check one deployment-bound crossing without rewriting a valid alternative."""
+    blocked, uncertain = _passage_impediments(snapshot, scope)
+    if len(plan.tasks) != 1 or len(plan.tasks[0].roles) != 1:
+        raise PassagePlanningBlocked("passage_task_shape_mismatch")
+    execution = plan.tasks[0].roles[0].execution
+    op = execution.operation
+    if f"{op.namespace}.{op.name}@{op.version}" != scope.task.operation_contract:
+        raise PassagePlanningBlocked("passage_operation_mismatch")
+    parameters = dict(execution.parameters)
+    pid = parameters.get("route_id")
+    topology = snapshot.scene_topology
+    if (
+        not isinstance(pid, str)
+        or topology is None
+        or not any(
+            route.from_region == scope.origin
+            and route.to_region == scope.destination
+            and route.via_passages == (pid,)
+            for route in topology.routes
+        )
+    ):
+        raise PassagePlanningBlocked("crossing_not_declared")
+    if any(
+        key in parameters and parameters[key] != expected
+        for key, expected in (
+            ("passage_id", pid),
+            ("origin", scope.origin),
+            ("destination", scope.destination),
+            ("robot_kind", scope.task.robot_kind),
+        )
+    ):
+        raise PassagePlanningBlocked("passage_binding_mismatch")
+    if "cargo_loaded" in parameters and parameters["cargo_loaded"] is not scope.task.cargo_loaded:
+        raise PassagePlanningBlocked("passage_load_mismatch")
+    reason = blocked.get(pid) or uncertain.get(pid)
+    if reason:
+        raise PassagePlanningBlocked(reason)
+
+
+def select_passage_route(
+    snapshot: GroundingContextSnapshot,
+    task: PassageTask,
+    *,
+    origin: str,
+    destination: str,
+) -> SceneRouteOption:
+    """Choose the shortest eligible route for this endpoint pair, or hold without dispatch."""
+    blocked, uncertain = _passage_impediments(snapshot, PassageScope(task, origin, destination))
+    topology = snapshot.scene_topology
+    assert topology is not None
     candidates = [
         route
         for route in topology.routes
         if route.from_region == origin
         and route.to_region == destination
-        and blocked.isdisjoint(route.via_passages)
+        and blocked.keys().isdisjoint(route.via_passages)
     ]
     if not candidates:
         raise PassagePlanningBlocked("no_eligible_passage_route")
     best = min(candidates, key=lambda route: (route.distance_m, route.route_id))
-    if not uncertain.isdisjoint(best.via_passages):
+    if not uncertain.keys().isdisjoint(best.via_passages):
         raise PassagePlanningBlocked("passage_conditions_unknown")
     return best
 
