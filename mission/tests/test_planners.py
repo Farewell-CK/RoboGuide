@@ -603,11 +603,15 @@ def test_responses_planner_uses_strict_output_without_hiding_review() -> None:
     shared_view_schema = cast(JSONObject, context_properties["shared_view"])
     assert {"type": "null"} in cast(list[JSONObject], shared_view_schema["anyOf"])
     relation_schema = cast(JSONObject, definitions["relation"])
-    relation_properties = cast(JSONObject, relation_schema["properties"])
     assert "allOf" not in relation_schema
-    assert set(cast(list[str], relation_schema["required"])) == set(relation_properties)
-    state_key_schema = cast(JSONObject, relation_properties["state_key"])
-    assert {"type": "null"} in cast(list[JSONObject], state_key_schema["anyOf"])
+    relations = cast(list[JSONObject], relation_schema["anyOf"])
+    assert len(relations) == 2
+    for relation in relations:
+        relation_properties = cast(JSONObject, relation["properties"])
+        assert "allOf" not in relation
+        assert set(cast(list[str], relation["required"])) == set(relation_properties)
+        state_key_schema = cast(JSONObject, relation_properties["state_key"])
+        assert {"type": "null"} in cast(list[JSONObject], state_key_schema["anyOf"])
     role_schema = cast(JSONObject, definitions["role"])
     role_properties = cast(JSONObject, role_schema["properties"])
     intent_schema = cast(JSONObject, role_properties["execution_intent"])
