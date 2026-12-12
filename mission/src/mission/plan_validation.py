@@ -6,9 +6,53 @@ from collections import Counter
 from typing import cast
 
 from mission.grounding_context import GroundingContextSnapshot, admitted_physical_entity_ids
-from mission.models import JSONObject, MissionPlanError
+from mission.models import JSONObject, JSONValue, MissionPlanError
 
 MAX_PLAN_ISSUES = 32
+
+
+def draft_recovery_feedback(previous: JSONObject, errors: list[JSONObject]) -> JSONObject:
+    """Add advisory hints for both writers without changing archived validation evidence."""
+    feedback: JSONObject = {
+        "previous_rejected_provider_output": previous,
+        "validation_errors": cast(JSONValue, errors),
+    }
+    hints: list[JSONValue] = []
+    for error in errors[:MAX_PLAN_ISSUES]:
+        message = error.get("message")
+        if error.get("stage") != "plan_validation" or not isinstance(message, str):
+            continue
+        if message.endswith(("requires a Group shared view", "requires an execution relation")):
+            hints.append(
+                "Check Context coupling_mode and Task overrides. Parallel work alone needs "
+                "independent. An actual handoff needs sequential-handoff and depends_on. "
+                "For real cooperation supply shared_view with boolean include_freshness, "
+                "nonempty unique bindings (context_role_id, field) and executable relations. "
+                "Do not substitute execution for required pose or velocity exports."
+            )
+        elif message.endswith(
+            (
+                ".reference.frame_id must be nonblank text",
+                ".spatial_reference.frame_id must be nonblank text",
+            )
+        ):
+            hints.append(
+                "Use the exact nonblank frame_id of the grounded map_id and revision_id "
+                "inside the spatial reference. Never guess a frame."
+            )
+        elif error.get("code") == "plan.implementation_unsupported" or message.endswith(
+            (".state_key must be nonblank text", ".frame_id must be nonblank text")
+        ):
+            hints.append(
+                "Adding state_key or frame_id cannot enable reserved relation kinds such as "
+                "group-member-state or relative-pose. "
+                "Use requires-active only if source must stay active throughout target, "
+                "or shared-spatial-reference for a grounded map/revision/frame. "
+                "Use independent for mere parallelism. Preserve any unmet cooperation need."
+            )
+    if hints:
+        feedback["repair_hints"] = hints
+    return feedback
 
 
 class PlanValidationError(MissionPlanError):

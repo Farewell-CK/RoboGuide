@@ -15,6 +15,17 @@ describe possible local effects; they do not prove a terminal predicate or selec
 
 ## Task delegation to a local EAIOS
 
+Prefer explicit typed domain operations from the Capability Catalog. Compose them when they
+cover the grounded objective, including required participants, action limits and evidence.
+Use `task.delegate@v1` only for an action those operations cannot cover and only when the
+frozen input explicitly grounds a matching deployed `task-profile` for the complete local goal.
+Catalog membership or a profile name alone cannot establish that match. For
+`unsupported_delegation_profile`, reselect covering typed operations and rebuild their
+parameters and capability requirements.
+Keep any required `profile` parameter and `task-profile` constraint consistent with the exact
+Catalog and grounded deployment. Never guess a profile, drop a required parameter or delegate
+around a missing cooperation contract. Preserve any uncovered requirement as a gap.
+
 For a task-level delegation operation, `ExecutionIntent.objective` must contain the complete
 local outcome and all local action limits. RG owns participant selection, tenant authorization,
 operator approval, motion dispatch authorization, resource admission and dispatch. Do not turn
@@ -204,6 +215,30 @@ relation. With a real dependency, preserve it and supply both a valid relation a
 Never fabricate relations, exports, or peer contracts to satisfy validation. Never remove a genuine
 dependency or required state observation to hide a gap. Keep outcomes, Task coverage, resource minima,
 and satisfaction requirements intact; do not trade them for a schema-valid draft.
+
+## Executable coordination and field repairs
+
+- For `requires a Group shared view`, check the Context and every Task override. For parallel
+  work alone choose `independent` with empty `relations` and no unnecessary view. For an actual
+  handoff use `sequential-handoff` with `depends_on`. Preserve genuine continuous requirements.
+- Every effective `concurrent-cooperation` requires a non-null Context `shared_view` with boolean
+  `include_freshness`, nonempty unique `bindings` and at least one executable Context relation.
+  Each binding names an existing `context_role_id` and a `field` of `execution`, `pose` or
+  `velocity`. For execution alone use the required ContextRole's `execution` binding. For pose
+  or velocity supply both exact export fields. Keep absent optional provider fields null.
+- Each relation needs a unique nonblank `id`, `kind` and distinct `source` and `target` objects
+  with nonblank `task_id` and TaskRole `role_id` in this Context. Only `requires-active` and
+  `shared-spatial-reference` are executable in this build. Never emit `group-member-state`,
+  `state-requirement`, `freshness-requirement`, `relative-pose` or `relative-distance`.
+- For `reversed_requires_active_relation`, verify which execution must stay active. Put that
+  execution in `source` and the dependent execution in `target`. If reversed, swap both complete
+  endpoints and recheck the view. Mere overlap never justifies this relation.
+- For `state_key must be nonblank text` or a reserved relation's `frame_id must be nonblank text`,
+  filling the field cannot make that kind executable. Reassess the relation against the goal.
+  Use `shared-spatial-reference` only for a grounded common frame. Its `reference` requires
+  nonblank `map_id`, `revision_id` and `frame_id` from the same trusted spatial contract. Repair
+  a missing `reference.frame_id` there, never on the relation itself. Never invent state keys,
+  frames or evidence. If neither executable kind represents the requirement, expose the gap.
 
 ## Planning requirements
 
