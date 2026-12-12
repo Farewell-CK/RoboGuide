@@ -22,7 +22,7 @@ from mission.grounding_context import (
     fresh_passage_statuses,
 )
 from mission.models import JSONObject, JSONValue
-from mission.passage_planning import clears_failure, passage_sample_order
+from mission.passage_planning import clears_failure, failure_phase, passage_sample_order
 
 DEFAULT_MAX_BRIEFING_CHARS = 6000
 
@@ -302,7 +302,19 @@ def build_memory_briefing(
             superseded_by = None
             if recovery and clears_failure(mem, recovery[1]):
                 superseded_by = recovery[0]
+            phase = "superseded" if superseded_by else failure_phase(snapshot, mem)
+            count = next(
+                (
+                    g.detail.split(" ", 1)[0]
+                    for g in snapshot.gaps
+                    if g.code == "failure_episodes_grouped" and g.source == mem.evidence_id
+                ),
+                "1",
+            )
+            total = int(count) if count.isascii() and count.isdigit() and len(count) <= 8 else 1
             failure_summaries[m_ref] = {
+                "phase": phase,
+                "receipt_count": total,
                 "category": fcat,
                 "operation_contract": mem.content["operation_contract"],
                 "scene_id": mem.content.get("scene_id"),
@@ -312,12 +324,10 @@ def build_memory_briefing(
                 "superseded": superseded_by is not None,
                 "superseded_by_ref": superseded_by,
             }
-            disposition = (
-                f"SUPERSEDED_BY_FRESH_STATE [{superseded_by}]" if superseded_by else "active"
-            )
+            disposition = f"SUPERSEDED_BY_FRESH_STATE [{superseded_by}]" if superseded_by else phase
             lines.append(
-                f"  {disposition} region={region},passage={psg_opt} category={fcat} "
-                f"robot_kind={rkind} entity={entity} conditions="
+                f"  {disposition} receipts={total} region={region},passage={psg_opt} "
+                f"category={fcat} robot_kind={rkind} entity={entity} conditions="
                 f"{json.dumps(conditions, ensure_ascii=False, sort_keys=True)} [ref {m_ref}]"
             )
 

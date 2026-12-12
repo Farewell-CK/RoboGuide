@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from email.message import Message
 from pathlib import Path
@@ -32,6 +32,7 @@ from mission.embodied_evidence import (
     validate_embodied_memory_content,
 )
 from mission.entity_planning import EntityPlanningEvidence
+from mission.failure_index import FailureDeadline, IndexedFailure, VerifiedFailureIndex
 from mission.grounding_context import (
     GroundingContextError,
     GroundingContextSizeError,
@@ -47,7 +48,7 @@ from mission.grounding_context import (
 )
 from mission.models import JSONObject, JSONValue
 from mission.origin_evidence import MAX_ORIGIN_BYTES, ORIGIN_SCHEMA, canonical_origin
-from mission.passage_planning import PASSAGE_COVERAGE_GAPS
+from mission.passage_planning import PASSAGE_COVERAGE_GAPS, PassageScope
 from mission.planning_world_evidence import (
     AuthoritativePlanningWorldEvidence,
     PlanningWorldEvidenceError,
@@ -240,6 +241,11 @@ class GroundingCaptureMetrics:
     state_requests: int = 0
     total_capture_latency_ms: float = 0
     excluded_candidates_count: int = 0
+    index_hits: int = 0
+    indexed_candidates: int = 0
+    pending_candidates: int = 0
+    grouped_candidates: int = 0
+    failure_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 class HttpMissionGroundingReader:
@@ -267,6 +273,9 @@ class HttpMissionGroundingReader:
         memory_query_limit: int | None = None,
         admitted_memory_providers: frozenset[str] | None = None,
         expected_world_digest: str | None = None,
+        failure_index_enabled: bool = False,
+        passage_scope: PassageScope | None = None,
+        failure_deadlines: tuple[FailureDeadline, ...] = (),
     ) -> None:
         """Bind fixed origins and positive evidence budgets without accepting query injection."""
         self._controller_endpoint = _endpoint(controller_endpoint, "Controller")
@@ -302,6 +311,19 @@ class HttpMissionGroundingReader:
         ):
             raise GroundingReadError("invalid grounding expected world digest")
         self._expected_world_digest = expected_world_digest
+        self._passage_scope = passage_scope
+        self._failure_deadlines = {rule.digest: rule for rule in failure_deadlines}
+        if len(self._failure_deadlines) != len(failure_deadlines):
+            raise GroundingReadError("duplicate failure review policy")
+        if passage_scope is not None and scene_topology_path is None:
+            raise GroundingReadError("a scoped passage reader requires a scene topology")
+        self._failure_index = (
+            VerifiedFailureIndex() if failure_index_enabled or passage_scope else None
+        )
+        if (
+            self._failure_index or failure_deadlines
+        ) and FAILURE_EPISODE_V2_SCHEMA not in admitted_memory_content_schemas:
+            raise GroundingReadError("failure indexing requires admission of scoped failures")
         self._admitted_memory_providers = admitted_memory_providers
         self._last_metrics = GroundingCaptureMetrics()
         self._memory_query_limit = memory_query_limit
@@ -339,6 +361,21 @@ class HttpMissionGroundingReader:
                 "#isolation=" + hashlib.sha256(json.dumps(policy).encode()).hexdigest()
             )
 
+        if self._failure_index:
+            self._selection_policy_ref += "#failure-index=v1"
+        if failure_deadlines:
+            rules = sorted((r.digest, r.review_at_ms, r.expires_at_ms) for r in failure_deadlines)
+            self._selection_policy_ref += (
+                "#review=" + hashlib.sha256(json.dumps(rules).encode()).hexdigest()
+            )
+        if passage_scope:
+            self._selection_policy_ref += "#passage-scope=" + passage_scope.fingerprint
+
+    @property
+    def passage_scope(self) -> PassageScope | None:
+        """Expose the same fixed traversal profile to the draft admission boundary."""
+        return self._passage_scope
+
     @property
     def last_metrics(self) -> GroundingCaptureMetrics:
         """Return a detached copy of the latest completed capture measurements."""
@@ -360,7 +397,14 @@ class HttpMissionGroundingReader:
         scene_topology = self._read_scene_topology(gaps)
         state, state_read_clock = self._read_state(gaps, metrics)
         memory_started = time.perf_counter_ns()
-        memory = self._read_memory(gaps, metrics, dialogue=dialogue, scene_topology=scene_topology)
+        memory = self._read_memory(
+            gaps,
+            metrics,
+            dialogue=dialogue,
+            scene_topology=scene_topology,
+            state=state,
+            captured_at_ms=captured_at_ms,
+        )
         metrics.memory_retrieval_latency_ms = (time.perf_counter_ns() - memory_started) / 1e6
         semantic_evidence = self._read_semantic_evidence(gaps)
         planning_world_evidence = self._read_planning_world_evidence(gaps)
@@ -511,9 +555,8 @@ class HttpMissionGroundingReader:
         item: MemoryGroundingEvidence,
         gaps: _GroundingGapCollector,
         metrics: GroundingCaptureMetrics,
-        topology: SceneTopologyEvidence | None,
         timeout_seconds: float,
-    ) -> MemoryGroundingEvidence | None:
+    ) -> MemoryGroundingEvidence:
         """Read admitted JSON content bytes, verify SHA-256, and retain metadata on failure."""
         if item.payload_schema not in self._admitted_memory_content_schemas:
             return item
@@ -580,26 +623,6 @@ class HttpMissionGroundingReader:
                 content_status=target_status,
                 evidence_id=evidence_id("memory", updated),
             )
-            if item.payload_schema == FAILURE_EPISODE_V2_SCHEMA:
-                reason = None
-                if self._scene_topology_path is not None and topology is None:
-                    reason = "scene_unavailable"
-                elif topology is not None and content["scene_id"] != topology.scene_id:
-                    reason = "scene_mismatch"
-                elif (
-                    self._expected_world_digest is not None
-                    and content.get("world_digest") is not None
-                    and content.get("world_digest") != self._expected_world_digest
-                ):
-                    reason = "world_digest_mismatch"
-                if reason:
-                    gaps.add(
-                        "memory_candidate_excluded",
-                        "memory-isolation",
-                        f"{item.memory_id}@{item.revision_id}: {reason}",
-                    )
-                    metrics.excluded_candidates_count += 1
-                    return None
             return verified
         except (
             GroundingReadError,
@@ -612,15 +635,10 @@ class HttpMissionGroundingReader:
             gaps.add("memory_content_rejected", item.evidence_id, str(error))
             return item
 
-    def _read_memory(
-        self,
-        gaps: _GroundingGapCollector,
-        metrics: GroundingCaptureMetrics,
-        *,
-        dialogue: tuple[DialogueTurn, ...] = (),
-        scene_topology: SceneTopologyEvidence | None = None,
-    ) -> tuple[MemoryGroundingEvidence, ...]:
-        """Select authorized manifests, rank embodied priors, and verify bytes."""
+    def _memory_catalog(
+        self, gaps: _GroundingGapCollector, metrics: GroundingCaptureMetrics
+    ) -> tuple[list[MemoryGroundingEvidence], bool]:
+        """Apply visibility and provider admission before any lookup or body request."""
         url = f"{self._artifact_endpoint}/v1/memories"
         if self._memory_query_limit is not None:
             url += "?" + urllib.parse.urlencode({"limit": self._memory_query_limit})
@@ -631,7 +649,7 @@ class HttpMissionGroundingReader:
             manifests = _array(response, "memories")
         except (GroundingReadError, GroundingContextError, KeyError) as error:
             gaps.add("memory_unavailable", "memory-catalog", str(error))
-            return ()
+            return [], True
         evidence: list[MemoryGroundingEvidence] = []
         for index, raw in enumerate(manifests):
             try:
@@ -670,6 +688,84 @@ class HttpMissionGroundingReader:
                 continue
             if item is not None:
                 evidence.append(item)
+        limited = (
+            self._memory_query_limit is not None and len(manifests) >= self._memory_query_limit
+        )
+        return evidence, limited
+
+    def refresh_failure_index(
+        self, *, max_bodies: int = 32, cancelled: Callable[[], bool] | None = None
+    ) -> GroundingCaptureMetrics:
+        """Verify a bounded batch between requests. Never install planning evidence here."""
+        if self._failure_index is None or type(max_bodies) is not int or not 1 <= max_bodies <= 64:
+            raise GroundingReadError("enable failure indexing and request 1..64 bodies")
+        metrics = GroundingCaptureMetrics()
+        gaps = _GroundingGapCollector(self._max_gaps, prioritize_coverage=True)
+        started = time.monotonic()
+        if self._passage_scope is not None:
+            topology = self._read_scene_topology(gaps)
+            if topology is None or not any(
+                route.from_region == self._passage_scope.origin
+                and route.to_region == self._passage_scope.destination
+                and len(route.via_passages) == 1
+                for route in topology.routes
+            ):
+                raise GroundingReadError("configured crossing topology is unavailable")
+        evidence, limited = self._memory_catalog(gaps, metrics)
+        if limited or any(g.code == "memory_manifest_rejected" for g in gaps.finish()):
+            raise GroundingReadError("cannot refresh from an incomplete Memory catalog")
+        failures = [item for item in evidence if item.payload_schema == FAILURE_EPISODE_V2_SCHEMA]
+        attempts = 0
+        for item in failures:
+            if cancelled is not None and cancelled():
+                break
+            if self._failure_index.lookup(item) is not None:
+                metrics.index_hits += 1
+                continue
+            remaining = self._timeout_seconds - (time.monotonic() - started)
+            if remaining <= 0 or attempts >= max_bodies:
+                break
+            attempts += 1
+            verified = self._read_memory_content(item, gaps, metrics, remaining)
+            if verified.content:
+                self._failure_index.remember(item, IndexedFailure.from_verified(verified))
+                metrics.indexed_candidates += 1
+        metrics.pending_candidates = sum(
+            self._failure_index.lookup(item) is None for item in failures
+        )
+        metrics.memory_retrieval_latency_ms = (time.monotonic() - started) * 1000
+        return metrics
+
+    def _failure_exclusion(
+        self, facts: IndexedFailure, topology: SceneTopologyEvidence | None, passages: set[str]
+    ) -> str | None:
+        """Apply the current deployment and trip to verified facts on hits and misses."""
+        if self._scene_topology_path is not None and topology is None:
+            return "scene_unavailable"
+        if topology is not None and facts.scene != topology.scene_id:
+            return "scene_mismatch"
+        if (
+            self._expected_world_digest
+            and facts.world
+            and facts.world != self._expected_world_digest
+        ):
+            return "world_digest_mismatch"
+        if self._passage_scope:
+            return facts.task_exclusion(self._passage_scope, passages)
+        return None
+
+    def _read_memory(
+        self,
+        gaps: _GroundingGapCollector,
+        metrics: GroundingCaptureMetrics,
+        *,
+        dialogue: tuple[DialogueTurn, ...],
+        scene_topology: SceneTopologyEvidence | None,
+        state: tuple[StateGroundingEvidence, ...],
+        captured_at_ms: int,
+    ) -> tuple[MemoryGroundingEvidence, ...]:
+        """Rank authorized candidates and retain a verified representative per condition."""
+        evidence, limited = self._memory_catalog(gaps, metrics)
         prioritize_embodied = bool(
             (self._admitted_memory_content_schemas & EMBODIED_MEMORY_CONTENT_SCHEMAS)
             or scene_topology is not None
@@ -691,35 +787,120 @@ class HttpMissionGroundingReader:
             )
         else:
             evidence.sort(key=lambda item: item.evidence_id)
-        # Scene and world are only available after verifying the body. Permit bounded
-        # replacement reads for excluded scoped candidates without expanding the snapshot.
+        scope = self._passage_scope
+        passages = (
+            {
+                pid
+                for route in scene_topology.routes
+                if route.from_region == scope.origin and route.to_region == scope.destination
+                for pid in route.via_passages
+            }
+            if scope and scene_topology
+            else set()
+        )
+        # Never merge a cited receipt with any sibling, even if its observation expires
+        # during the subsequent Artifact requests.
+        cited = {
+            citation
+            for record in state
+            if record.payload_schema == PASSAGE_STATE_SCHEMA
+            and isinstance(record.value, dict)
+            and isinstance((citation := record.value.get("artifact_digest")), str)
+        }
         scoped = FAILURE_EPISODE_V2_SCHEMA in self._admitted_memory_content_schemas
         extra = min(32, self._max_memory_evidence) if scoped else 0
         deadline = time.monotonic() + self._timeout_seconds
         retained: list[MemoryGroundingEvidence] = []
         deferred: list[MemoryGroundingEvidence] = []
+        groups: dict[tuple[str, IndexedFailure, str], tuple[str, list[str]]] = {}
         examined = 0
-        for item in evidence:
-            if len(retained) == self._max_memory_evidence:
-                break
+        remaining: list[MemoryGroundingEvidence] = []
+
+        def read_candidate(item: MemoryGroundingEvidence) -> MemoryGroundingEvidence | None:
+            """Charge only examined candidates, whether first seen or selected from the index."""
+            nonlocal examined
+            if len(retained) >= self._max_memory_evidence:
+                return None
             timeout = self._timeout_seconds
             if examined >= self._max_memory_evidence:
                 timeout = deadline - time.monotonic()
-                if examined >= self._max_memory_evidence + extra or timeout <= 0:
-                    break
-                if item.payload_schema not in self._admitted_memory_content_schemas:
-                    break
+                if (
+                    examined >= self._max_memory_evidence + extra
+                    or timeout <= 0
+                    or item.payload_schema not in self._admitted_memory_content_schemas
+                ):
+                    return None
             examined += 1
-            result = self._read_memory_content(item, gaps, metrics, scene_topology, timeout)
+            return self._read_memory_content(item, gaps, metrics, timeout)
+
+        for pos, item in enumerate(evidence):
+            indexed = (
+                self._failure_index if item.payload_schema == FAILURE_EPISODE_V2_SCHEMA else None
+            )
+            facts = indexed.lookup(item) if indexed else None
+            if facts:
+                metrics.index_hits += 1
+            result = None
+            if facts is None:
+                result = read_candidate(item)
+                if result is None:
+                    remaining = evidence[pos:]
+                    break
+                if item.payload_schema == FAILURE_EPISODE_V2_SCHEMA and result.content:
+                    facts = IndexedFailure.from_verified(result)
+                    if indexed:
+                        indexed.remember(item, facts)
+                        metrics.indexed_candidates += 1
+            phase = "active"
+            group_key = None
+            if facts:
+                reason = self._failure_exclusion(facts, scene_topology, passages)
+                if reason:
+                    gaps.add(
+                        "memory_candidate_excluded",
+                        "memory-isolation",
+                        f"{item.memory_id}@{item.revision_id}: {reason}",
+                    )
+                    metrics.excluded_candidates_count += 1
+                    continue
+                digest = str((item.artifact or {})["content_digest"])
+                rule = self._failure_deadlines.get(digest)
+                if rule:
+                    phase = rule.phase(captured_at_ms)
+                if indexed and facts.passage and digest not in cited:
+                    group_key = (item.provider_id, facts, phase)
+                    if group_key in groups:
+                        groups[group_key][1].append(digest)
+                        metrics.grouped_candidates += 1
+                        continue
             if result is None:
-                continue
+                result = read_candidate(item)
+                if result is None:
+                    remaining = evidence[pos:]
+                    break
             if scoped and result.content_status is MemoryContentStatus.METADATA_ONLY:
                 deferred.append(result)
-            else:
-                retained.append(result)
+                continue
+            if group_key:
+                groups[group_key] = (
+                    result.evidence_id,
+                    [str((item.artifact or {})["content_digest"])],
+                )
+            if phase != "active":
+                gaps.add(
+                    "failure_" + phase,
+                    result.evidence_id,
+                    "local review policy requires confirmation",
+                )
+            retained.append(result)
+        metrics.failure_groups = tuple(
+            (ref, tuple(sorted(members))) for ref, members in groups.values() if len(members) > 1
+        )
+        for ref, members in metrics.failure_groups:
+            checksum = hashlib.sha256(json.dumps(members).encode()).hexdigest()
+            gaps.add("failure_episodes_grouped", ref, f"{len(members)} receipts sha256:{checksum}")
         available = self._max_memory_evidence - len(retained)
         retained.extend(deferred[:available])
-        remaining = evidence[examined:]
         if remaining or len(deferred) > available:
             gaps.add(
                 "memory_results_truncated",
@@ -728,7 +909,7 @@ class HttpMissionGroundingReader:
             )
         if self._admitted_failure_schemas and (
             any(row.payload_schema in self._admitted_failure_schemas for row in remaining)
-            or (self._memory_query_limit is not None and len(manifests) >= self._memory_query_limit)
+            or limited
         ):
             gaps.add(
                 "memory_coverage_incomplete",
@@ -827,10 +1008,14 @@ class _GroundingGapCollector:
         self._prioritize_coverage = prioritize_coverage
         self._gaps: list[GroundingGap] = []
         self._omitted = 0
+        self._annotations: list[GroundingGap] = []
 
     def add(self, code: str, source: str, detail: str) -> None:
         """Retain one bounded diagnostic or count it when the configured limit is full."""
         gap = GroundingGap(code, source, _bounded_gap_detail(detail))
+        if code in {"failure_expired", "failure_needs_review", "failure_episodes_grouped"}:
+            self._annotations.append(gap)
+            return
         if self._prioritize_coverage and code in PASSAGE_COVERAGE_GAPS:
             self._gaps.insert(0, gap)
             if len(self._gaps) > self._maximum:
@@ -844,6 +1029,25 @@ class _GroundingGapCollector:
 
     def finish(self) -> tuple[GroundingGap, ...]:
         """Return retained diagnostics and one explicit omission summary when required."""
+        if self._annotations:
+            # Never lose a review decision behind exclusions. If decision evidence
+            # itself cannot fit, withhold route selection until it can be recaptured.
+            required = [
+                g for g in self._gaps if g.code in PASSAGE_COVERAGE_GAPS
+            ] + self._annotations
+            others = [g for g in self._gaps if g.code not in PASSAGE_COVERAGE_GAPS]
+            if len(required) > self._maximum:
+                incomplete = GroundingGap(
+                    "memory_coverage_incomplete",
+                    "memory-catalog",
+                    "failure decision audit exceeds the configured diagnostic budget",
+                )
+                return (incomplete, *required[: self._maximum - 1])
+            room = self._maximum - len(required)
+            if not room:
+                return tuple(required)
+            self._omitted += max(0, len(others) - room)
+            self._gaps = required + others[:room]
         if self._omitted == 0:
             return tuple(self._gaps)
         summary = GroundingGap(

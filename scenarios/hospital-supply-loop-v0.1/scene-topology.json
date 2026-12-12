@@ -1,0 +1,81 @@
+{
+  "schema_version": "roboguide.world.scene-topology/v0.1",
+  "scene_id": "hospital-north",
+  "regions": [
+    {
+      "region_id": "stores",
+      "label": "Central supplies"
+    },
+    {
+      "region_id": "ward",
+      "label": "Ward receiving bay"
+    }
+  ],
+  "passages": [
+    {
+      "passage_id": "staff_gate",
+      "connects": [
+        "stores",
+        "ward"
+      ],
+      "inspect_target": "staff_gate"
+    },
+    {
+      "passage_id": "supply_gate",
+      "connects": [
+        "stores",
+        "ward"
+      ],
+      "inspect_target": "supply_gate"
+    },
+    {
+      "passage_id": "service_gate",
+      "connects": [
+        "stores",
+        "ward"
+      ],
+      "inspect_target": "service_gate"
+    }
+  ],
+  "routes": [
+    {
+      "route_id": "central",
+      "from_region": "stores",
+      "to_region": "ward",
+      "via_passages": [
+        "staff_gate"
+      ],
+      "waypoints": [
+        "staff_gate",
+        "ward"
+      ],
+      "distance_m": 4
+    },
+    {
+      "route_id": "west",
+      "from_region": "stores",
+      "to_region": "ward",
+      "via_passages": [
+        "supply_gate"
+      ],
+      "waypoints": [
+        "supply_gate",
+        "ward"
+      ],
+      "distance_m": 7
+    },
+    {
+      "route_id": "east",
+      "from_region": "stores",
+      "to_region": "ward",
+      "via_passages": [
+        "service_gate"
+      ],
+      "waypoints": [
+        "service_gate",
+        "ward"
+      ],
+      "distance_m": 9
+    }
+  ]
+}

@@ -13,12 +13,18 @@ from mission.embodied_evidence import (
     PASSAGE_STATE_SCHEMA,
     canonical_embodied_bytes,
 )
+from mission.failure_index import FailureDeadline
 from mission.grounding_context import GroundingContextSnapshot
 from mission.grounding_reader import HttpMissionGroundingReader
 from mission.intent import GroundedIntent
 from mission.memory_briefing import build_memory_briefing
 from mission.models import JSONObject, JSONValue, MissionPlan
-from mission.passage_planning import PassagePlanningBlocked, PassageTask, select_passage_route
+from mission.passage_planning import (
+    PassagePlanningBlocked,
+    PassageScope,
+    PassageTask,
+    select_passage_route,
+)
 from mission.request_engine import MissionRequestEngine
 from mission.request_record import MissionRequestLifecycle
 from mission.request_store import MissionRequestStore
@@ -40,8 +46,13 @@ def reader_for(
     states: list[JSONObject],
     *,
     query_limit: int | None = None,
+    scene: Path = SCENE,
     unauthorized_noise: bool = False,
     schema: str = FAILURE_EPISODE_V2_SCHEMA,
+    scope: PassageScope | None = None,
+    deadlines: tuple[FailureDeadline, ...] = (),
+    max_gaps: int = 32,
+    fixture: list[_StaticTransport] | None = None,
 ) -> HttpMissionGroundingReader:
     """Expose per-entry selectors, canonical bodies and a separate World response."""
     manifests: list[JSONValue] = []
@@ -105,6 +116,8 @@ def reader_for(
         },
         bodies,
     )
+    if fixture is not None:
+        fixture.append(transport)
     return HttpMissionGroundingReader(
         "http://ctrl",
         "http://art",
@@ -112,13 +125,16 @@ def reader_for(
         32,
         32,
         memory_query_limit=query_limit,
+        passage_scope=scope,
+        failure_deadlines=deadlines,
+        max_gaps=max_gaps,
         transport=transport,
         content_transport=transport,
         admitted_world_payload_schemas=frozenset({PASSAGE_STATE_SCHEMA}),
         admitted_memory_content_schemas=frozenset({schema}),
         admitted_memory_providers=frozenset({"embodied-store"}),
         expected_world_digest=WORLD,
-        scene_topology_path=SCENE / "scene-topology.json",
+        scene_topology_path=scene / "scene-topology.json",
     )
 
 
@@ -329,3 +345,161 @@ def test_legacy_only_failure_admission_holds_on_unread_prior() -> None:
     with pytest.raises(PassagePlanningBlocked, match="passage_evidence_incomplete"):
         choose(reader)
     assert reader.last_metrics.body_requests == 32
+
+
+LOADED = PassageScope(PassageTask("object.relocate@v1", "wheeled", True), "pickup", "loading")
+
+
+@pytest.mark.parametrize("size", [1, 10, 100, 1000])
+def test_index_keeps_only_relevant_verified_failure(size: int) -> None:
+    """Incremental verification narrows a mixed catalog while retaining original binding."""
+    noise: list[JSONObject] = [
+        {"scene_id": "elsewhere"},
+        {"world_digest": "sha256:" + "2" * 64},
+        {"operation_contract": "mobility.navigate@v1"},
+        {"robot_kind": "drone"},
+        {"passage_id": "service_door"},
+        {"applicable_conditions": {"cargo_loaded": False}},
+    ]
+    reader = reader_for([{}] + [noise[i % 6] for i in range(size - 1)], [], scope=LOADED)
+    pending = size
+    while pending:
+        step = reader.refresh_failure_index(max_bodies=64)
+        assert step.body_requests == min(64, pending)
+        assert step.pending_candidates < pending
+        pending = step.pending_candidates
+    assert reader.refresh_failure_index().body_requests == 0
+    assert choose(reader) == "detour"
+    assert reader.last_metrics.body_requests == 1
+    assert reader.last_metrics.index_hits == size
+    assert reader.last_metrics.excluded_candidates_count == size - 1
+    with pytest.raises(PassagePlanningBlocked, match="scope_mismatch"):
+        choose(reader, False)
+
+
+def test_cached_identity_never_bypasses_authorization_or_provenance() -> None:
+    """Revalidate selected bytes and reject new provenance even for previously excluded digests."""
+    fixture: list[_StaticTransport] = []
+    reader = reader_for([{}, {"scene_id": "other"}], [], scope=LOADED, fixture=fixture)
+    assert reader.refresh_failure_index().body_requests == 2
+    t = fixture[0]
+    visible, foreign = cast(list[JSONObject], t.json_map["http://art/v1/memories"]["memories"])
+    visible["visibility"] = "private"
+    foreign["provider_id"] = "unknown"
+    assert choose(reader) == "short" and reader.last_metrics.body_requests == 0
+    assert reader.refresh_failure_index().body_requests == 0
+    foreign["provider_id"] = "embodied-store"
+    foreign["source_execution_id"] = "rebound"
+    with pytest.raises(PassagePlanningBlocked, match="incomplete"):
+        choose(reader)
+    assert reader.last_metrics.body_requests == 1
+    foreign["source_execution_id"] = "exec-1"
+    visible["visibility"] = "exchangeable"
+    for key in t.bytes_map:
+        t.bytes_map[key] = b"corrupt"
+    with pytest.raises(PassagePlanningBlocked, match="incomplete"):
+        choose(reader)
+    assert reader.last_metrics.body_requests == 1
+
+
+def test_group_preserves_uncleared_siblings_and_member_audit() -> None:
+    """A clearance splits only its own digest from an otherwise equivalent group."""
+    states: list[JSONObject] = []
+    reader = reader_for([{} for _ in range(100)], states, scope=LOADED)
+    assert reader.refresh_failure_index(max_bodies=64).pending_candidates == 36
+    assert reader.refresh_failure_index(max_bodies=64).pending_candidates == 0
+    snap = reader.capture("req", (), 2_000_000)
+    assert len(snap.memory_evidence) == reader.last_metrics.body_requests == 1
+    assert reader.last_metrics.grouped_candidates == 99
+    ((ref, members),) = reader.last_metrics.failure_groups
+    assert ref == snap.memory_evidence[0].evidence_id and len(set(members)) == 100
+    brief = build_memory_briefing(snap)
+    assert cast(JSONObject, next(iter(brief.failure_summaries.values())))["receipt_count"] == 100
+    assert len(json.dumps(brief.to_json())) <= 6000
+    opened = _passage_world_record("near_door", valid_for_ms=60000)
+    payload = cast(JSONObject, cast(JSONObject, opened["value"])["value"])
+    payload.update(reason="restriction_cleared", artifact_digest=members[0])
+    states.append(opened)
+    assert choose(reader) == "detour"
+    assert reader.last_metrics.body_requests == 2
+    assert members[0] not in reader.last_metrics.failure_groups[0][1]
+    assert reader.last_metrics.grouped_candidates == 98
+    brief = build_memory_briefing(reader.capture("req", (), 2_000_000))
+    assert {cast(JSONObject, row)["phase"] for row in brief.failure_summaries.values()} == {
+        "active",
+        "superseded",
+    }
+
+
+def test_expiry_uses_assigned_deadlines_and_never_authorizes_a_route() -> None:
+    """Deadlines follow Mission policy even for a future publisher wall clock."""
+    history: list[JSONObject] = [{"recorded_at_ms": 10**14}]
+    raw = reader_for(history, []).capture("req", (), 1).memory_evidence[0]
+    assert raw.artifact
+    rule = FailureDeadline(str(raw.artifact["content_digest"]), 200, 400)
+    reader = reader_for(
+        history + [{"scene_id": "foreign"}] * 40, [], scope=LOADED, deadlines=(rule,), max_gaps=1
+    )
+    for now, phase in [(199, "active"), (200, "needs_review"), (400, "expired")]:
+        snap = reader.capture("req", (), now)
+        snap = GroundingContextSnapshot.from_json(snap.to_json())
+        brief = build_memory_briefing(snap)
+        assert cast(JSONObject, next(iter(brief.failure_summaries.values())))["phase"] == phase
+        if phase == "active":
+            assert (
+                select_passage_route(
+                    snap, LOADED.task, origin="pickup", destination="loading"
+                ).route_id
+                == "detour"
+            )
+        else:
+            with pytest.raises(PassagePlanningBlocked, match="conditions_unknown"):
+                select_passage_route(snap, LOADED.task, origin="pickup", destination="loading")
+
+
+def test_tenant_scoped_index_rechecks_each_authority() -> None:
+    """Even identical admitted metadata cannot inherit a different tenant's verified entry."""
+    from mission.security_context import HTTP_TENANT
+
+    reader = reader_for([{"scene_id": "other"}], [], scope=LOADED)
+    with_tenant = HTTP_TENANT.set(("a", False))
+    try:
+        assert reader.refresh_failure_index().body_requests == 1
+        assert reader.refresh_failure_index().body_requests == 0
+        HTTP_TENANT.set(("b", False))
+        assert reader.refresh_failure_index().body_requests == 1
+    finally:
+        HTTP_TENANT.reset(with_tenant)
+
+
+def test_review_transition_requires_a_new_draft_before_approval(tmp_path: Path) -> None:
+    """Refuse stale approval when a locally assigned review deadline crosses during deliberation."""
+    from mission.approval import ApprovalRule
+    from mission.request_record import MissionRequestError
+
+    artifact = reader_for([{}], []).capture("id", (), 1).memory_evidence[0].artifact
+    assert artifact
+    rule = FailureDeadline(str(artifact["content_digest"]), 200, 400)
+    # This independent approval probe uses a generic navigation planner, outside the
+    # dedicated one-crossing task profile.
+    reader = reader_for([{}], [], deadlines=(rule,))
+    submitter = _NoopSubmitter()
+    catalog = Path("scenarios/embodied-memory-loop-v0.1/capability-catalog.json")
+    now = 100
+    engine = MissionRequestEngine(
+        store=MissionRequestStore(tmp_path / "requests.sqlite3"),
+        interpreter=_StubInterpreter(),
+        planner=_AdaptiveStubPlanner(),
+        controller=submitter,
+        capability_catalog=CanonicalCapabilityCatalog.from_json(json.loads(catalog.read_bytes())),
+        approval_policy=ApprovalPolicy(rules=(ApprovalRule("nav", "mobility.navigate@v1"),)),
+        grounding_reader=reader,
+        clock=lambda: now,
+        verify_grounding_freshness_on_approval=True,
+    )
+    draft = engine.create("Go to meeting_room")
+    assert draft.lifecycle is MissionRequestLifecycle.AWAITING_APPROVAL and draft.draft_digest
+    now = 200
+    with pytest.raises(MissionRequestError, match="indexed failure evidence changed"):
+        engine.approve(draft.request_id, draft.draft_revision, draft.draft_digest)
+    assert not submitter.submitted

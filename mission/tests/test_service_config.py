@@ -327,3 +327,30 @@ approval_required_contracts = []
 
     with pytest.raises(MissionServiceConfigError, match="positive integer"):
         load_service_settings(path, repository_root=tmp_path)
+
+
+def test_index_and_deadlines_are_explicit_service_options(tmp_path: Path) -> None:
+    """Enforce scoped schema admission and reject unbound or duplicate review clocks."""
+    config = Path("config/mission-service.toml").read_text()
+    path = tmp_path / "service.toml"
+    digest = "sha256:" + "c" * 64
+    rule = f'{{digest="{digest}", review_at_ms=15, expires_at_ms=25}}'
+    settings = (
+        "grounding_failure_index_enabled = true\n" + f"grounding_failure_deadlines = [{rule}]"
+    )
+    config = config.replace("[service]", "[service]\n" + settings)
+    path.write_text(config)
+    with pytest.raises(MissionServiceConfigError, match="v0.2"):
+        load_service_settings(path, repository_root=Path.cwd())
+    config = config.replace(
+        "grounding_memory_content_schemas = []",
+        'grounding_memory_content_schemas = ["roboguide.memory.failure-episode/v0.2"]',
+    )
+    path.write_text(config)
+    parsed = load_service_settings(path, repository_root=Path.cwd())
+    assert parsed.grounding_failure_index_enabled
+    assert parsed.grounding_failure_deadlines[0].phase(15) == "needs_review"
+    for bad in [rule + "," + rule, rule.replace("=25", "=5"), rule.replace(digest, "other")]:
+        path.write_text(config.replace(rule, bad))
+        with pytest.raises(MissionServiceConfigError, match="deadline"):
+            load_service_settings(path, repository_root=Path.cwd())
