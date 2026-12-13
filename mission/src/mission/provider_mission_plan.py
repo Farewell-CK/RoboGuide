@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 
+from mission.capability_catalog import CAPABILITY_CATALOG_V05_SCHEMA
 from mission.contract_values import (
     COUPLING_MODES,
     EXECUTABLE_RELATION_KINDS,
@@ -28,9 +29,9 @@ from mission.contract_values import (
 if TYPE_CHECKING:
     from mission.capability_catalog import (
         CanonicalCapabilityCatalog,
+        CanonicalPeerChannelDefinition,
         CanonicalStateExportDefinition,
     )
-    from mission.role import CapabilityContractRef
 
 ECHO_OBJECTIVE_PROFILE = "echo-objective-v1"
 HOST_OBJECTIVE_PROFILE = "host-objective-v1"
@@ -62,8 +63,10 @@ def _canonical_provider_version(schema: JSONObject) -> str:
     return selected
 
 
-def adapt_mission_plan_schema_for_provider(schema: JSONObject) -> JSONObject:
-    """Replace the canonical dynamic parameter map with strict key/value entries.
+def adapt_mission_plan_schema_for_provider(
+    schema: JSONObject, *, peer_channels: tuple[CanonicalPeerChannelDefinition, ...] | None = None
+) -> JSONObject:
+    """Project strict parameter entries and coordination alternatives on a private copy.
 
     The returned schema is provider-facing only. The input schema is copied and
     remains the canonical MissionPlan contract used for final validation.
@@ -115,10 +118,13 @@ def adapt_mission_plan_schema_for_provider(schema: JSONObject) -> JSONObject:
             },
         },
     }
+    _restrict_coordination(adapted, peer_channels=peer_channels)
     return adapted
 
 
-def _restrict_coordination(schema: JSONObject) -> None:
+def _restrict_coordination(
+    schema: JSONObject, *, peer_channels: tuple[CanonicalPeerChannelDefinition, ...] | None
+) -> None:
     """Constrain generation on the private copy before strict nullable projection."""
     definitions = _object(schema.get("$defs"), "schema.$defs")
     relation = _object(definitions.get("relation"), "relation")
@@ -144,8 +150,7 @@ def _restrict_coordination(schema: JSONObject) -> None:
         raise ProviderMissionPlanError("canonical Context schema is unexpected")
     relations = _object(properties.get("relations"), "context.relations")
     cooperative_relations: JSONObject = {**relations, "minItems": 1}
-    # Keep the original id-first reference for non-cooperative Contexts. Each
-    # cooperative branch requires every key, retaining the canonical view/peer refs.
+    # Keep the original id-first reference for non-cooperative Contexts.
     concurrent = _strict_branch(
         context,
         "coupling_mode",
@@ -153,16 +158,29 @@ def _restrict_coordination(schema: JSONObject) -> None:
         relations=cooperative_relations,
         peer_channel={"type": "null"},
     )
-    tight = _strict_branch(
-        context,
-        "peer_channel",
-        coupling_mode={"enum": ["tightly-coupled-cooperation"]},
-        relations=cooperative_relations,
-    )
+    branches = [contexts["items"], concurrent]
+    # Legacy Catalogs leave the canonical peer reference open. An explicit
+    # empty v0.5 array rules out tight cooperation altogether.
+    if peer_channels is None or peer_channels:
+        peer = _object(properties.get("peer_channel"), "context.peer_channel")
+        if peer_channels:
+            peer = _catalog_identities(
+                {"profile_id": item.profile_id, "message_schema": item.message_schema}
+                for item in peer_channels
+            )
+        branches.append(
+            _strict_branch(
+                context,
+                "peer_channel",
+                coupling_mode={"enum": ["tightly-coupled-cooperation"]},
+                relations=cooperative_relations,
+                peer_channel=peer,
+            )
+        )
     mode["enum"] = ["independent", "sequential-handoff"]
     properties["shared_view"] = {"type": "null"}
     properties["peer_channel"] = {"type": "null"}
-    contexts["items"] = {"anyOf": [contexts["items"], concurrent, tight]}
+    contexts["items"] = {"anyOf": branches}
 
 
 def _strict_branch(schema: JSONObject, first: str, **overrides: JSONObject) -> JSONObject:
@@ -272,13 +290,13 @@ def _restrict_dependent_fields(
     bindings["items"] = {"anyOf": [execution, *choices]} if choices else execution
 
 
-def _catalog_contracts(contracts: Iterable[CapabilityContractRef]) -> JSONObject:
+def _catalog_identities(identities: Iterable[JSONObject]) -> JSONObject:
     """Keep each declared identity atomic so fields from different contracts cannot mix."""
     alternatives = [
         _closed_object(
-            {key: {"type": "string", "enum": [value]} for key, value in contract.to_json().items()}
+            {key: {"type": "string", "enum": [value]} for key, value in identity.items()}
         )
-        for contract in contracts
+        for identity in identities
     ]
     return alternatives[0] if len(alternatives) == 1 else {"anyOf": [*alternatives]}
 
@@ -296,9 +314,13 @@ def _restrict_role_contracts(provider: JSONObject, catalog: CanonicalCapabilityC
     if fields.get("contract") != reference or execution.get("operation") != reference:
         raise ProviderMissionPlanError("unexpected canonical Role contract references")
     if catalog.capabilities:
-        fields["contract"] = _catalog_contracts(item.contract for item in catalog.capabilities)
+        fields["contract"] = _catalog_identities(
+            item.contract.to_json() for item in catalog.capabilities
+        )
     if catalog.contracts:
-        execution["operation"] = _catalog_contracts(item.contract for item in catalog.contracts)
+        execution["operation"] = _catalog_identities(
+            item.contract.to_json() for item in catalog.contracts
+        )
 
 
 def build_mission_plan_provider_schema(
@@ -317,8 +339,12 @@ def build_mission_plan_provider_schema(
     """
     if profile not in PROVIDER_PLAN_PROFILES:
         raise ProviderMissionPlanError("unsupported provider plan profile")
-    adapted = adapt_mission_plan_schema_for_provider(schema)
-    _restrict_coordination(adapted)
+    adapted = adapt_mission_plan_schema_for_provider(
+        schema,
+        peer_channels=capability_catalog.peer_channels
+        if capability_catalog and capability_catalog.schema_version == CAPABILITY_CATALOG_V05_SCHEMA
+        else None,
+    )
     projected = _project_strict_provider_schema(adapted)
     provider = _object(projected, "provider schema")
     _restrict_dependent_fields(

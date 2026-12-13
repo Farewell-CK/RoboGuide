@@ -12,6 +12,7 @@ from mission.planning_profile import DeploymentPlanningProfile
 from mission.role import CapabilityConstraint, CapabilityContractRef, OperationRef
 
 SCHEMA = "roboguide.entity-planning/v0.1"
+RECOVERY_SCHEMA = "roboguide.entity-planning/v0.2"
 
 
 class EntityPlanningUnavailable(RuntimeError):
@@ -49,6 +50,22 @@ def _valid_attributes(value: object) -> bool:
     )
 
 
+def _validate_recovery(value: object, operations: list[str]) -> None:
+    """Require exact registered operations and consistent Node stop and continuation facts."""
+    if not isinstance(value, dict) or not value.keys() <= set(operations):
+        raise ValueError("invalid execution recovery operations")
+    for support in value.values():
+        if not isinstance(support, dict) or set(support) != {"stop_scope", "continuation"}:
+            raise ValueError("invalid execution recovery declaration")
+        scope, continuation = support["stop_scope"], support["continuation"]
+        if (
+            scope not in ("execution", "execution-group", "unsupported")
+            or continuation not in ("repeat-after-stop", "unsupported")
+            or (scope == "unsupported" and continuation != "unsupported")
+        ):
+            raise ValueError("invalid execution recovery support")
+
+
 @dataclass(frozen=True, slots=True)
 class EntityPlanningEvidence:
     """Keep validated source content immutable through model calls and Request replay."""
@@ -61,7 +78,7 @@ class EntityPlanningEvidence:
         if (
             not isinstance(value, dict)
             or set(value) != {"schema_version", "routing_revision", "entities"}
-            or value["schema_version"] != SCHEMA
+            or value["schema_version"] not in (SCHEMA, RECOVERY_SCHEMA)
         ):
             raise ValueError("invalid entity planning projection")
         entities = value["entities"]
@@ -71,12 +88,15 @@ class EntityPlanningEvidence:
             or not isinstance(entities, dict)
         ):
             raise ValueError("invalid entity planning revision or entities")
+        fields = {"operations", "capabilities"}
+        if value["schema_version"] == RECOVERY_SCHEMA:
+            fields.add("execution_recovery")
         for entity, row in entities.items():
             if not isinstance(entity, str) or not entity.strip():
                 raise ValueError("invalid planning entity identity")
             if row is None:
                 continue
-            if not isinstance(row, dict) or set(row) != {"operations", "capabilities"}:
+            if not isinstance(row, dict) or set(row) != fields:
                 raise ValueError("invalid entity planning declaration")
             ops, caps = row["operations"], row["capabilities"]
             if (
@@ -90,6 +110,8 @@ class EntityPlanningEvidence:
                 _valid_identity(k) and _valid_attributes(v) for k, v in caps.items()
             ):
                 raise ValueError("invalid registered capabilities")
+            if "execution_recovery" in row:
+                _validate_recovery(row["execution_recovery"], ops)
         return cls(
             json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         )

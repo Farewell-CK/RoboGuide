@@ -9,10 +9,15 @@ from typing import cast
 
 import pytest
 from mission.capability_catalog import CanonicalCapabilityCatalog
-from mission.entity_planning import SCHEMA, EntityPlanningEvidence, EntityPlanningUnavailable
-from mission.grounding_context import GroundingContextSnapshot
+from mission.entity_planning import (
+    RECOVERY_SCHEMA,
+    SCHEMA,
+    EntityPlanningEvidence,
+    EntityPlanningUnavailable,
+)
+from mission.grounding_context import GroundingContextError, GroundingContextSnapshot
 from mission.grounding_reader import GroundingAcquisitionError, HttpMissionGroundingReader
-from mission.models import JSONObject, MissionPlan
+from mission.models import JSONObject, JSONValue, MissionPlan
 from mission.plan_validation import PlanValidationError
 from mission.planning_profile import (
     DeploymentPlanningProfile,
@@ -24,11 +29,12 @@ from mission.role import CapabilityContractRef
 from test_grounding_context import FakeGroundingTransport, _dialogue
 from test_requests import FakeController, FakeInterpreter, _assessment, _inventory
 from test_submission_intent_origin import validate_request
-from test_submission_intent_schema import CurrentPlanner
+from test_submission_intent_schema import CurrentPlanner, request_registry
 
 _FIXTURE = Path("scenarios/local-task-delegation")
 _OP = "task.delegate@v1"
 _OTHER = "sample.other@v2"
+_REPEAT: JSONObject = {"stop_scope": "execution", "continuation": "repeat-after-stop"}
 
 
 def declaration(operation: str) -> JSONObject:
@@ -47,9 +53,9 @@ def template(bound: str | None = None) -> JSONObject:
     return raw
 
 
-def projection(entities: JSONObject) -> JSONObject:
+def projection(entities: JSONObject, schema: str = SCHEMA) -> JSONObject:
     """Return the exact closed public projection independently of the plan."""
-    return {"schema_version": SCHEMA, "routing_revision": 3, "entities": entities}
+    return {"schema_version": schema, "routing_revision": 3, "entities": entities}
 
 
 def reader(document: JSONObject) -> HttpMissionGroundingReader:
@@ -70,7 +76,7 @@ def reader(document: JSONObject) -> HttpMissionGroundingReader:
                     "schema": "roboguide.memory-catalog/v0.1",
                     "memories": [],
                 },
-                "http://controller/v1/planning/entities": document,
+                "http://controller/v1/planning/entities?version=v0.2": document,
             }
         ),
         entity_planning_enabled=True,
@@ -125,9 +131,17 @@ def test_unknown_and_incompatible_attribute_are_distinct() -> None:
         evidence.validate_plan(MissionPlan.from_json(template("a")))
 
 
+@pytest.mark.parametrize("schema", [SCHEMA, RECOVERY_SCHEMA])
 @pytest.mark.parametrize("supported", [True, False])
-def test_request_gates_unbound_actor_before_approval(tmp_path: Path, supported: bool) -> None:
+def test_request_gates_unbound_actor_before_approval(
+    tmp_path: Path, supported: bool, schema: str
+) -> None:
     """Exercise production acquisition, immutable draft recording, approval and persisted replay."""
+    operation = _OP if supported else _OTHER
+    row = declaration(operation)
+    if schema == RECOVERY_SCHEMA:
+        row["execution_recovery"] = {operation: _REPEAT}
+    document = projection({"a": row}, schema)
     controller = FakeController(_inventory())
     engine = MissionRequestEngine(
         MissionRequestStore(tmp_path / "requests.sqlite3"),
@@ -136,7 +150,7 @@ def test_request_gates_unbound_actor_before_approval(tmp_path: Path, supported: 
         controller,
         CanonicalCapabilityCatalog.load(_FIXTURE / "capability-catalog.json"),
         frozenset({_OP}),
-        grounding_reader=reader(projection({"a": declaration(_OP if supported else _OTHER)})),
+        grounding_reader=reader(document),
     )
     record = engine.create("Use a suitable executor", "draft_only")
     expected = (
@@ -149,7 +163,9 @@ def test_request_gates_unbound_actor_before_approval(tmp_path: Path, supported: 
         GroundingContextSnapshot.from_json(record.grounding_context.to_json())
         == record.grounding_context
     )
+    assert record.grounding_context.entity_planning.to_json() == document
     assert engine.get(record.request_id) == record
+    assert MissionRequestStore(tmp_path / "requests.sqlite3").get(record.request_id) == record
     validate_request(record.to_json())
 
 
@@ -294,3 +310,166 @@ def test_field_constraint_uses_bounded_repair_only_for_unsupported_draft(
         assert len(transport.requests) == 2
         assert record.lifecycle is MissionRequestLifecycle.AWAITING_EXECUTION
         assert issue["code"] == "plan.entity_profile_unsupported"
+
+
+@pytest.mark.parametrize(
+    ("scope", "continuation"),
+    [
+        ("execution", "repeat-after-stop"),
+        ("execution", "unsupported"),
+        ("execution-group", "repeat-after-stop"),
+        ("execution-group", "unsupported"),
+        ("unsupported", "unsupported"),
+    ],
+)
+def test_recovery_projection_preserves_declared_support(scope: str, continuation: str) -> None:
+    """Preserve all consistent Node variants, partial coverage, empty maps and unknown rows."""
+    support: JSONObject = {"stop_scope": scope, "continuation": continuation}
+    row = declaration(_OP)
+    row.update(operations=[_OP, _OTHER], execution_recovery={_OP: support})
+    other = declaration(_OTHER)
+    other["execution_recovery"] = {}
+    document = projection({"a": row, "b": other, "unknown": None}, RECOVERY_SCHEMA)
+    evidence = EntityPlanningEvidence.from_json(document)
+    assert evidence.to_json() == document
+    encoded = evidence.encoded
+    support.clear()
+    assert evidence.to_json() != document
+    assert EntityPlanningEvidence.from_json(evidence.to_json()).encoded == encoded
+
+
+@pytest.mark.parametrize(
+    "recovery",
+    [
+        None,
+        [],
+        {_OTHER: _REPEAT},
+        {_OP: None},
+        {_OP: {"stop_scope": "execution"}},
+        {_OP: {"continuation": "repeat-after-stop"}},
+        {_OP: {**_REPEAT, "local_system_id": "private"}},
+        {_OP: {**_REPEAT, "stop_scope": "unsupported"}},
+        {_OP: {**_REPEAT, "stop_scope": "Execution"}},
+        {_OP: {**_REPEAT, "continuation": "repeat"}},
+        {_OP: {**_REPEAT, "continuation": []}},
+    ],
+)
+def test_recovery_declaration_must_be_exact(recovery: JSONValue) -> None:
+    """Never downgrade malformed recovery evidence or borrow a different operation's support."""
+    row = declaration(_OP)
+    row["execution_recovery"] = recovery
+    with pytest.raises(GroundingAcquisitionError, match="execution recovery"):
+        reader(projection({"a": row}, RECOVERY_SCHEMA)).capture("test", _dialogue(), 10)
+
+
+def test_recovery_schema_cannot_be_inferred_or_downgraded() -> None:
+    """Both generations reject missing or smuggled fields even when the map is empty."""
+    row = declaration(_OP)
+    with pytest.raises(ValueError):
+        EntityPlanningEvidence.from_json(projection({"a": row}, RECOVERY_SCHEMA))
+    row["execution_recovery"] = {}
+    with pytest.raises(ValueError):
+        EntityPlanningEvidence.from_json(projection({"a": row}))
+    with pytest.raises(ValueError):
+        EntityPlanningEvidence.from_json(projection({"a": row}, "roboguide.entity-planning/v0.3"))
+    row["health"] = "online"
+    with pytest.raises(ValueError):
+        EntityPlanningEvidence.from_json(projection({"a": row}, RECOVERY_SCHEMA))
+
+
+@pytest.mark.parametrize("version", [5, 6, 7])
+def test_context_contract_keeps_legacy_registry_compatible(version: int) -> None:
+    """Legacy declarations validate offline even without the new projection schema installed."""
+    from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+
+    path = Path(f"contracts/mission/grounding-context-v0.{version}/grounding-context.schema.json")
+    schema = json.loads(path.read_bytes())
+    field = {"$id": schema["$id"], **schema["properties"]["entity_planning"]}
+    registry = request_registry()
+    legacy = registry.remove(
+        "https://roboguide.local/contracts/mission/entity-planning-v0.2/entity-planning.schema.json"
+    )
+    old = Draft202012Validator(field, registry=legacy)
+    row = declaration(_OP)
+    old.validate(projection({"a": row}))
+    if version > 5:
+        old.validate(None)
+    current = Draft202012Validator(field, registry=registry)
+    assert not current.is_valid(projection({"a": row}, RECOVERY_SCHEMA))
+    row["execution_recovery"] = {_OP: _REPEAT}
+    current.validate(projection({"a": row}, RECOVERY_SCHEMA))
+    assert not current.is_valid(projection({"a": row}))
+
+
+def test_negotiated_recovery_is_bound_to_original_context_digest() -> None:
+    """An older Controller ignores the version query and returns the original v0.1 bytes."""
+    legacy = reader(projection({"a": declaration(_OP)})).capture("test", _dialogue(), 10)
+    assert legacy.context_digest == (
+        "sha256:1146fe59a724bfd48090cd929feb57cb58b2e80d61ebaa490872652c41942b67"
+    )
+    row = declaration(_OP)
+    row["execution_recovery"] = {_OP: _REPEAT}
+    document = projection({"a": row}, RECOVERY_SCHEMA)
+    current = reader(document).capture("test", _dialogue(), 10)
+    assert current.context_digest != legacy.context_digest
+    assert GroundingContextSnapshot.from_json(current.to_json()) == current
+    row["execution_recovery"] = {}
+    with pytest.raises(GroundingContextError, match="digest"):
+        GroundingContextSnapshot.from_json({**current.to_json(), "entity_planning": document})
+
+
+def test_takeover_guidance_and_declarations_reach_all_three_model_roles() -> None:
+    """Exercise the actual prompt bytes and provider inputs with two interchangeable entities."""
+    from mission.intent import GroundedIntent
+    from mission.responses import (
+        ResponsesMissionPlanner,
+        ResponsesMissionRepairer,
+        ResponsesMissionReviewer,
+    )
+    from test_planners import (
+        FakeTransport,
+        _local_settings,
+        _provider_plan,
+        _response,
+        _review_output,
+    )
+
+    row = declaration(_OP)
+    row["execution_recovery"] = {_OP: _REPEAT}
+    document = projection({"a": row, "b": row}, RECOVERY_SCHEMA)
+    context = reader(document).capture("test", _dialogue(), 10)
+    raw = template()
+    raw["schema_version"] = "roboguide.mission-plan/v0.8"
+    mission = cast(JSONObject, raw["mission"])
+    mission_id = cast(str, mission["id"])
+    intent = GroundedIntent(cast(str, mission["objective"]), (), ())
+    catalog = CanonicalCapabilityCatalog.load(_FIXTURE / "capability-catalog.json")
+    draft = _response(_provider_plan(raw))
+    transport = FakeTransport([draft, _response(_review_output()), draft])
+    settings = _local_settings()
+    env = {"OPENAI_API_KEY": "fixture"}
+    plan = ResponsesMissionPlanner(settings, env, transport).plan(
+        mission_id, intent, catalog, context
+    )
+    review = ResponsesMissionReviewer(settings, env, transport).review(
+        intent, plan, catalog, context
+    )
+    repaired = ResponsesMissionRepairer(settings, env, transport).repair(
+        mission_id, intent, plan, review, catalog, context
+    )
+    assert repaired == plan
+    assert len(transport.requests) == 3
+    for _, _, payload, _ in transport.requests:
+        assert (
+            json.loads(cast(str, payload["input"]))["grounding_context"]["entity_planning"]
+            == document
+        )
+        prompt = cast(str, payload["instructions"])
+        assert "one portable unbound Actor" in prompt
+        assert "explicit Actor takeover" in prompt
+        assert "at least two distinct capable entities" in prompt
+        assert "execution_recovery" in prompt
+        assert 'stop_scope: "execution"' in prompt and 'continuation: "repeat-after-stop"' in prompt
+        assert "Reject this recovery claim unless" in prompt
+        assert "missing conditional DAG branch" in prompt
+        assert "duplicate Tasks or physical bindings" in prompt
