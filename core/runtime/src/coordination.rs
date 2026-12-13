@@ -39,7 +39,7 @@ pub struct RuntimePeerChannel {
     pub(crate) lifecycle: PeerChannelLifecycle,
     /// Absolute Controller deadline until the first bilateral Ready decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ready_deadline: Option<TimestampMs>,
+    pub(crate) ready_deadline: Option<TimestampMs>,
     /// Latest identified Local EAIOS acknowledgement from each logical peer endpoint.
     #[serde(default)]
     pub(crate) readiness: Vec<PeerChannelReadinessEvidence>,

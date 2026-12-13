@@ -17,9 +17,10 @@ use integration::grpc::v0_4::robo_guide_node_protocol_server::RoboGuideNodeProto
 use integration::{
     GrpcIntegrationService, GrpcLegacyV02Service, GrpcNodeEvent, NodeIdentityPolicy,
 };
+#[cfg(test)]
+use orchestration::CONTROLLER_CHECKPOINT_SCHEMA as INTEGRATION_CHECKPOINT_SCHEMA;
 use orchestration::{
-    CONTROLLER_CHECKPOINT_SCHEMA as INTEGRATION_CHECKPOINT_SCHEMA, IntegrationRuntimeBridge,
-    IntegrationRuntimeError, ObservedTaskExecutionResult,
+    IntegrationRuntimeBridge, IntegrationRuntimeError, ObservedTaskExecutionResult,
 };
 use orchestration::{MissionOrchestrator, OrchestrationError, decode_mission_plan};
 use ports::{Clock, NodeLeasePolicy, NodeProtocolPolicy, SharedNodeStateReader, StateRecordReader};

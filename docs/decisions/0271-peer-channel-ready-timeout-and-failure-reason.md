@@ -15,7 +15,10 @@ milliseconds from 1 through 86400000. Unset keeps the unbounded wait. Invalid va
 and enabling the setting on a replica fail startup.
 
 Runtime checkpoints the absolute deadline at channel registration. Restart and policy
-changes preserve existing deadlines and leave untimed channels untimed. All endpoints
+changes preserve existing deadlines and leave untimed channels untimed. The inner
+Integration checkpoint uses v24 while any channel retains a deadline. This prevents
+an older writer from discarding a pending deadline. Snapshots without deadlines keep
+v23. Restore rejects a mismatch between v24 and the presence of deadlines. All endpoints
 must confirm the same instance with fresh evidence before the deadline. First readiness
 retires the deadline. Subsequent loss follows the existing evidence expiry rules.
 
@@ -33,4 +36,6 @@ A timeout supplies no stop evidence and cannot clear an active or Unknown attemp
 `GET /v1/missions/{id}` optionally returns `failure_reason` on failed Missions and Tasks.
 The Mission uses the current Group's committed failure. Each Task uses its own recorded
 Controller or Node failure string in append order. Missing evidence leaves the field
-absent. Reads never copy a Group reason onto a Task or change execution state.
+absent. The handler captures the Mission view and failed Task identities together,
+then releases the live Controller mutex before reading SQLite on a blocking worker.
+Reads never copy a Group reason onto a Task or change execution state.

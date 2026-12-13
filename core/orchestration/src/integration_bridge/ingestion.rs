@@ -62,9 +62,14 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         }
     }
 
+    /// Selects the inner writer schema from the same cached snapshot as the encoded Runtime.
+    pub fn checkpoint_schema(&self) -> Result<&'static str, IntegrationRuntimeError> {
+        Ok(self.runtime.cached_entry()?.schema)
+    }
+
     /// Serializes a versioned checkpoint of Control, Shared State, and Runtime projections.
     pub fn checkpoint_json(&self) -> Result<String, IntegrationRuntimeError> {
-        self.checkpoint_json_for_schema(CONTROLLER_CHECKPOINT_SCHEMA)
+        self.checkpoint_json_for_schema(self.checkpoint_schema()?)
     }
 
     /// Borrows the exact cached `ControlCheckpoint` JSON slice without cloning or re-serializing.
@@ -78,7 +83,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         expected: &str,
     ) -> Result<String, IntegrationRuntimeError> {
         let checkpoint = ControllerCheckpointView {
-            schema: CONTROLLER_CHECKPOINT_SCHEMA,
+            schema: self.checkpoint_schema()?,
             control: self.control.checkpoint_raw()?,
             nodes: self.state.checkpoint_snapshots(),
             state_records: self.checkpoint_state_records(),
@@ -101,12 +106,13 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         expected: &str,
         out: &mut String,
     ) -> Result<(), IntegrationRuntimeError> {
-        if CONTROLLER_CHECKPOINT_SCHEMA != expected {
+        let schema = self.checkpoint_schema()?;
+        if schema != expected {
             return Err(IntegrationRuntimeError::Checkpoint(
                 "Integration checkpoint schema changed unexpectedly".into(),
             ));
         }
-        let schema_quoted = serde_json::to_string(CONTROLLER_CHECKPOINT_SCHEMA)
+        let schema_quoted = serde_json::to_string(schema)
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
         let prefix = escape_json_inner(&format!(r#"{{"schema":{schema_quoted},"control":"#))?;
         let control_escaped = self.control.checkpoint_escaped_inner()?;
@@ -180,15 +186,25 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
     ) -> Result<Self, IntegrationRuntimeError> {
         let checkpoint: ControllerCheckpoint = serde_json::from_str(checkpoint_json)
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
-        if checkpoint.schema != CONTROLLER_CHECKPOINT_SCHEMA
-            && checkpoint.runtime.has_actor_takeovers()
-        {
+        // v24 has all v23 authority checks plus exactly one additional Runtime requirement.
+        let timed = checkpoint.schema == TIMED_PEER_CHECKPOINT_SCHEMA;
+        if timed != checkpoint.runtime.has_peer_ready_deadlines() {
+            return Err(IntegrationRuntimeError::Checkpoint(
+                "peer readiness deadlines disagree with checkpoint schema".into(),
+            ));
+        }
+        let schema = if timed {
+            CONTROLLER_CHECKPOINT_SCHEMA
+        } else {
+            checkpoint.schema.as_str()
+        };
+        if schema != CONTROLLER_CHECKPOINT_SCHEMA && checkpoint.runtime.has_actor_takeovers() {
             return Err(IntegrationRuntimeError::Checkpoint(
                 "historical checkpoint cannot carry an Actor takeover".into(),
             ));
         }
         if !matches!(
-            checkpoint.schema.as_str(),
+            schema,
             CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_RUNTIME_REVISION_CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_MEMORY_PREPARATION_CONTROLLER_CHECKPOINT_SCHEMA
@@ -206,7 +222,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             )));
         }
         if !matches!(
-            checkpoint.schema.as_str(),
+            schema,
             CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_RUNTIME_REVISION_CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_MEMORY_PREPARATION_CONTROLLER_CHECKPOINT_SCHEMA
@@ -220,7 +236,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             ));
         }
         if !matches!(
-            checkpoint.schema.as_str(),
+            schema,
             CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_RUNTIME_REVISION_CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_MEMORY_PREPARATION_CONTROLLER_CHECKPOINT_SCHEMA
@@ -234,7 +250,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             ));
         }
         let control = ControlPlane::restore(checkpoint.control)?;
-        if checkpoint.schema != CONTROLLER_CHECKPOINT_SCHEMA
+        if schema != CONTROLLER_CHECKPOINT_SCHEMA
             && (control.mission_goal_contracts().next().is_some()
                 || control
                     .groups()
@@ -245,7 +261,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             ));
         }
         if !matches!(
-            checkpoint.schema.as_str(),
+            schema,
             CONTROLLER_CHECKPOINT_SCHEMA | PRE_RUNTIME_REVISION_CONTROLLER_CHECKPOINT_SCHEMA
         ) && (checkpoint.runtime.has_memory_prerequisites()
             || control
@@ -258,7 +274,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         }
 
         if !matches!(
-            checkpoint.schema.as_str(),
+            schema,
             CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_RUNTIME_REVISION_CONTROLLER_CHECKPOINT_SCHEMA
                 | PRE_MEMORY_PREPARATION_CONTROLLER_CHECKPOINT_SCHEMA
