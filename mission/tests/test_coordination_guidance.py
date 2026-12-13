@@ -363,6 +363,8 @@ def test_all_deliberation_paths_receive_the_same_coordination_contract(version: 
 def test_writer_executable_coordination_and_delegation_rules(writer: str) -> None:
     """Check both original UTF-8 assets for the same executable choices and recovery rules."""
     prompt = Path(f"mission/prompts/v0/{writer}.md").read_bytes().decode("utf-8")
+    repairs = prompt.split("## Executable coordination and field repairs", 1)[1].split("## ", 1)[0]
+    assert "only in `roboguide.mission-plan/v0.12`, `observation`" in " ".join(repairs.split())
     for rule in (
         "requires a Group shared view",
         "non-null Context `shared_view` with boolean",

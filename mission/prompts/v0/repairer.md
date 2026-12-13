@@ -208,9 +208,10 @@ and satisfaction requirements intact; do not trade them for a schema-valid draft
   handoff use `sequential-handoff` with `depends_on`. Preserve genuine continuous requirements.
 - Every effective `concurrent-cooperation` requires a non-null Context `shared_view` with boolean
   `include_freshness`, nonempty unique `bindings` and at least one executable Context relation.
-  Each binding names an existing `context_role_id` and a `field` of `execution`, `pose` or
-  `velocity`. For execution alone use the required ContextRole's `execution` binding. For pose
-  or velocity supply both exact export fields. Keep absent optional provider fields null.
+  Each binding names an existing `context_role_id`. Choose `execution`, `pose`, `velocity`
+  or, only in `roboguide.mission-plan/v0.12`, `observation` as its `field`. For execution alone
+  use the required ContextRole's `execution` binding. For every State-backed field supply the
+  exact `state_export_id` and `payload_schema`. Keep absent optional provider fields null.
 - Each relation needs a unique nonblank `id`, `kind` and distinct `source` and `target` objects
   with nonblank `task_id` and TaskRole `role_id` in this Context. Only `requires-active` and
   `shared-spatial-reference` are executable in this build. Never emit `group-member-state`,
