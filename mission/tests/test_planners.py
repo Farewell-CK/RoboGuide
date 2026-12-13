@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from mission.capability_catalog import CanonicalCapabilityCatalog, CapabilityCatalogError
 from mission.config import MissionSettings, load_settings
 from mission.execution_planning_evidence import ExecutionPlanningEvidence
@@ -601,7 +602,8 @@ def test_responses_planner_uses_strict_output_without_hiding_review() -> None:
     context_properties = cast(JSONObject, contexts_schema["properties"])
     assert set(cast(list[str], contexts_schema["required"])) == set(context_properties)
     shared_view_schema = cast(JSONObject, context_properties["shared_view"])
-    assert {"type": "null"} in cast(list[JSONObject], shared_view_schema["anyOf"])
+    assert shared_view_schema == {"type": "null"}
+    assert context_properties["peer_channel"] == {"type": "null"}
     relation_schema = cast(JSONObject, definitions["relation"])
     assert "allOf" not in relation_schema
     relations = cast(list[JSONObject], relation_schema["anyOf"])
@@ -1447,7 +1449,13 @@ def test_static_provider_schema_reuses_identical_schema_and_still_rejects_wrong_
         for _, _, p, _ in transport.requests
     ]
     assert len(schemas) == 2
-    assert schemas[0] == schemas[1]
+    assert json.dumps(schemas[0]) == json.dumps(schemas[1])
+    validator = Draft202012Validator(schemas[0])
+    operation = validator.evolve(
+        schema={"$ref": "#/$defs/role/properties/execution_intent/properties/operation"}
+    )
+    operation.validate({"namespace": "compute", "name": "infer", "version": "v1"})
+    assert not operation.is_valid({"namespace": "compute", "name": "invented", "version": "v1"})
 
 
 def test_compact_planner_uses_full_admission_and_refuses_wrong_mission_id() -> None:

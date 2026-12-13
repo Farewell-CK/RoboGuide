@@ -8,8 +8,9 @@ normalization converts only those adapter-added null sentinels back to omission.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from copy import deepcopy
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from mission.contract_values import (
     COUPLING_MODES,
@@ -23,6 +24,13 @@ from mission.contract_values import (
     JSONObject,
     JSONValue,
 )
+
+if TYPE_CHECKING:
+    from mission.capability_catalog import (
+        CanonicalCapabilityCatalog,
+        CanonicalStateExportDefinition,
+    )
+    from mission.role import CapabilityContractRef
 
 ECHO_OBJECTIVE_PROFILE = "echo-objective-v1"
 HOST_OBJECTIVE_PROFILE = "host-objective-v1"
@@ -134,21 +142,31 @@ def _restrict_coordination(schema: JSONObject) -> None:
         or set(declared_modes) != COUPLING_MODES
     ):
         raise ProviderMissionPlanError("canonical Context schema is unexpected")
-    cooperative = deepcopy(context)
-    modes = {"concurrent-cooperation", "tightly-coupled-cooperation"}
-    mode["enum"] = [*sorted(COUPLING_MODES - modes)]
-    required = _array(cooperative.get("required"), "context.required")
-    required.extend(["coupling_mode", "shared_view"])
-    fields = _object(cooperative.get("properties"), "context.properties")
-    _object(fields.get("relations"), "context.relations")["minItems"] = 1
-    # Distinct leading keys let structured decoders select the branch immediately.
-    fields.pop("coupling_mode")
-    cooperative["properties"] = {"coupling_mode": {"enum": [*sorted(modes)]}, **fields}
-    contexts["items"] = {"anyOf": [contexts["items"], cooperative]}
+    relations = _object(properties.get("relations"), "context.relations")
+    cooperative_relations: JSONObject = {**relations, "minItems": 1}
+    # Keep the original id-first reference for non-cooperative Contexts. Each
+    # cooperative branch requires every key, retaining the canonical view/peer refs.
+    concurrent = _strict_branch(
+        context,
+        "coupling_mode",
+        coupling_mode={"enum": ["concurrent-cooperation"]},
+        relations=cooperative_relations,
+        peer_channel={"type": "null"},
+    )
+    tight = _strict_branch(
+        context,
+        "peer_channel",
+        coupling_mode={"enum": ["tightly-coupled-cooperation"]},
+        relations=cooperative_relations,
+    )
+    mode["enum"] = ["independent", "sequential-handoff"]
+    properties["shared_view"] = {"type": "null"}
+    properties["peer_channel"] = {"type": "null"}
+    contexts["items"] = {"anyOf": [contexts["items"], concurrent, tight]}
 
 
 def _strict_branch(schema: JSONObject, first: str, **overrides: JSONObject) -> JSONObject:
-    """Specialize a projected object, keeping distinct leading keys across alternatives."""
+    """Require every property and put the branch discriminator first."""
     properties = _object(schema.get("properties"), "branch.properties").copy()
     if first not in properties or not properties.keys() >= overrides.keys():
         raise ProviderMissionPlanError("unexpected provider branch properties")
@@ -157,7 +175,12 @@ def _strict_branch(schema: JSONObject, first: str, **overrides: JSONObject) -> J
     return {**schema, "properties": fields, "required": list(fields)}
 
 
-def _restrict_dependent_fields(provider: JSONObject, *, restrict_satisfaction: bool = True) -> None:
+def _restrict_dependent_fields(
+    provider: JSONObject,
+    *,
+    restrict_satisfaction: bool,
+    state_exports: tuple[CanonicalStateExportDefinition, ...],
+) -> None:
     """Tie nullable fields to their discriminators after optional-null projection."""
     definitions = _object(provider.get("$defs"), "schema.$defs")
     if restrict_satisfaction:
@@ -165,9 +188,11 @@ def _restrict_dependent_fields(provider: JSONObject, *, restrict_satisfaction: b
         fields = _object(satisfaction.get("properties"), "satisfaction.properties")
         basis = _object(fields.get("basis"), "satisfaction.basis")
         verifier = _object(fields.get("verifier"), "satisfaction.verifier")
-        choices = _array(verifier.get("anyOf"), "satisfaction.verifier.anyOf")
+        verifier_options = _array(verifier.get("anyOf"), "satisfaction.verifier.anyOf")
         policies = [
-            item for item in choices if isinstance(item, dict) and item.get("type") == "object"
+            item
+            for item in verifier_options
+            if isinstance(item, dict) and item.get("type") == "object"
         ]
         if len(policies) != 1:
             raise ProviderMissionPlanError("unexpected canonical verifier policy")
@@ -213,39 +238,82 @@ def _restrict_dependent_fields(provider: JSONObject, *, restrict_satisfaction: b
     state_fields = [name for name in declared if name != "execution"]
     if "execution" not in declared or not state_fields:
         raise ProviderMissionPlanError("canonical Group view field vocabulary is incomplete")
-    nonblank: JSONObject = {"type": "string", "minLength": 1, "pattern": r"\S"}
-    bindings["items"] = {
-        "anyOf": [
+    execution = _strict_branch(
+        binding,
+        "field",
+        field={"enum": ["execution"]},
+        state_export_id={"type": "null"},
+        payload_schema={"type": "null"},
+    )
+    if state_exports:
+        # Intersect with this MissionPlan version so observation stays v0.12-only.
+        choices = [
             _strict_branch(
                 binding,
-                "field",
-                field={"enum": ["execution"]},
-                state_export_id={"type": "null"},
-                payload_schema={"type": "null"},
-            ),
+                "state_export_id",
+                field={"enum": [export.field]},
+                state_export_id={"type": "string", "enum": [export.state_export_id]},
+                payload_schema={"type": "string", "enum": [export.payload_schema]},
+            )
+            for export in state_exports
+            if export.field in state_fields
+        ]
+    else:
+        nonblank: JSONObject = {"type": "string", "minLength": 1, "pattern": r"\S"}
+        choices = [
             _strict_branch(
                 binding,
                 "context_role_id",
                 field={"enum": state_fields},
                 state_export_id=nonblank,
                 payload_schema=nonblank,
-            ),
+            )
         ]
-    }
+    bindings["items"] = {"anyOf": [execution, *choices]} if choices else execution
+
+
+def _catalog_contracts(contracts: Iterable[CapabilityContractRef]) -> JSONObject:
+    """Keep each declared identity atomic so fields from different contracts cannot mix."""
+    alternatives = [
+        _closed_object(
+            {key: {"type": "string", "enum": [value]} for key, value in contract.to_json().items()}
+        )
+        for contract in contracts
+    ]
+    return alternatives[0] if len(alternatives) == 1 else {"anyOf": [*alternatives]}
+
+
+def _restrict_role_contracts(provider: JSONObject, catalog: CanonicalCapabilityCatalog) -> None:
+    """Specialize Role references only, leaving the shared verifier ref unchanged."""
+    definitions = _object(provider.get("$defs"), "schema.$defs")
+    requirement = _object(definitions.get("capability_requirement"), "capability_requirement")
+    fields = _object(requirement.get("properties"), "capability_requirement.properties")
+    role = _object(definitions.get("role"), "role")
+    properties = _object(role.get("properties"), "role.properties")
+    intent = _object(properties.get("execution_intent"), "role.execution_intent")
+    execution = _object(intent.get("properties"), "execution_intent.properties")
+    reference = {"$ref": "#/$defs/ref"}
+    if fields.get("contract") != reference or execution.get("operation") != reference:
+        raise ProviderMissionPlanError("unexpected canonical Role contract references")
+    if catalog.capabilities:
+        fields["contract"] = _catalog_contracts(item.contract for item in catalog.capabilities)
+    if catalog.contracts:
+        execution["operation"] = _catalog_contracts(item.contract for item in catalog.contracts)
 
 
 def build_mission_plan_provider_schema(
     schema: JSONObject,
     *,
     mission_id: str,
+    capability_catalog: CanonicalCapabilityCatalog | None = None,
     profile: str = ECHO_OBJECTIVE_PROFILE,
     bind_mission_id: bool = True,
     compact_planner_output: bool = False,
 ) -> JSONObject:
-    """Build a strict provider DTO fenced to one request's Mission ID.
+    """Build the strict DTO with optional frozen Catalog and Mission ID constraints.
 
-    The canonical schema stays generic. The request-specific constraint is
-    placed only on the copied provider projection, before any model call.
+    Static schemas omit the request-specific ID while retaining the same Catalog.
+    Only the copied provider projection changes.
     """
     if profile not in PROVIDER_PLAN_PROFILES:
         raise ProviderMissionPlanError("unsupported provider plan profile")
@@ -253,7 +321,13 @@ def build_mission_plan_provider_schema(
     _restrict_coordination(adapted)
     projected = _project_strict_provider_schema(adapted)
     provider = _object(projected, "provider schema")
-    _restrict_dependent_fields(provider, restrict_satisfaction=not compact_planner_output)
+    _restrict_dependent_fields(
+        provider,
+        restrict_satisfaction=not compact_planner_output,
+        state_exports=capability_catalog.state_exports if capability_catalog else (),
+    )
+    if capability_catalog is not None:
+        _restrict_role_contracts(provider, capability_catalog)
     if not mission_id:
         raise ProviderMissionPlanError("provider Mission identity must be nonblank")
     root_properties = _object(provider.get("properties"), "provider schema.properties")

@@ -9,6 +9,7 @@ from typing import cast
 
 import pytest
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from mission.capability_catalog import CAPABILITY_CATALOG_V04_SCHEMA, CanonicalCapabilityCatalog
 from mission.contract_values import JSONObject, JSONValue, MissionPlanError
 from mission.models import MissionPlan
 from mission.provider_mission_plan import (
@@ -598,3 +599,142 @@ def test_satisfaction_requires_the_verifier_key_after_normalization(basis: str) 
     plan = MissionPlan.from_json(normalized)
     assert cast(list[JSONObject], normalized["tasks"])[0]["satisfaction"] == satisfaction
     assert cast(list[JSONObject], plan.to_json()["tasks"])[0]["satisfaction"] == satisfaction
+
+
+def test_context_variants_have_distinct_leading_keys() -> None:
+    """Give the strict decoder a distinct first property for each Context alternative."""
+    schema = build_mission_plan_provider_schema(_canonical_schema(), mission_id="test")
+    contexts = cast(JSONObject, cast(JSONObject, schema["properties"])["contexts"])
+    items = cast(JSONObject, contexts["items"])
+    plain, concurrent, tight = cast(list[JSONObject], items["anyOf"])
+    assert plain == {"$ref": "#/$defs/context"}
+    context = cast(JSONObject, cast(JSONObject, schema["$defs"])["context"])
+    first = [next(iter(cast(JSONObject, b["properties"]))) for b in (context, concurrent, tight)]
+    assert len(set(first)) == 3
+    assert cast(JSONObject, tight["properties"])["peer_channel"] == {"$ref": "#/$defs/peer_channel"}
+
+
+def _split_catalog(count: int = 2) -> CanonicalCapabilityCatalog:
+    """Use disjoint capability and operation names and multiple versions to detect mixing."""
+    capabilities = [
+        {"namespace": "sensor", "name": "image", "version": "v1"},
+        {"namespace": "robot", "name": "motion", "version": "v2"},
+    ]
+    operations = [
+        {"namespace": "camera", "name": "capture", "version": "v3"},
+        {"namespace": "base", "name": "drive", "version": "v4"},
+    ]
+    return CanonicalCapabilityCatalog.from_json(
+        {
+            "schema_version": CAPABILITY_CATALOG_V04_SCHEMA,
+            "capabilities": [
+                {"contract": item, "description": "Capability", "attributes": []}
+                for item in capabilities[:count]
+            ],
+            "operations": [
+                {
+                    "operation": item,
+                    "description": "Operation",
+                    "required_capabilities": [capabilities[index]],
+                    "parameters": [],
+                }
+                for index, item in enumerate(operations[:count])
+            ],
+            "state_exports": [],
+        }
+    )
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("version", ["v0.10", "v0.11", "v0.12"])
+def test_catalog_selects_exact_role_contracts_only(version: str, count: int) -> None:
+    """Reject blanks, unknowns and cross-products while preserving the generic verifier ref."""
+    canonical = json.loads(
+        Path(f"contracts/mission/{version}/mission-plan.schema.json").read_bytes()
+    )
+    original = deepcopy(canonical)
+    catalog = _split_catalog(count)
+    generic = build_mission_plan_provider_schema(canonical, mission_id="test")
+    projected = build_mission_plan_provider_schema(
+        canonical, mission_id="test", capability_catalog=catalog
+    )
+    assert canonical == original
+    definitions = cast(JSONObject, projected["$defs"])
+    baseline = cast(JSONObject, generic["$defs"])
+    for key in ("ref", "satisfaction", "shared_view"):
+        assert definitions[key] == baseline[key]
+    satisfaction = cast(JSONObject, definitions["satisfaction"])
+    evidence = cast(list[JSONObject], satisfaction["anyOf"])[1]
+    verifier = cast(JSONObject, cast(JSONObject, evidence["properties"])["verifier"])
+    assert cast(JSONObject, verifier["properties"])["contract"] == {"$ref": "#/$defs/ref"}
+
+    validator = Draft202012Validator(projected)
+    requirement = validator.evolve(
+        schema={"$ref": "#/$defs/role/properties/requirements/properties/capabilities/items"}
+    )
+    operation = validator.evolve(
+        schema={"$ref": "#/$defs/role/properties/execution_intent/properties/operation"}
+    )
+    for capability, action in zip(catalog.capabilities, catalog.contracts, strict=True):
+        contract = capability.contract.to_json()
+        reference = action.contract.to_json()
+        requirement.validate({"contract": contract, "constraints": []})
+        operation.validate(reference)
+        assert not requirement.is_valid({"contract": reference, "constraints": []})
+        assert not operation.is_valid(contract)
+        for key in ("namespace", "name", "version"):
+            for invalid in ("", " ", "unknown"):
+                assert not requirement.is_valid(
+                    {"contract": {**contract, key: invalid}, "constraints": []}
+                )
+                assert not operation.is_valid({**reference, key: invalid})
+        assert not requirement.is_valid({"contract": dict(contract, extra=True), "constraints": []})
+        assert not operation.is_valid(dict(reference, extra=True))
+    if count == 2:
+        mixed = {"namespace": "sensor", "name": "motion", "version": "v1"}
+        assert not requirement.is_valid({"contract": mixed, "constraints": []})
+        assert not operation.is_valid({"namespace": "base", "name": "drive", "version": "v3"})
+
+
+@pytest.mark.parametrize("version", ["v0.10", "v0.11", "v0.12"])
+def test_catalog_state_export_pairs_are_versioned_and_static(version: str) -> None:
+    """Bind each State field to one declared pair without changing execution or cache identity."""
+    canonical = json.loads(
+        Path(f"contracts/mission/{version}/mission-plan.schema.json").read_bytes()
+    )
+    exports = [
+        {"field": "pose", "state_export_id": "local", "payload_schema": "pose/v1"},
+        {"field": "pose", "state_export_id": "global", "payload_schema": "map/v2"},
+        {"field": "observation", "state_export_id": "zone", "payload_schema": "zone/v1"},
+    ]
+    catalog = CanonicalCapabilityCatalog.from_json(
+        dict(
+            _split_catalog().to_json(),
+            state_exports=[dict(e, description="State") for e in exports],
+        )
+    )
+    first, second = [
+        build_mission_plan_provider_schema(
+            canonical, mission_id=identity, capability_catalog=catalog, bind_mission_id=False
+        )
+        for identity in ("first", "second")
+    ]
+    assert json.dumps(first) == json.dumps(second)
+    bindings = Draft202012Validator(first).evolve(
+        schema={"$ref": "#/$defs/shared_view/properties/bindings/items"}
+    )
+    execution = {
+        "context_role_id": "observer",
+        "field": "execution",
+        "state_export_id": None,
+        "payload_schema": None,
+    }
+    bindings.validate(execution)
+    for export in exports:
+        item = dict(export, context_role_id="observer")
+        assert bindings.is_valid(item) == (export["field"] == "pose" or version == "v0.12")
+        assert not bindings.is_valid(dict(item, field="execution"))
+        assert not bindings.is_valid(dict(item, field="velocity"))
+        assert not bindings.is_valid(dict(item, state_export_id="invented"))
+        assert not bindings.is_valid(dict(item, payload_schema="invented"))
+    assert not bindings.is_valid({**execution, **exports[0], "payload_schema": "map/v2"})

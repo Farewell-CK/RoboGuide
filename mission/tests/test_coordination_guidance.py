@@ -265,6 +265,14 @@ def test_all_deliberation_paths_receive_the_same_coordination_contract(with_expo
     )
     for request in transport.requests:
         assert json.loads(cast(str, request[2]["input"]))["capability_catalog"] == catalog.to_json()
+    expected = build_mission_plan_provider_schema(
+        json.loads(settings.schema_path.read_bytes()),
+        mission_id="mission-inspection",
+        capability_catalog=catalog,
+    )
+    for index in (0, 1, 3):  # Planner, regeneration and Repairer write plans.
+        text = cast(JSONObject, transport.requests[index][2]["text"])
+        assert cast(JSONObject, text["format"])["schema"] == expected
     instructions = [cast(str, request[2]["instructions"]) for request in transport.requests]
     assert instructions[0] == instructions[1]
     assert len({_guidance(text) for text in instructions}) == 1
@@ -404,8 +412,22 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
     assert not contexts.is_valid([dict(context, shared_view=None)])
     assert not contexts.is_valid([dict(context, relations=[])])
     assert not contexts.is_valid([dict(context, shared_view=dict(view, bindings=[]))])
-    for mode in ("independent", "sequential-handoff"):
-        contexts.validate([dict(context, coupling_mode=mode, shared_view=None, relations=[])])
+    peer = {"profile_id": "observer-peer", "message_schema": "observer/v1"}
+    assert not contexts.is_valid([dict(context, peer_channel=peer)])
+    tight = dict(context, coupling_mode="tightly-coupled-cooperation")
+    assert not contexts.is_valid([tight])
+    tight["peer_channel"] = peer
+    contexts.validate([tight])
+    assert not contexts.is_valid([dict(tight, shared_view=None)])
+    assert not contexts.is_valid([dict(tight, relations=[])])
+    assert not contexts.is_valid([dict(tight, peer_channel={"profile_id": "observer-peer"})])
+    del tight["peer_channel"]
+    assert not contexts.is_valid([tight])
+    for mode in ("independent", "sequential-handoff", None):
+        plain = dict(context, coupling_mode=mode, shared_view=None, relations=[])
+        contexts.validate([plain])
+        assert not contexts.is_valid([dict(plain, shared_view=view)])
+        assert not contexts.is_valid([dict(plain, peer_channel=peer)])
     relation.update(kind="group-member-state", state_key="execution")
     assert not contexts.is_valid([context])
     relation.update(
@@ -994,16 +1016,30 @@ def test_observation_requires_exact_state_export() -> None:
         MissionPlan.from_json(raw)
 
 
-@pytest.mark.parametrize("compact", [True, False])
-def test_observation_provider_round_trip(compact: bool) -> None:
-    """Validate a full strict provider response and preserve opaque selectors on normalization."""
-    raw, _ = _observation_plan()
-    schema = json.loads(Path("contracts/mission/v0.12/mission-plan.schema.json").read_bytes())
+@pytest.mark.parametrize("tight", [False, True])
+@pytest.mark.parametrize(
+    ("version", "compact"),
+    [("v0.10", False), ("v0.10", True), ("v0.11", False), ("v0.12", False), ("v0.12", True)],
+)
+def test_cooperative_provider_round_trip(version: str, compact: bool, tight: bool) -> None:
+    """Preserve peer channels and versioned State selectors through full DTO normalization."""
+    raw, binding = _observation_plan()
+    raw["schema_version"] = f"roboguide.mission-plan/{version}"
+    if version != "v0.12":
+        binding.update(field="pose", state_export_id="observer", payload_schema="pose/v1")
+    cast(JSONObject, _context(raw)["shared_view"])["spatial_reference"] = None
+    if tight:
+        _context(raw).update(
+            coupling_mode="tightly-coupled-cooperation",
+            peer_channel={"profile_id": "observer-peer", "message_schema": "observer/v1"},
+        )
+    schema = json.loads(Path(f"contracts/mission/{version}/mission-plan.schema.json").read_bytes())
     projected = build_mission_plan_provider_schema(
         schema,
         mission_id="mission-inspection",
         profile=HOST_OBJECTIVE_PROFILE,
         compact_planner_output=compact,
+        capability_catalog=_current_catalog(),
     )
     dto = _provider_plan(dict(raw, schema_version="roboguide.mission-plan/v0.8"))
     dto.update(schema_version=raw["schema_version"], provider_profile=HOST_OBJECTIVE_PROFILE)
@@ -1012,10 +1048,9 @@ def test_observation_provider_round_trip(compact: bool) -> None:
     for actor in cast(list[JSONObject], mission["actors"]):
         actor["physical_entity"] = None
     context = _context(dto)
-    context["peer_channel"] = None
+    context.setdefault("peer_channel", None)
     for role in cast(list[JSONObject], context["roles"]):
         role["resource_envelope"] = None
-    cast(JSONObject, context["shared_view"])["spatial_reference"] = None
     for relation in cast(list[JSONObject], context["relations"]):
         relation.update(
             state_key=None, frame_id=None, reference=None, requirement=None, policy_id=None
@@ -1036,4 +1071,5 @@ def test_observation_provider_round_trip(compact: bool) -> None:
         objective=objective,
         compact_planner_output=compact,
     )
+    assert normalized == raw
     assert MissionPlan.from_json(normalized) == MissionPlan.from_json(raw)
