@@ -122,7 +122,7 @@ pub(crate) fn server_checkpoint_into(
     out.push_str(r#","integration_json":"#);
     controller
         .bridge
-        .write_checkpoint_json_escaped(INTEGRATION_CHECKPOINT_SCHEMA, &mut out)
+        .write_checkpoint_json_escaped(controller.bridge.checkpoint_schema()?, &mut out)
         .map_err(|error| format!("integration checkpoint failure: {error}"))?;
     out.reserve(
         r#","orchestration_json":"#.len() + orchestration_escaped.len() + 1 + tail_suffix.len(),

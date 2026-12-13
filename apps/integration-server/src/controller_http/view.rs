@@ -553,3 +553,208 @@ pub(super) fn planning_entities(
         serde_json::json!({"schema_version":schema,"routing_revision":routes.revision(),"entities":entities}),
     )
 }
+
+/// Owned Mission projection and exact failed identities captured before any storage wait.
+pub(super) struct MissionSnapshot {
+    /// Response body built under the live Controller mutex.
+    view: serde_json::Value,
+    /// Only facts for this Mission and its current Group can explain this snapshot.
+    mission_id: domain::MissionId,
+    /// The current Group can change after a plan revision.
+    group_id: domain::ExecutionGroupId,
+    /// Lower bound for retained events.
+    accepted_at: domain::TimestampMs,
+    /// A failed Task alone cannot supply a Mission failure reason.
+    failed: bool,
+    /// Indices into this snapshot's task array, keyed by the complete Task reference.
+    failed_tasks: BTreeMap<domain::TaskRef, usize>,
+}
+
+impl MissionSnapshot {
+    /// Captures only public values and their evidence selectors without reading the event log.
+    pub(super) fn capture(
+        controller: &ControllerState,
+        mission_id: &domain::MissionId,
+        now: domain::TimestampMs,
+    ) -> Option<Self> {
+        let execution = controller.orchestrator.execution(mission_id)?;
+        let group = controller.bridge.control().group(execution.group_id());
+        let mut failed_tasks = BTreeMap::new();
+        let tasks = group
+            .map(|group| {
+                group
+                    .task_executions()
+                    .enumerate()
+                    .map(|(index, task)| {
+                        let mut view = serde_json::json!({
+                            "task_id": task.task_ref().task_id().as_str(),
+                            "context_id": task.context_id().as_str(),
+                            "status": format!("{:?}", task.lifecycle())
+                        });
+                        if task.lifecycle() == domain::TaskExecutionLifecycle::Failed {
+                            failed_tasks.insert(task.task_ref().clone(), index);
+                        }
+                        if let Some(reason) =
+                            execution.scheduling_deferral(task.task_ref().task_id())
+                        {
+                            view["scheduling_deferral"] = serde_json::json!({
+                                "reason": reason.as_str(),
+                                "allows_retry": reason.allows_retry(),
+                            });
+                        }
+                        view
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let relations = controller
+            .bridge
+            .relation_snapshots(execution.group_id())
+            .into_iter()
+            .map(|snapshot| relation_snapshot_json(&snapshot))
+            .collect::<Vec<_>>();
+        let peer_channels = controller
+            .bridge
+            .peer_channel_snapshots_at(execution.group_id(), now)
+            .into_iter()
+            .map(|channel| {
+                serde_json::json!({
+                    "context_id": channel.context_id().as_str(),
+                    "lifecycle": format!("{:?}", channel.lifecycle()),
+                    "profile_id": channel.descriptor().profile_id,
+                    "message_schema": channel.descriptor().message_schema,
+                    "peers": channel.peers().iter().map(domain::ContextRoleId::as_str).collect::<Vec<_>>(),
+                    "readiness": channel.readiness().iter().map(|evidence| serde_json::json!({
+                        "context_role_id": evidence.context_role_id.as_str(),
+                        "node_id": evidence.node_id.as_str(),
+                        "local_system_id": evidence.local_system_id.as_str(),
+                        "session_id": evidence.session_id,
+                        "channel_instance_id": evidence.channel_instance_id,
+                        "sequence": evidence.sequence,
+                        "received_at_ms": evidence.received_at.as_millis(),
+                        "expires_at_ms": evidence.expires_at.as_millis(),
+                        "ready": evidence.ready,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let view = serde_json::json!({
+            "mission_id": mission_id.as_str(),
+            "group_id": execution.group_id().as_str(),
+            "original_group_id": execution.original_group_id().as_str(),
+            "plan_revision": execution.plan_revision(),
+            "goal_gate": execution.goal_gate(),
+            "goal_completion_receipt": execution.goal_receipt_digest(),
+            "status": format!("{:?}", execution.lifecycle()),
+            "isolation": execution.isolation(),
+            "failure_state": execution.failure_state(),
+            "crash_loop_quarantined": execution.is_crash_loop_quarantined(),
+            "scheduling_policy": execution.dispatch_policy(),
+            "safety_stops": application::safety_stop::mission_summaries(controller, mission_id),
+            "tasks": tasks,
+            "relations": relations,
+            "peer_channels": peer_channels
+        });
+
+        Some(Self {
+            view,
+            mission_id: mission_id.clone(),
+            group_id: execution.group_id().clone(),
+            accepted_at: execution.accepted_at(),
+            failed: execution.lifecycle() == orchestration::MissionExecutionLifecycle::Failed,
+            failed_tasks,
+        })
+    }
+
+    /// Reads committed evidence off the network worker after releasing the Controller mutex.
+    pub(super) async fn with_failure_reasons(
+        mut self,
+        event_log: &state::SqliteEventLog,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+        if !self.failed && self.failed_tasks.is_empty() {
+            return Ok(self.view);
+        }
+        let log = event_log.clone();
+        let group = self.group_id.clone();
+        let accepted_at = self.accepted_at;
+        let events =
+            tokio::task::spawn_blocking(move || log.group_failure_events(&group, accepted_at))
+                .await??;
+        for event in events {
+            match event.payload() {
+                domain::EventPayload::TaskExecutionFailed {
+                    group_id,
+                    task_ref,
+                    reason: Some(reason),
+                }
+                | domain::EventPayload::NodeObservation(domain::NodeEvent::TaskFailed {
+                    group_id,
+                    task_ref,
+                    reason,
+                    ..
+                }) if group_id == &self.group_id => {
+                    if let Some(&index) = self.failed_tasks.get(task_ref) {
+                        self.view["tasks"][index]["failure_reason"] = serde_json::json!(reason);
+                    }
+                }
+                domain::EventPayload::ExecutionGroupFailed {
+                    group_id,
+                    task_ref,
+                    reason,
+                } if self.failed
+                    && group_id == &self.group_id
+                    && task_ref.mission_id() == &self.mission_id =>
+                {
+                    self.view["failure_reason"] = serde_json::json!(reason);
+                }
+                _ => {}
+            }
+        }
+        Ok(self.view)
+    }
+}
+
+/// SQL can explain a failed successor after the entire live Controller is gone.
+#[tokio::test]
+async fn failure_projection_needs_only_the_captured_mission() {
+    let mut fixture = crate::tests::stop_recovery::Fixture::with_completed_predecessor();
+    fixture.fact_with_reason(
+        2,
+        integration::grpc::v0_4::ExecutionPhase::Failed,
+        "successor failed",
+        7,
+    );
+    let controller = Arc::new(Mutex::new(fixture.controller));
+    let now = domain::TimestampMs::new(8);
+    application::drive_application_timer(
+        &controller,
+        &fixture.events,
+        &Arc::new(application::ApplicationWriter::default()),
+        now,
+        None,
+    )
+    .unwrap();
+    let snapshot = MissionSnapshot::capture(
+        &controller.lock().unwrap(),
+        &domain::MissionId::new("mission-recovery-driver").unwrap(),
+        now,
+    )
+    .unwrap();
+    drop(controller);
+    let view = snapshot
+        .with_failure_reasons(&fixture.events)
+        .await
+        .unwrap();
+    let tasks = view["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t["task_id"] == "prepare" && t.get("failure_reason").is_none())
+    );
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t["task_id"] == "work" && t["failure_reason"] == "successor failed")
+    );
+}

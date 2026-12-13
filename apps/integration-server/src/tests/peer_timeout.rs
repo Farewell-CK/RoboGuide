@@ -338,3 +338,58 @@ async fn bilateral_ready_before_deadline_allows_dispatch() {
             .is_empty()
     );
 }
+
+/// Both encoders fence old readers only while Runtime actually retains an initial deadline.
+#[tokio::test]
+async fn peer_deadline_requires_an_aware_inner_checkpoint() {
+    for timeout in [None, Some(1000)] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = state::SqliteEventLog::open(dir.path().join("events")).unwrap();
+        let (controller, start) = submit(&log, timeout).await;
+        let wrapper: ServerCheckpoint =
+            serde_json::from_str(&log.load_checkpoint().unwrap().unwrap().checkpoint_json).unwrap();
+        assert_eq!(wrapper.schema, SERVER_CHECKPOINT_SCHEMA);
+        let mut inner: serde_json::Value = serde_json::from_str(&wrapper.integration_json).unwrap();
+        let timed = "roboguide.controller-checkpoint/v24";
+        let (expected, wrong) = if timeout.is_some() {
+            (timed, INTEGRATION_CHECKPOINT_SCHEMA)
+        } else {
+            (INTEGRATION_CHECKPOINT_SCHEMA, timed)
+        };
+        assert_eq!(inner["schema"], expected);
+        {
+            let live = controller.lock().unwrap();
+            assert_eq!(
+                live.bridge.checkpoint_json().unwrap(),
+                wrapper.integration_json
+            );
+            assert!(live.bridge.checkpoint_json_for_schema(wrong).is_err());
+            let mut out = String::new();
+            assert!(
+                live.bridge
+                    .write_checkpoint_json_escaped(wrong, &mut out)
+                    .is_err()
+            );
+            assert!(out.is_empty());
+        }
+        inner["schema"] = json!(wrong);
+        assert!(matches!(
+            IntegrationRuntimeBridge::restore_from_checkpoint(
+                &inner.to_string(), log.clone(), integration::GrpcNodeRouter::default(),
+                TimestampMs::new(start + 1),
+            ),
+            Err(orchestration::IntegrationRuntimeError::Checkpoint(message))
+                if message.contains("peer readiness deadlines")
+        ));
+        confirm_pair(&controller, start + 2, start + 2).unwrap();
+        assert_eq!(
+            controller
+                .lock()
+                .unwrap()
+                .bridge
+                .checkpoint_schema()
+                .unwrap(),
+            INTEGRATION_CHECKPOINT_SCHEMA
+        );
+    }
+}
