@@ -412,7 +412,7 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
     assert not contexts.is_valid([dict(context, shared_view=None)])
     assert not contexts.is_valid([dict(context, relations=[])])
     assert not contexts.is_valid([dict(context, shared_view=dict(view, bindings=[]))])
-    peer = {"profile_id": "observer-peer", "message_schema": "observer/v1"}
+    peer: JSONObject = {"profile_id": "observer-peer", "message_schema": "observer/v1"}
     assert not contexts.is_valid([dict(context, peer_channel=peer)])
     tight = dict(context, coupling_mode="tightly-coupled-cooperation")
     assert not contexts.is_valid([tight])
