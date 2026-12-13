@@ -1368,3 +1368,46 @@ fn checkpoint_commit_records_control_command_journal() {
     log.rollback_batch().unwrap();
     assert_eq!(log.control_command_journal().unwrap().len(), 1);
 }
+
+/// Only committed, versioned causes enter the read projection. Legacy failures remain unchanged.
+#[test]
+fn task_failure_reason_requires_v35_and_commit() {
+    let directory = tempdir().unwrap();
+    let mut log = SqliteEventLog::open(directory.path().join("failure.sqlite3")).unwrap();
+    let group = ExecutionGroupId::new("group").unwrap();
+    let failure = |reason| EventPayload::TaskExecutionFailed {
+        group_id: group.clone(),
+        task_ref: TaskRef::new(MissionId::new("m").unwrap(), TaskId::new("t").unwrap()),
+        reason,
+    };
+    let legacy = failure(None);
+    assert_eq!(
+        payload_schema_for_payload(&legacy),
+        EVENT_PAYLOAD_SCHEMA_V17
+    );
+    assert!(!serde_json::to_string(&legacy).unwrap().contains("reason"));
+    let payload = failure(Some("peer_channel_not_ready".into()));
+    assert_eq!(
+        payload_schema_for_payload(&payload),
+        EVENT_PAYLOAD_SCHEMA_V35
+    );
+    assert!(validate_payload_schema(EVENT_PAYLOAD_SCHEMA_V34, &payload).is_err());
+    let now = TimestampMs::new(10);
+    log.begin_batch().unwrap();
+    log.append(
+        now,
+        &CorrelationId::new("timer").unwrap(),
+        None,
+        payload.clone(),
+    );
+    assert!(log.group_failure_events(&group, now).unwrap().is_empty());
+    log.commit_batch().unwrap();
+    let rows = log.group_failure_events(&group, now).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].payload(), &payload);
+    assert!(
+        log.group_failure_events(&group, TimestampMs::new(11))
+            .unwrap()
+            .is_empty()
+    );
+}

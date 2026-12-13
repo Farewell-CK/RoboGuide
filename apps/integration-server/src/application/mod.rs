@@ -34,6 +34,7 @@ pub(crate) mod memory_use;
 pub(crate) mod memory_use_query;
 pub(crate) mod node_identity;
 mod outcomes;
+pub(crate) mod peer_timeout;
 mod persistence;
 mod physical_entity_registry;
 pub(crate) mod plan_revision;

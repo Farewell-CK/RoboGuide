@@ -37,6 +37,9 @@ pub struct RuntimePeerChannel {
     descriptor: PeerChannelSpec,
     /// Current channel lifecycle.
     pub(crate) lifecycle: PeerChannelLifecycle,
+    /// Absolute Controller deadline until the first bilateral Ready decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ready_deadline: Option<TimestampMs>,
     /// Latest identified Local EAIOS acknowledgement from each logical peer endpoint.
     #[serde(default)]
     pub(crate) readiness: Vec<PeerChannelReadinessEvidence>,
@@ -74,6 +77,14 @@ pub struct PeerChannelReadinessEvidence {
 }
 
 impl RuntimePeerChannel {
+    /// A partial proof can expire or be fenced before the first bilateral confirmation.
+    pub fn initial_readiness_expired(&self, now: TimestampMs) -> bool {
+        matches!(
+            self.lifecycle,
+            PeerChannelLifecycle::Planned | PeerChannelLifecycle::Fenced
+        ) && self.ready_deadline.is_some_and(|deadline| now >= deadline)
+    }
+
     /// Returns the owning Mission-level Group.
     pub const fn group_id(&self) -> &ExecutionGroupId {
         &self.group_id
@@ -141,6 +152,16 @@ impl RuntimeExecutionManager {
         group_id: &ExecutionGroupId,
         context: &CoordinationContext,
     ) -> Result<(), ExecutionRuntimeError> {
+        self.register_coordination_context_with_deadline(group_id, context, None)
+    }
+
+    /// Freezes an optional initial readiness deadline only on first registration.
+    pub fn register_coordination_context_with_deadline(
+        &mut self,
+        group_id: &ExecutionGroupId,
+        context: &CoordinationContext,
+        ready_deadline: Option<TimestampMs>,
+    ) -> Result<(), ExecutionRuntimeError> {
         let key = (group_id.clone(), context.context_id().clone());
         let declaration = RuntimeCoordinationContext {
             group_id: group_id.clone(),
@@ -162,6 +183,7 @@ impl RuntimeExecutionManager {
                 peers,
                 descriptor: descriptor.clone(),
                 lifecycle: PeerChannelLifecycle::Planned,
+                ready_deadline,
                 readiness: Vec::new(),
             }
         });
@@ -305,6 +327,16 @@ impl RuntimeExecutionManager {
         &mut self,
         evidence: PeerChannelReadinessEvidence,
     ) -> Result<(), ExecutionRuntimeError> {
+        let received_at = evidence.received_at;
+        self.observe_peer_channel_readiness_at(evidence, received_at)
+    }
+
+    /// Queued confirmations cannot grant initial readiness after the decision deadline.
+    pub fn observe_peer_channel_readiness_at(
+        &mut self,
+        evidence: PeerChannelReadinessEvidence,
+        decision_at: TimestampMs,
+    ) -> Result<(), ExecutionRuntimeError> {
         self.refresh_peer_channel_deadlines(evidence.received_at);
         if evidence.expires_at <= evidence.received_at {
             return Err(ExecutionRuntimeError::ReconciliationRequired(
@@ -321,6 +353,11 @@ impl RuntimeExecutionManager {
         if channel.lifecycle == PeerChannelLifecycle::Closed {
             return Err(ExecutionRuntimeError::ReconciliationRequired(
                 "closed peer channel cannot accept readiness evidence".to_string(),
+            ));
+        }
+        if channel.initial_readiness_expired(decision_at.max(evidence.received_at)) {
+            return Err(ExecutionRuntimeError::ReconciliationRequired(
+                "peer channel readiness deadline elapsed".to_string(),
             ));
         }
         if !channel.peers.contains(&evidence.context_role_id) {
@@ -364,7 +401,11 @@ impl RuntimeExecutionManager {
             .readiness
             .retain(|ack| ack.context_role_id != evidence.context_role_id);
         let ready = evidence.ready;
-        let observed_at = evidence.received_at;
+        let observed_at = if channel.ready_deadline.is_some() {
+            decision_at.max(evidence.received_at)
+        } else {
+            evidence.received_at
+        };
         channel.readiness.push(evidence);
         channel
             .readiness
@@ -385,6 +426,7 @@ impl RuntimeExecutionManager {
             })
         });
         channel.lifecycle = if all_ready && instances.len() == 1 {
+            channel.ready_deadline = None;
             PeerChannelLifecycle::Ready
         } else if instances.len() > 1 || channel.lifecycle == PeerChannelLifecycle::Fenced {
             PeerChannelLifecycle::Fenced
@@ -449,6 +491,30 @@ impl RuntimeExecutionManager {
         context_id: &CoordinationContextId,
     ) -> Result<(), ExecutionRuntimeError> {
         self.set_peer_channel_lifecycle(group_id, context_id, PeerChannelLifecycle::Closed)
+    }
+
+    /// Checks the original wait before evaluating a late endpoint's current ownership.
+    pub fn peer_readiness_expired(
+        &self,
+        group: &ExecutionGroupId,
+        context: &CoordinationContextId,
+        now: TimestampMs,
+    ) -> bool {
+        self.peer_channels
+            .get(&(group.clone(), context.clone()))
+            .is_some_and(|channel| channel.initial_readiness_expired(now))
+    }
+
+    /// Returns unfulfilled deadlines in stable order without cloning live evidence.
+    pub fn expired_peer_channels(
+        &self,
+        now: TimestampMs,
+    ) -> Vec<(ExecutionGroupId, CoordinationContextId)> {
+        self.peer_channels
+            .iter()
+            .filter(|(_, channel)| channel.initial_readiness_expired(now))
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// Closes every direct peer descriptor when its Mission-level Group leaves execution.
@@ -574,6 +640,8 @@ pub(crate) fn restore_coordination_maps(
             || channel.peers.iter().collect::<BTreeSet<_>>().len() != channel.peers.len()
             || channel.descriptor.profile_id.trim().is_empty()
             || channel.descriptor.message_schema.trim().is_empty()
+            || (channel.lifecycle == PeerChannelLifecycle::Ready
+                && channel.ready_deadline.is_some())
             || !readiness_valid
             || channel_map.insert(key, channel).is_some()
         {

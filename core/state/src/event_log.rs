@@ -179,6 +179,8 @@ const EVENT_PAYLOAD_SCHEMA_V32: &str = "domain.EventPayload.json/v32";
 const EVENT_PAYLOAD_SCHEMA_V33: &str = "domain.EventPayload.json/v33";
 /// Distinguishes cancelled attempts from failures and records first manual stop escalation.
 const EVENT_PAYLOAD_SCHEMA_V34: &str = "domain.EventPayload.json/v34";
+/// Controller-recorded Task failure causes require an aware reader.
+const EVENT_PAYLOAD_SCHEMA_V35: &str = "domain.EventPayload.json/v35";
 /// Codec including independent original-revoke observation evidence.
 const EVENT_PAYLOAD_SCHEMA_V26: &str = "domain.EventPayload.json/v26";
 /// Complete provider-qualified typed-map byte-import evidence.
@@ -714,6 +716,46 @@ impl SqliteEventLog {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Reads retained failure evidence in append order, excluding any open batch on this connection.
+    pub fn group_failure_events(
+        &self,
+        group: &domain::ExecutionGroupId,
+        accepted_at: TimestampMs,
+    ) -> Result<Vec<EventRecord>, SqliteEventLogError> {
+        let batch = self
+            .batch_start_number
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| SqliteEventLogError::LockPoisoned)?;
+        if batch.is_none() && !connection.is_autocommit() {
+            return Err(SqliteEventLogError::Codec(
+                "untracked event transaction".into(),
+            ));
+        }
+        let mut statement = connection.prepare(
+            "SELECT sequence, event_id, timestamp_ms, correlation_id, causation_id,
+                    payload_schema, payload_json FROM events
+             WHERE timestamp_ms >= ?1 AND sequence <= ?2 AND
+               (json_extract(payload_json, '$.ExecutionGroupFailed.group_id') = ?3 OR
+                json_extract(payload_json, '$.TaskExecutionFailed.group_id') = ?3 OR
+                json_extract(payload_json, '$.NodeObservation.TaskFailed.group_id') = ?3)
+             ORDER BY sequence",
+        )?;
+        let rows = statement.query_map(
+            params![
+                accepted_at.as_millis(),
+                batch.unwrap_or(i64::MAX as u64),
+                group.as_str()
+            ],
+            event_from_row,
+        )?;
+        rows.map(|row| application_replication::decode_persisted_event(&row?))
+            .collect()
     }
 
     /// Returns a bounded event page after an optional append sequence.
@@ -1705,6 +1747,7 @@ fn payload_schema_version(schema: &str) -> Result<u8, SqliteEventLogError> {
         EVENT_PAYLOAD_SCHEMA_V32 => Ok(32),
         EVENT_PAYLOAD_SCHEMA_V33 => Ok(33),
         EVENT_PAYLOAD_SCHEMA_V34 => Ok(34),
+        EVENT_PAYLOAD_SCHEMA_V35 => Ok(35),
         _ => Err(SqliteEventLogError::Codec(format!(
             "unsupported event payload schema {schema}"
         ))),
@@ -1718,6 +1761,9 @@ fn validate_payload_schema(
 ) -> Result<(), SqliteEventLogError> {
     let version = payload_schema_version(schema)?;
     let minimum_version = match payload {
+        EventPayload::TaskExecutionFailed {
+            reason: Some(_), ..
+        } => 35,
         EventPayload::NodeObservation(domain::NodeEvent::TaskCancelled { .. })
         | EventPayload::SafetyStopManualEscalation { .. } => 34,
         EventPayload::ArtifactUploadRecoveryTransition { record } => {
@@ -1996,6 +2042,9 @@ impl SqliteEventLog {
 /// Selects the newest codec marker only for payloads introduced by that codec.
 fn payload_schema_for_payload(payload: &EventPayload) -> &'static str {
     match payload {
+        EventPayload::TaskExecutionFailed {
+            reason: Some(_), ..
+        } => EVENT_PAYLOAD_SCHEMA_V35,
         EventPayload::NodeObservation(domain::NodeEvent::TaskCancelled { .. })
         | EventPayload::SafetyStopManualEscalation { .. } => EVENT_PAYLOAD_SCHEMA_V34,
         EventPayload::ArtifactUploadRecoveryTransition { .. } => EVENT_PAYLOAD_SCHEMA_V32,

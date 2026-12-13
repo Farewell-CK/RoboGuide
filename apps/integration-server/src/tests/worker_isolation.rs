@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Creates empty real SQL-backed application authorities, without registering any Node.
-fn controller(events: &state::SqliteEventLog) -> Arc<Mutex<ControllerState>> {
+pub(super) fn controller(events: &state::SqliteEventLog) -> Arc<Mutex<ControllerState>> {
     Arc::new(Mutex::new(ControllerState {
         published_deployments: Default::default(),
         federation: Default::default(),

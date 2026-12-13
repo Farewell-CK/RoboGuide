@@ -302,6 +302,8 @@ pub struct IntegrationRuntimeBridge<E: Clone> {
     router: GrpcNodeRouter,
     /// Shared heartbeat and Control Node lease policy selected by the application.
     node_lease_policy: NodeLeasePolicy,
+    /// Standalone admission policy for new channels only.
+    peer_ready_timeout_ms: Option<u64>,
     /// Runtime-owned live execution registry and sole execution checkpoint authority.
     runtime: CachedRuntime,
     /// Canonical Runtime transitions awaiting application/orchestration consumption.

@@ -1083,6 +1083,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
+    let peer_ready_timeout = application::peer_timeout::parse(
+        std::env::var_os("ROBOGUIDE_PEER_CHANNEL_READY_TIMEOUT_MS").as_deref(),
+    )?;
     let node_connection_limit =
         listener_capacity::configured_limit("ROBOGUIDE_NODE_CONNECTION_LIMIT", 128, 1024)?;
     let node_stream_limit =
@@ -1184,6 +1187,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     event_log = event_log.with_write_failure_fence(&availability_process)?;
+    if replica_fence.is_some() && peer_ready_timeout.is_some() {
+        return Err(
+            "ROBOGUIDE_PEER_CHANNEL_READY_TIMEOUT_MS requires standalone Controller".into(),
+        );
+    }
     if let Some(fence) = &replica_fence {
         event_log = event_log.with_replicator(fence.clone());
     }
@@ -1506,6 +1514,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     application::federation::validate_restored(&controller)?;
     application::federation::validate_startup_policy(&controller)?;
+    controller
+        .bridge
+        .set_peer_ready_timeout_ms(peer_ready_timeout);
     controller.bridge.set_diagnostics(diagnostic_handle.clone());
     if let Some(path) = std::env::var_os("ROBOGUIDE_TELEMETRY_PERSISTENCE_POLICY") {
         controller.bridge.set_telemetry_persistence(
