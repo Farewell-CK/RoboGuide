@@ -45,6 +45,8 @@ pub use memory_preparation::MemoryDispatchPermit;
 ///
 /// Version 23 fences independent original-goal authority and superseded Control Groups.
 pub const CONTROLLER_CHECKPOINT_SCHEMA: &str = "roboguide.controller-checkpoint/v23";
+/// Version 24 fences older writers while Runtime retains a peer readiness deadline.
+const TIMED_PEER_CHECKPOINT_SCHEMA: &str = "roboguide.controller-checkpoint/v24";
 /// Last inner wrapper without independent original Mission goal or retired-plan lineage authority.
 const PRE_RUNTIME_REVISION_CONTROLLER_CHECKPOINT_SCHEMA: &str =
     "roboguide.controller-checkpoint/v22";
@@ -302,6 +304,8 @@ pub struct IntegrationRuntimeBridge<E: Clone> {
     router: GrpcNodeRouter,
     /// Shared heartbeat and Control Node lease policy selected by the application.
     node_lease_policy: NodeLeasePolicy,
+    /// Standalone admission policy for new channels only.
+    peer_ready_timeout_ms: Option<u64>,
     /// Runtime-owned live execution registry and sole execution checkpoint authority.
     runtime: CachedRuntime,
     /// Canonical Runtime transitions awaiting application/orchestration consumption.
@@ -480,14 +484,24 @@ impl std::ops::DerefMut for CachedControl {
     }
 }
 
+/// Runtime bytes and the minimum reader version inferred from that exact typed snapshot.
+#[derive(Debug)]
+struct RuntimeCheckpointEntry {
+    /// Original object embedded in the owned Integration checkpoint.
+    raw: Box<serde_json::value::RawValue>,
+    /// Escaped bytes embedded in the server wrapper.
+    escaped: String,
+    /// Inner schema required to preserve all Runtime deadlines.
+    schema: &'static str,
+}
+
 /// Copy-on-write Runtime projection whose cached checkpoint JSON resets on any mutation.
 #[derive(Debug, Clone)]
 struct CachedRuntime {
     /// Shared live Runtime authority; mutated exclusively via DerefMut.
     inner: std::sync::Arc<RuntimeExecutionManager>,
     /// Exact serialized RuntimeExecutionCheckpoint JSON and its pre-escaped inner representation.
-    checkpoint_cache:
-        std::sync::Arc<std::sync::OnceLock<(Box<serde_json::value::RawValue>, String)>>,
+    checkpoint_cache: std::sync::Arc<std::sync::OnceLock<RuntimeCheckpointEntry>>,
 }
 
 impl CachedRuntime {
@@ -499,19 +513,27 @@ impl CachedRuntime {
         }
     }
 
-    /// Populates or borrows `(raw_json, escaped_inner)` for `RuntimeExecutionManager::checkpoint()`.
-    fn cached_entry(
-        &self,
-    ) -> Result<&(Box<serde_json::value::RawValue>, String), IntegrationRuntimeError> {
+    /// Computes both encodings and their schema once per Runtime mutation.
+    fn cached_entry(&self) -> Result<&RuntimeCheckpointEntry, IntegrationRuntimeError> {
         if let Some(cached) = self.checkpoint_cache.get() {
             return Ok(cached);
         }
-        let encoded = serde_json::to_string(&self.inner.checkpoint())
+        let checkpoint = self.inner.checkpoint();
+        let schema = if checkpoint.has_peer_ready_deadlines() {
+            TIMED_PEER_CHECKPOINT_SCHEMA
+        } else {
+            CONTROLLER_CHECKPOINT_SCHEMA
+        };
+        let encoded = serde_json::to_string(&checkpoint)
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
         let escaped = escape_json_inner(&encoded)?;
         let raw = serde_json::value::RawValue::from_string(encoded)
             .map_err(|error| IntegrationRuntimeError::Checkpoint(error.to_string()))?;
-        let _ = self.checkpoint_cache.set((raw, escaped));
+        let _ = self.checkpoint_cache.set(RuntimeCheckpointEntry {
+            raw,
+            escaped,
+            schema,
+        });
         Ok(self
             .checkpoint_cache
             .get()
@@ -520,12 +542,12 @@ impl CachedRuntime {
 
     /// Returns borrowed pre-serialized Runtime checkpoint JSON for byte-identical embedding.
     fn checkpoint_raw(&self) -> Result<&serde_json::value::RawValue, IntegrationRuntimeError> {
-        Ok(self.cached_entry()?.0.as_ref())
+        Ok(self.cached_entry()?.raw.as_ref())
     }
 
     /// Borrows pre-escaped inner JSON bytes of RuntimeExecutionCheckpoint.
     fn checkpoint_escaped_inner(&self) -> Result<&str, IntegrationRuntimeError> {
-        Ok(self.cached_entry()?.1.as_str())
+        Ok(self.cached_entry()?.escaped.as_str())
     }
 }
 

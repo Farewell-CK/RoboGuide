@@ -127,6 +127,7 @@ fn drive_application_timer_synchronous(
                 Err(error) => eprintln!("task verifier evidence unavailable: {error}"),
             }
         }
+        super::peer_timeout::expire(&mut candidate, now, &correlation, &mut events)?;
         drive_ready_tasks(&mut candidate, now, &correlation, &mut events)?;
         drive_rebound_attempts(&mut candidate, now, &correlation)?;
         semantic_verifier::monitor_active(&mut candidate, now)?;

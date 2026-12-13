@@ -2816,7 +2816,7 @@ where
                                 eprintln!("initial candidate preferences admitted for {mission_id}: {source}; commitment remains pending");
                             }
                             bridge
-                                .register_execution_relations(
+                                .register_standalone_execution_relations(
                                     &plan,
                                     &group_id,
                                     now,
@@ -3026,89 +3026,14 @@ where
             let now = clock.now();
             let mission_text = object_id();
             let mission_id = domain::MissionId::new(mission_text)?;
-            let controller = controller
-                .lock()
-                .map_err(|_| "controller lock is poisoned")?;
-            match controller.orchestrator.execution(&mission_id) {
-                Some(execution) => {
-                    let tasks = controller
-                        .bridge
-                        .control()
-                        .group(execution.group_id())
-                        .map(|group| {
-                            group
-                                .task_executions()
-                                .map(|task| {
-                                    let mut view = serde_json::json!({
-                                        "task_id": task.task_ref().task_id().as_str(),
-                                        "context_id": task.context_id().as_str(),
-                                        "status": format!("{:?}", task.lifecycle())
-                                    });
-                                    if let Some(reason) =
-                                        execution.scheduling_deferral(task.task_ref().task_id())
-                                    {
-                                        view["scheduling_deferral"] = serde_json::json!({
-                                            "reason": reason.as_str(),
-                                            "allows_retry": reason.allows_retry(),
-                                        });
-                                    }
-                                    view
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let relations = controller
-                        .bridge
-                        .relation_snapshots(execution.group_id())
-                        .into_iter()
-                        .map(|snapshot| relation_snapshot_json(&snapshot))
-                        .collect::<Vec<_>>();
-                    let peer_channels = controller
-                        .bridge
-                        .peer_channel_snapshots_at(execution.group_id(), now)
-                        .into_iter()
-                        .map(|channel| {
-                            serde_json::json!({
-                                "context_id": channel.context_id().as_str(),
-                                "lifecycle": format!("{:?}", channel.lifecycle()),
-                                "profile_id": channel.descriptor().profile_id,
-                                "message_schema": channel.descriptor().message_schema,
-                                "peers": channel.peers().iter().map(domain::ContextRoleId::as_str).collect::<Vec<_>>(),
-                                "readiness": channel.readiness().iter().map(|evidence| serde_json::json!({
-                                    "context_role_id": evidence.context_role_id.as_str(),
-                                    "node_id": evidence.node_id.as_str(),
-                                    "local_system_id": evidence.local_system_id.as_str(),
-                                    "session_id": evidence.session_id,
-                                    "channel_instance_id": evidence.channel_instance_id,
-                                    "sequence": evidence.sequence,
-                                    "received_at_ms": evidence.received_at.as_millis(),
-                                    "expires_at_ms": evidence.expires_at.as_millis(),
-                                    "ready": evidence.ready,
-                                })).collect::<Vec<_>>(),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    (
-                        "200 OK",
-                        serde_json::json!({
-                            "mission_id": mission_id.as_str(),
-                            "group_id": execution.group_id().as_str(),
-                            "original_group_id": execution.original_group_id().as_str(),
-                            "plan_revision": execution.plan_revision(),
-                            "goal_gate": execution.goal_gate(),
-                            "goal_completion_receipt": execution.goal_receipt_digest(),
-                            "status": format!("{:?}", execution.lifecycle()),
-                            "isolation": execution.isolation(),
-                            "failure_state": execution.failure_state(),
-                            "crash_loop_quarantined": execution.is_crash_loop_quarantined(),
-                            "scheduling_policy": execution.dispatch_policy(),
-                            "safety_stops": application::safety_stop::mission_summaries(&controller, &mission_id),
-                            "tasks": tasks,
-                            "relations": relations,
-                            "peer_channels": peer_channels
-                        }),
-                    )
-                }
+            let snapshot = {
+                let live = controller
+                    .lock()
+                    .map_err(|_| "controller lock is poisoned")?;
+                super::view::MissionSnapshot::capture(&live, &mission_id, now)
+            };
+            match snapshot {
+                Some(snapshot) => ("200 OK", snapshot.with_failure_reasons(event_log).await?),
                 None => (
                     "404 Not Found",
                     serde_json::json!({"error": "unknown Mission"}),

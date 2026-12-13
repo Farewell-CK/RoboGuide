@@ -158,6 +158,14 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         let group = self.control.group(&group_id).ok_or_else(|| {
             IntegrationRuntimeError::Protocol("peer readiness Group is unknown".to_string())
         })?;
+        if self
+            .runtime
+            .peer_readiness_expired(&group_id, &context_id, decision_at)
+        {
+            return Err(IntegrationRuntimeError::FactRejected(
+                "peer channel readiness deadline elapsed".into(),
+            ));
+        }
         let owns_role = group.task_executions().any(|execution| {
             execution.context_id() == &context_id
                 && matches!(
@@ -204,7 +212,7 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             ready: readiness.ready,
         };
         self.runtime
-            .observe_peer_channel_readiness(evidence.clone())
+            .observe_peer_channel_readiness_at(evidence.clone(), decision_at)
             .map_err(|error| IntegrationRuntimeError::Protocol(error.to_string()))?;
         // The evidence reducer uses its original receive time. Queued evidence must not undo
         // the current-time expiry fence established before ingress, including exact replays.

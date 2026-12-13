@@ -283,6 +283,46 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Fails only undispatched direct-peer waiters in the expired Contexts of a blocked Group.
+    pub fn fail_peer_waiters<E: EventSink>(
+        &mut self,
+        group_id: &ExecutionGroupId,
+        contexts: &BTreeSet<CoordinationContextId>,
+        reason: &str,
+        timestamp: TimestampMs,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<(), ControlError> {
+        let group = self
+            .groups
+            .get_mut(group_id)
+            .ok_or_else(|| ControlError::UnknownGroup(group_id.clone()))?;
+        if group.lifecycle != GroupLifecycle::Blocked {
+            return Err(ControlError::InvalidLifecycle(group.lifecycle));
+        }
+        for task in group.task_executions.values_mut() {
+            if task.lifecycle() == TaskExecutionLifecycle::Ready
+                && contexts.contains(task.context_id())
+                && task
+                    .coupling_mode()
+                    .requires(domain::CoordinationMechanism::DirectPeerChannel)
+            {
+                *task = task.with_lifecycle(TaskExecutionLifecycle::Failed);
+                events.append(
+                    timestamp,
+                    correlation_id,
+                    None,
+                    EventPayload::TaskExecutionFailed {
+                        group_id: group_id.clone(),
+                        task_ref: task.task_ref().clone(),
+                        reason: Some(reason.to_owned()),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Marks an active, blocked, or finally disproven Task failed before Group policy applies.
     pub fn fail_task_execution<E: EventSink>(
         &mut self,
@@ -321,6 +361,7 @@ impl ControlPlane {
             EventPayload::TaskExecutionFailed {
                 group_id: group_id.clone(),
                 task_ref: task_ref.clone(),
+                reason: None,
             },
         );
         Ok(())

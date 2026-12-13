@@ -592,7 +592,7 @@ pub(super) fn commit(
     }
     controller
         .bridge
-        .register_execution_relations(&plan, &switch.target_group, now, &trace)
+        .register_standalone_execution_relations(&plan, &switch.target_group, now, &trace)
         .map_err(|e| e.to_string())?;
     state.switches[index].beneficiary_admission = coordination::admit_beneficiary(
         controller,

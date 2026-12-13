@@ -3,6 +3,13 @@
 use super::*;
 
 impl RuntimeExecutionCheckpoint {
+    /// Identifies absolute deadlines that a pre-timeout writer would silently discard.
+    pub fn has_peer_ready_deadlines(&self) -> bool {
+        self.peer_channels
+            .iter()
+            .any(|channel| channel.ready_deadline.is_some())
+    }
+
     /// Identifies original command gates that an older wrapper cannot safely ignore.
     pub fn has_memory_prerequisites(&self) -> bool {
         self.executions

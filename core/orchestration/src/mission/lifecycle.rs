@@ -200,6 +200,38 @@ impl MissionOrchestrator {
         Ok(())
     }
 
+    /// Ends the current Group when initial peer establishment failed before dispatch.
+    pub fn fail_peer_waiters<E: EventSink>(
+        &mut self,
+        mission_id: &MissionId,
+        contexts: &BTreeSet<domain::CoordinationContextId>,
+        control: &mut ControlPlane,
+        timestamp: TimestampMs,
+        correlation_id: &CorrelationId,
+        events: &mut E,
+    ) -> Result<(), OrchestrationError> {
+        const REASON: &str = "peer_channel_not_ready";
+        let execution = self
+            .executions
+            .get_mut(mission_id)
+            .ok_or_else(|| OrchestrationError::Mission("unknown Mission".into()))?;
+        let group = execution.group_id();
+        release_mission_scheduling(
+            control,
+            mission_id,
+            REASON,
+            timestamp,
+            correlation_id,
+            events,
+        );
+        control.block_group(group, REASON, timestamp, correlation_id, events)?;
+        control.fail_peer_waiters(group, contexts, REASON, timestamp, correlation_id, events)?;
+        control.fail_group(group, REASON, timestamp, correlation_id, events)?;
+        control.release_group(group, timestamp, correlation_id, events)?;
+        execution.lifecycle = MissionExecutionLifecycle::Failed;
+        Ok(())
+    }
+
     /// Applies a final Task failure selected by Mission policy and releases the Group.
     #[allow(clippy::too_many_arguments)]
     pub fn task_failed<E: EventSink>(

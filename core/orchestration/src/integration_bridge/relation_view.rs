@@ -3,6 +3,36 @@
 use super::*;
 
 impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
+    /// Sets startup policy for newly admitted standalone Missions only.
+    pub fn set_peer_ready_timeout_ms(&mut self, timeout: Option<u64>) {
+        self.peer_ready_timeout_ms = timeout;
+    }
+
+    /// Registers standalone coordination with the original Controller creation clock.
+    pub fn register_standalone_execution_relations(
+        &mut self,
+        plan: &domain::MissionPlan,
+        group_id: &domain::ExecutionGroupId,
+        timestamp: TimestampMs,
+        correlation_id: &CorrelationId,
+    ) -> Result<(), IntegrationRuntimeError> {
+        self.register_relations(
+            plan,
+            group_id,
+            timestamp,
+            correlation_id,
+            self.peer_ready_timeout_ms,
+        )
+    }
+
+    /// Returns original deadlines still awaiting their first bilateral confirmation.
+    pub fn expired_peer_channels(
+        &self,
+        now: TimestampMs,
+    ) -> Vec<(domain::ExecutionGroupId, domain::CoordinationContextId)> {
+        self.runtime.expired_peer_channels(now)
+    }
+
     /// Installs Mission-owned relation specifications into the sole Runtime live registry.
     pub fn register_execution_relations(
         &mut self,
@@ -10,6 +40,18 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
         group_id: &domain::ExecutionGroupId,
         timestamp: TimestampMs,
         correlation_id: &CorrelationId,
+    ) -> Result<(), IntegrationRuntimeError> {
+        self.register_relations(plan, group_id, timestamp, correlation_id, None)
+    }
+
+    /// Installs descriptors atomically with any admission-specific readiness policy.
+    fn register_relations(
+        &mut self,
+        plan: &domain::MissionPlan,
+        group_id: &domain::ExecutionGroupId,
+        timestamp: TimestampMs,
+        correlation_id: &CorrelationId,
+        timeout_ms: Option<u64>,
     ) -> Result<(), IntegrationRuntimeError> {
         crate::SupportedMechanismProfile::current()
             .validate(plan)
@@ -32,8 +74,22 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
             .collect::<Vec<_>>();
         let mut candidate_runtime = self.runtime.clone();
         for context in plan.contexts() {
+            let deadline = timeout_ms
+                .filter(|_| context.peer_channel().is_some())
+                .map(|ms| {
+                    timestamp
+                        .as_millis()
+                        .checked_add(ms)
+                        .map(TimestampMs::new)
+                        .ok_or_else(|| {
+                            IntegrationRuntimeError::Protocol(
+                                "peer readiness deadline overflow".into(),
+                            )
+                        })
+                })
+                .transpose()?;
             candidate_runtime
-                .register_coordination_context(group_id, context)
+                .register_coordination_context_with_deadline(group_id, context, deadline)
                 .map_err(|error| IntegrationRuntimeError::Protocol(error.to_string()))?;
         }
         let task_modes = effective_task_coupling_modes(plan);

@@ -27,6 +27,7 @@ mod fact_batch;
 mod group_recovery;
 mod memory_import;
 mod mission_isolation;
+mod peer_timeout;
 mod runtime_contract;
 pub(crate) mod runtime_replay;
 pub(crate) mod safety_stop;

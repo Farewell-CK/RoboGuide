@@ -516,6 +516,9 @@ pub enum EventPayload {
         group_id: ExecutionGroupId,
         /// Task that failed.
         task_ref: TaskRef,
+        /// Explicit Controller failure cause, absent for legacy and Node-reported failures.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Temporary Task bindings were released while the parent Group remained alive.
     TaskExecutionBindingsReleased {

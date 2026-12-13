@@ -30,6 +30,7 @@ import os
 import posixpath
 import re
 import shutil
+import tempfile
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +49,6 @@ from site_support import (
 WEBSITE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = WEBSITE_DIR.parent
 SITE_DOCS_DIR = WEBSITE_DIR / "docs"
-SUMMARY_PATH = SITE_DOCS_DIR / "SUMMARY.md"
 GITHUB_BASE = "https://github.com/Farewell-CK/RoboGuide"
 
 #: Site-authored content pages. Files under this directory are copied verbatim
@@ -512,8 +512,9 @@ def write_summary(summaries: list[AdrSummary]) -> Path:
         lines.append(f"- [{title}]({site_path})")
         for child_title, child_path in children:
             lines.append(f"    - [{child_title}]({child_path})")
-    SUMMARY_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    return SUMMARY_PATH
+    summary_path = SITE_DOCS_DIR / "SUMMARY.md"
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return summary_path
 
 
 def validate_site_links(broken_by_file: dict[Path, set[str]]) -> list[str]:
@@ -557,10 +558,29 @@ def main() -> int:
         action="store_true",
         help="Local-only preview without completed API images",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Run the same sync and validation in a temporary tree without replacing website/docs",
+    )
     args = parser.parse_args()
+    if not args.check:
+        return synchronize(args.text_preview)
+    global SITE_DOCS_DIR
+    original = SITE_DOCS_DIR
+    with tempfile.TemporaryDirectory(prefix="roboguide-docs-") as temporary:
+        try:
+            SITE_DOCS_DIR = Path(temporary) / "docs"
+            return synchronize(args.text_preview)
+        finally:
+            SITE_DOCS_DIR = original
+
+
+def synchronize(text_preview: bool) -> int:
+    """Generate and verify the complete documentation tree at the selected destination."""
     origins = validate_inventory()
     validate_pairs(LOCAL_PAGES_DIR)
-    registry = diagram_registry(allow_pending=args.text_preview)
+    registry = diagram_registry(allow_pending=text_preview)
     mapping = build_file_mapping()
     copy_sources(mapping)
     broken_by_file: dict[Path, set[str]] = {}
@@ -587,7 +607,7 @@ def main() -> int:
     write_reference(SITE_DOCS_DIR)
     metadata_path = SITE_DOCS_DIR / "build-info.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    metadata["publication_ready"] = not args.text_preview
+    metadata["publication_ready"] = not text_preview
     metadata_path.write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

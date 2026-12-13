@@ -272,3 +272,4 @@ Original records retain their status, date and language. / 原件保留原状态
 | [0268-observation-shared-view](0268-observation-shared-view.md) | ADR-0268 MissionPlan v0.12 observation bindings in Group shared views |
 | [0269-capability-catalog-peer-channels](0269-capability-catalog-peer-channels.md) | ADR-0269 Capability Catalog peer channels |
 | [0270-entity-planning-execution-recovery](0270-entity-planning-execution-recovery.md) | ADR-0270 Entity planning execution recovery |
+| [0271-peer-channel-ready-timeout-and-failure-reason](0271-peer-channel-ready-timeout-and-failure-reason.md) | ADR-0271 Peer channel readiness timeout and failure reasons |
