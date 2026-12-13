@@ -412,7 +412,7 @@ class HttpMissionGroundingReader:
         if self._entity_planning_enabled:
             try:
                 entity_planning = EntityPlanningEvidence.from_json(
-                    self._get_json(f"{self._controller_endpoint}/v1/planning/entities")
+                    self._get_json(f"{self._controller_endpoint}/v1/planning/entities?version=v0.2")
                 )
             except (ValueError, GroundingReadError) as error:
                 raise GroundingAcquisitionError(

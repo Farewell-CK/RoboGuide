@@ -349,39 +349,70 @@ async fn planning_entities_are_tenant_scoped_and_independent_of_readiness() {
     viewer.mtls = true;
     let before = route(&controller, &log, &viewer, &get).await;
     assert!(before.contains("\"entity-a\":null"), "{before}");
-    let now = domain::TimestampMs::new(1);
-    controller
-        .lock()
-        .unwrap()
-        .bridge
-        .state_mut()
-        .record_node(domain::NodeStateSnapshot::new(
-            crate::tests::recovery_driver_node("existing", "private-resource"),
-            domain::NodeStatus::new(domain::NodeHealth::Online, now),
-            now,
-            domain::NodeLivenessObservation::new(domain::NodeLiveness::Reachable, now),
-        ))
-        .unwrap();
-    let response = route(&controller, &log, &viewer, &get).await;
-    let body: serde_json::Value =
-        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(
-        body["entities"]["entity-a"]["operations"],
-        serde_json::json!(["compute.work@v1"])
+    let v2 = request("GET", "/v1/planning/entities?version=v0.2", b"", None);
+    assert!(
+        route(&controller, &log, &viewer, &v2)
+            .await
+            .contains("\"entity-a\":null")
     );
-    for private in [
-        "existing",
-        "private-resource",
-        "fixture-runtime",
-        "liveness",
-        "health",
-        "node_id",
+    for query in ["version=v0.3", "version=v0.1&version=v0.2"] {
+        let invalid = request("GET", &format!("/v1/planning/entities?{query}"), b"", None);
+        assert!(
+            route(&controller, &log, &viewer, &invalid)
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+    }
+    for (timestamp, support) in [
+        (1, None),
+        (2, Some(("execution-group", "unsupported"))),
+        (3, Some(("execution", "repeat-after-stop"))),
     ] {
-        assert!(!response.contains(private));
+        let now = domain::TimestampMs::new(timestamp);
+        controller
+            .lock()
+            .unwrap()
+            .bridge
+            .state_mut()
+            .record_node(domain::NodeStateSnapshot::new(
+                crate::tests::recovery_driver_node_with_support(
+                    "existing",
+                    "private-resource",
+                    support,
+                ),
+                domain::NodeStatus::new(domain::NodeHealth::Online, now),
+                now,
+                domain::NodeLivenessObservation::new(domain::NodeLiveness::Reachable, now),
+            ))
+            .unwrap();
+        let mut expected = serde_json::json!({
+            "schema_version": "roboguide.entity-planning/v0.1",
+            "routing_revision": 1,
+            "entities": {"entity-a": {
+                "operations": ["compute.work@v1"],
+                "capabilities": {"compute.work@v1": {}}
+            }}
+        });
+        for target in [&get, &v2] {
+            if target == &v2 {
+                expected["schema_version"] = "roboguide.entity-planning/v0.2".into();
+                expected["entities"]["entity-a"]["execution_recovery"] = match support {
+                    Some((scope, continuation)) => serde_json::json!({
+                        "compute.work@v1": {"stop_scope": scope, "continuation": continuation}
+                    }),
+                    None => serde_json::json!({}),
+                };
+            }
+            let response = route(&controller, &log, &viewer, target).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let body: serde_json::Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body, expected);
+        }
     }
     viewer.tenants = Some(BTreeSet::from(["two".into()]));
     assert!(
-        !route(&controller, &log, &viewer, &get)
+        !route(&controller, &log, &viewer, &v2)
             .await
             .contains("entity-a")
     );
