@@ -342,11 +342,11 @@ class CanonicalStateExportDefinition:
 
     @classmethod
     def from_json(cls, value: JSONValue, path: str) -> CanonicalStateExportDefinition:
-        """Parse one closed pose or velocity declaration without deployment bindings."""
+        """Parse one closed State export declaration without deployment bindings."""
         item = _object(value, path)
         _exact_keys(item, {"state_export_id", "field", "payload_schema", "description"}, path)
         field = _text(item["field"], f"{path}.field")
-        if field not in {"pose", "velocity"}:
+        if field not in {"pose", "velocity", "observation"}:
             raise CapabilityCatalogError(f"{path}.field is unsupported: {field}")
         return cls(
             state_export_id=_text(item["state_export_id"], f"{path}.state_export_id"),

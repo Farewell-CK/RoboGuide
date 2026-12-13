@@ -249,7 +249,9 @@ impl<E: EventSink + Clone> IntegrationRuntimeBridge<E> {
                                 .map(remote_status),
                             None,
                         ),
-                        domain::GroupViewField::Pose | domain::GroupViewField::Velocity => {
+                        domain::GroupViewField::Pose
+                        | domain::GroupViewField::Velocity
+                        | domain::GroupViewField::Observation => {
                             let record = latest_group_record(
                                 &state_records,
                                 assignment.node_id(),

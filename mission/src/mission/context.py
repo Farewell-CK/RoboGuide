@@ -8,14 +8,11 @@ from mission.contract_values import (
     COUPLING_MODES,
     GROUP_VIEW_FIELDS,
     MAP_ID_PATTERN,
-    MISSION_PLAN_ACTOR_VERSION,
-    MISSION_PLAN_CAPACITY_VERSION,
+    MISSION_PLAN_BINDING_VERSIONS,
+    MISSION_PLAN_CAPACITY_VERSIONS,
     MISSION_PLAN_COMPAT_VERSION,
-    MISSION_PLAN_COUPLING_VERSION,
-    MISSION_PLAN_MEMORY_VERSION,
-    MISSION_PLAN_SATISFACTION_VERSION,
-    MISSION_PLAN_SCHEDULING_VERSION,
-    MISSION_PLAN_SCOPED_MEMORY_VERSION,
+    MISSION_PLAN_COUPLING_VERSIONS,
+    MISSION_PLAN_OBSERVATION_VIEW_VERSION,
     MISSION_PLAN_VERSION,
     RELATION_KINDS,
     JSONObject,
@@ -60,9 +57,7 @@ class ContextRole:
         _bounded_keys(
             item,
             {"id", "actor"},
-            {"resource_envelope"}
-            if version in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_SCOPED_MEMORY_VERSION}
-            else set(),
+            {"resource_envelope"} if version in MISSION_PLAN_CAPACITY_VERSIONS else set(),
             path,
         )
         envelope = tuple(
@@ -88,7 +83,7 @@ class ContextRole:
         """Serialize the original Context envelope without inventing a physical placement."""
         result: JSONObject = {"id": self.role_id, "actor": self.actor_id}
         if self.resource_envelope:
-            if version not in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_SCOPED_MEMORY_VERSION}:
+            if version not in MISSION_PLAN_CAPACITY_VERSIONS:
                 raise MissionPlanError("Context capacity requires exact MissionPlan v0.10")
             result["resource_envelope"] = [
                 resource.to_json(version) for resource in self.resource_envelope
@@ -397,12 +392,7 @@ class MissionContext:
         """Parse one versioned Context and reject duplicate ContextRole identities."""
         item = _object(value, path)
         base_keys = {"id", "roles", "relations"}
-        if version in {
-            MISSION_PLAN_VERSION,
-            MISSION_PLAN_MEMORY_VERSION,
-            MISSION_PLAN_CAPACITY_VERSION,
-            MISSION_PLAN_SCOPED_MEMORY_VERSION,
-        }:
+        if version in MISSION_PLAN_BINDING_VERSIONS:
             base_keys.add("executor_constraints")
         if version == MISSION_PLAN_COMPAT_VERSION:
             _exact_keys(item, base_keys, path)
@@ -423,13 +413,7 @@ class MissionContext:
                     _array(item["executor_constraints"], f"{path}.executor_constraints")
                 )
             )
-            if version
-            in {
-                MISSION_PLAN_VERSION,
-                MISSION_PLAN_MEMORY_VERSION,
-                MISSION_PLAN_CAPACITY_VERSION,
-                MISSION_PLAN_SCOPED_MEMORY_VERSION,
-            }
+            if version in MISSION_PLAN_BINDING_VERSIONS
             else ()
         )
         roles_by_id = {role.role_id: role for role in roles}
@@ -465,6 +449,13 @@ class MissionContext:
             if shared_view_value is None
             else GroupSharedView.from_json(shared_view_value, f"{path}.shared_view")
         )
+        if shared_view is not None and version != MISSION_PLAN_OBSERVATION_VIEW_VERSION:
+            for index, binding in enumerate(shared_view.bindings):
+                if binding.field == "observation":
+                    raise MissionPlanError(
+                        f"{path}.shared_view.bindings[{index}].field observation "
+                        "requires MissionPlan v0.12"
+                    )
         peer_channel_value = item.get("peer_channel")
         peer_channel = (
             None
@@ -490,27 +481,13 @@ class MissionContext:
             "roles": [role.to_json(version) for role in self.roles],
             "relations": [relation.to_json() for relation in self.relations],
         }
-        if version in {
-            MISSION_PLAN_COUPLING_VERSION,
-            MISSION_PLAN_SCHEDULING_VERSION,
-            MISSION_PLAN_SATISFACTION_VERSION,
-            MISSION_PLAN_ACTOR_VERSION,
-            MISSION_PLAN_VERSION,
-            MISSION_PLAN_MEMORY_VERSION,
-            MISSION_PLAN_CAPACITY_VERSION,
-            MISSION_PLAN_SCOPED_MEMORY_VERSION,
-        }:
+        if version in MISSION_PLAN_COUPLING_VERSIONS:
             result["coupling_mode"] = self.coupling_mode
             if self.shared_view is not None:
                 result["shared_view"] = self.shared_view.to_json()
             if self.peer_channel is not None:
                 result["peer_channel"] = self.peer_channel.to_json()
-        if version in {
-            MISSION_PLAN_VERSION,
-            MISSION_PLAN_MEMORY_VERSION,
-            MISSION_PLAN_CAPACITY_VERSION,
-            MISSION_PLAN_SCOPED_MEMORY_VERSION,
-        }:
+        if version in MISSION_PLAN_BINDING_VERSIONS:
             result["executor_constraints"] = [
                 constraint.to_json() for constraint in self.executor_constraints
             ]

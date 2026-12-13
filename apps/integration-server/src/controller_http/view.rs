@@ -51,6 +51,7 @@ pub(super) fn group_shared_view_json(
             let field = match entry.field() {
                 domain::GroupViewField::Pose => "pose",
                 domain::GroupViewField::Velocity => "velocity",
+                domain::GroupViewField::Observation => "observation",
                 domain::GroupViewField::Execution => "execution",
             };
             serde_json::json!({

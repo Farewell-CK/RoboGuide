@@ -199,8 +199,10 @@ A Group shared view declares exactly what the cooperation consumes:
 - An execution-only view is appropriate only when the actual cooperation needs execution state
   alone. It cannot substitute for required pose or velocity sharing or justify otherwise unnecessary
   cooperation.
-- Every `pose` or `velocity` binding requires a nonblank `state_export_id` and `payload_schema`
-  explicitly supplied by a trusted state contract in the planning input. Never guess deployment
+- `pose`, `velocity`, and (only in `roboguide.mission-plan/v0.12`) `observation` are State-backed.
+  Each requires exact nonblank `state_export_id` and `payload_schema` values for that field from
+  `capability_catalog.state_exports` (v0.4) or explicitly supplied by a trusted state contract in
+  the planning input. Never substitute execution or null for an observation. Never guess deployment
   identifiers, use placeholder strings, or treat null as a valid pose/velocity export declaration.
   A capability name, robot label, or operation/resource profile does not supply a State contract.
 - When a required State contract is absent, preserve the real state-sharing requirement and expose
@@ -223,9 +225,10 @@ and satisfaction requirements intact; do not trade them for a schema-valid draft
   handoff use `sequential-handoff` with `depends_on`. Preserve genuine continuous requirements.
 - Every effective `concurrent-cooperation` requires a non-null Context `shared_view` with boolean
   `include_freshness`, nonempty unique `bindings` and at least one executable Context relation.
-  Each binding names an existing `context_role_id` and a `field` of `execution`, `pose` or
-  `velocity`. For execution alone use the required ContextRole's `execution` binding. For pose
-  or velocity supply both exact export fields. Keep absent optional provider fields null.
+  Each binding names an existing `context_role_id`. Choose `execution`, `pose`, `velocity`
+  or, only in `roboguide.mission-plan/v0.12`, `observation` as its `field`. For execution alone
+  use the required ContextRole's `execution` binding. For every State-backed field supply the
+  exact `state_export_id` and `payload_schema`. Keep absent optional provider fields null.
 - Each relation needs a unique nonblank `id`, `kind` and distinct `source` and `target` objects
   with nonblank `task_id` and TaskRole `role_id` in this Context. Only `requires-active` and
   `shared-spatial-reference` are executable in this build. Never emit `group-member-state`,

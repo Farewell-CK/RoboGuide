@@ -1184,7 +1184,11 @@ fn contains_capacity_authority(value: &serde_json::Value) -> bool {
             "resource_grants_json" => value.as_str().is_none_or(|text| !text.is_empty()),
             "schema_version" => matches!(
                 value.as_str(),
-                Some(domain::MISSION_PLAN_SCHEMA_V0_10 | domain::MISSION_PLAN_SCHEMA_V0_11)
+                Some(
+                    domain::MISSION_PLAN_SCHEMA_V0_10
+                        | domain::MISSION_PLAN_SCHEMA_V0_11
+                        | domain::MISSION_PLAN_SCHEMA_V0_12
+                )
             ),
             "contract_version" | "node_contract_version" => {
                 matches!(
@@ -1206,7 +1210,9 @@ fn contains_scoped_map_authority(value: &serde_json::Value) -> bool {
         serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| match key.as_str() {
             "parameters" => false,
             "source_contract" => !value.is_null(),
-            "declared_scoped_memory_contract" => value.as_bool() != Some(false),
+            "declared_scoped_memory_contract" | "declared_observation_view_contract" => {
+                value.as_bool() != Some(false)
+            }
             "schema"
             | "schema_version"
             | "contract_version"
@@ -1218,6 +1224,7 @@ fn contains_scoped_map_authority(value: &serde_json::Value) -> bool {
                         "roboguide.memory-preparation/v0.3"
                             | "roboguide.memory-handoff/v0.3"
                             | domain::MISSION_PLAN_SCHEMA_V0_11
+                            | domain::MISSION_PLAN_SCHEMA_V0_12
                             | domain::NODE_CONTRACT_VERSION_V0_14
                             | "roboguide.memory-provider-availability/v0.2"
                     )

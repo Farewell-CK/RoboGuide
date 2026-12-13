@@ -263,6 +263,9 @@ pub const MISSION_PLAN_SCHEMA_V0_10: &str = "roboguide.mission-plan/v0.10";
 /// Explicit semantic scoped typed-map inputs, preserving complete v0.10 resource semantics.
 pub const MISSION_PLAN_SCHEMA_V0_11: &str = "roboguide.mission-plan/v0.11";
 
+/// MissionPlan contract supporting State-backed observation bindings in Group shared views.
+pub const MISSION_PLAN_SCHEMA_V0_12: &str = "roboguide.mission-plan/v0.12";
+
 /// Version identifier implemented by the first heterogeneous Node Contract.
 pub const NODE_CONTRACT_VERSION_V0_1: &str = "roboguide.node.v0.1";
 

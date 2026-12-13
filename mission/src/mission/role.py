@@ -8,12 +8,12 @@ from enum import StrEnum
 
 from mission.contract_values import (
     CAPABILITIES,
-    MISSION_PLAN_ACTOR_VERSION,
-    MISSION_PLAN_CAPACITY_VERSION,
-    MISSION_PLAN_MEMORY_VERSION,
+    MISSION_PLAN_ACTOR_VERSIONS,
+    MISSION_PLAN_CAPACITY_VERSIONS,
+    MISSION_PLAN_MEMORY_VERSIONS,
     MISSION_PLAN_SATISFACTION_VERSION,
     MISSION_PLAN_SCHEDULING_VERSION,
-    MISSION_PLAN_SCOPED_MEMORY_VERSION,
+    MISSION_PLAN_SCOPED_MEMORY_VERSIONS,
     MISSION_PLAN_VERSION,
     RESOURCE_KINDS,
     U32_MAX,
@@ -286,7 +286,7 @@ class ResourceRequirement:
             item,
             {"kind", "units"},
             {"allocation_mode", "resource_class"}
-            if version in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_SCOPED_MEMORY_VERSION}
+            if version in MISSION_PLAN_CAPACITY_VERSIONS
             else set(),
             path,
         )
@@ -308,7 +308,7 @@ class ResourceRequirement:
         """Serialize exact semantic units, refusing lossy output through an older contract."""
         result: JSONObject = {"kind": self.kind, "units": self.units}
         if self.allocation_mode == "divisible":
-            if version not in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_SCOPED_MEMORY_VERSION}:
+            if version not in MISSION_PLAN_CAPACITY_VERSIONS:
                 raise MissionPlanError("divisible allocation requires exact MissionPlan v0.10")
             result.update(
                 {"allocation_mode": self.allocation_mode, "resource_class": self.resource_class}
@@ -334,13 +334,7 @@ class RoleRequirement:
     def from_json(cls, value: JSONValue, path: str, version: str) -> RoleRequirement:
         """Parse and validate one role requirement from contract JSON."""
         item = _object(value, path)
-        if version in {
-            MISSION_PLAN_ACTOR_VERSION,
-            MISSION_PLAN_VERSION,
-            MISSION_PLAN_MEMORY_VERSION,
-            MISSION_PLAN_CAPACITY_VERSION,
-            MISSION_PLAN_SCOPED_MEMORY_VERSION,
-        }:
+        if version in MISSION_PLAN_ACTOR_VERSIONS:
             _exact_keys(
                 item,
                 {"id", "requirements", "execution_intent", "context_role", "resource_scope"},
@@ -350,14 +344,7 @@ class RoleRequirement:
             _bounded_keys(
                 requirements,
                 {"capabilities", "resources"},
-                {"memories"}
-                if version
-                in {
-                    MISSION_PLAN_MEMORY_VERSION,
-                    MISSION_PLAN_CAPACITY_VERSION,
-                    MISSION_PLAN_SCOPED_MEMORY_VERSION,
-                }
-                else set(),
+                {"memories"} if version in MISSION_PLAN_MEMORY_VERSIONS else set(),
                 f"{path}.requirements",
             )
             memory_values = _array(
@@ -481,13 +468,7 @@ class RoleRequirement:
 
     def to_json(self, version: str) -> JSONObject:
         """Serialize the role requirement without provider-specific values."""
-        if version in {
-            MISSION_PLAN_ACTOR_VERSION,
-            MISSION_PLAN_VERSION,
-            MISSION_PLAN_MEMORY_VERSION,
-            MISSION_PLAN_CAPACITY_VERSION,
-            MISSION_PLAN_SCOPED_MEMORY_VERSION,
-        }:
+        if version in MISSION_PLAN_ACTOR_VERSIONS:
             if self.context_role is None:
                 raise MissionPlanError("normalized Role requires a ContextRole reference")
             result: JSONObject = {
@@ -500,17 +481,13 @@ class RoleRequirement:
                 "execution_intent": self.execution.to_json(),
                 "resource_scope": self.resource_scope,
             }
-            if version in {
-                MISSION_PLAN_MEMORY_VERSION,
-                MISSION_PLAN_CAPACITY_VERSION,
-                MISSION_PLAN_SCOPED_MEMORY_VERSION,
-            }:
+            if version in MISSION_PLAN_MEMORY_VERSIONS:
                 requirements = _object(result["requirements"], "requirements")
-                if version != MISSION_PLAN_SCOPED_MEMORY_VERSION and any(
+                if version not in MISSION_PLAN_SCOPED_MEMORY_VERSIONS and any(
                     memory.source_contract is not None for memory in self.memories
                 ):
                     raise MissionPlanError(
-                        "scoped typed-map source requires exact MissionPlan v0.11"
+                        "scoped typed-map source requires MissionPlan v0.11 or later"
                     )
                 requirements["memories"] = [memory.to_json() for memory in self.memories]
             elif self.memories:

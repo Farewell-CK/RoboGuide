@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from mission.contract_values import (
     MAP_ID_PATTERN,
-    MISSION_PLAN_SCOPED_MEMORY_VERSION,
+    MISSION_PLAN_SCOPED_MEMORY_VERSIONS,
     MISSION_PLAN_VERSION,
     JSONObject,
     JSONValue,
@@ -38,7 +38,7 @@ class MemoryRequirement:
         _bounded_keys(
             item,
             {"selector", "kind", "payload_schema", "media_type"},
-            {"source_contract"} if version == MISSION_PLAN_SCOPED_MEMORY_VERSION else set(),
+            {"source_contract"} if version in MISSION_PLAN_SCOPED_MEMORY_VERSIONS else set(),
             path,
         )
         source_contract = item.get("source_contract")
