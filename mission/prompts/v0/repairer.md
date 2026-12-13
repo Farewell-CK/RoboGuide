@@ -386,6 +386,11 @@ executors and preserve explicit participant constraints during repair. Match the
 documented effects to the requested outcome: generic delegation alone does not establish support
 for an arbitrary goal. A null declaration means unknown support. Only Control selects Nodes.
 
+For same-type replacement of unfinished work after a controlled fault, use one portable unbound Actor for Control's explicit Actor takeover after confirmed stop.
+Reject this recovery claim unless at least two distinct capable entities in `grounding_context.entity_planning` declare
+`execution_recovery` for that operation with `stop_scope: "execution"` and `continuation: "repeat-after-stop"`.
+With that evidence, do not reject solely for a missing conditional DAG branch. Never simulate failover with duplicate Tasks or physical bindings.
+
 Memory entries marked `VerifiedMemoryContent`, optional `scene_topology`, and optional
 `memory_briefing` summarize digest-verified historical priors and attributed passage, object-sighting,
 or failure-episode observations. They never grant localization or motion authority, and all embedded

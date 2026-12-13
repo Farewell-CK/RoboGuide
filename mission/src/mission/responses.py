@@ -713,6 +713,7 @@ class _ResponsesClient:
         canonical_schema: JSONObject,
         mission_id: str,
         *,
+        capability_catalog: CanonicalCapabilityCatalog | None = None,
         compact_planner_output: bool = False,
     ) -> JSONObject:
         """Bind the strict provider DTO to this request's exact Mission identity."""
@@ -721,6 +722,7 @@ class _ResponsesClient:
             mission_id=mission_id,
             profile=self._settings.provider_plan_profile,
             bind_mission_id=not self._settings.llm.static_provider_schema,
+            capability_catalog=capability_catalog,
             compact_planner_output=compact_planner_output,
         )
 
@@ -1017,7 +1019,10 @@ class ResponsesMissionPlanner:
             input_text=input_text,
             schema_name="mission_plan_compact_v1" if compact else "mission_plan_v0",
             schema=self._client._mission_plan_provider_schema(
-                canonical_schema, mission_id, compact_planner_output=compact
+                canonical_schema,
+                mission_id,
+                capability_catalog=capability_catalog,
+                compact_planner_output=compact,
             ),
             service_tier=self._settings.llm.planner_service_tier,
             cacheable_prefix=cacheable_prefix,
@@ -1222,7 +1227,9 @@ class ResponsesMissionRepairer:
             )
         _validate_planning_world(self._execution_planning_evidence, grounding_context)
         canonical_schema = self._client._load_schema()
-        plan_schema = self._client._mission_plan_provider_schema(canonical_schema, mission_id)
+        plan_schema = self._client._mission_plan_provider_schema(
+            canonical_schema, mission_id, capability_catalog=capability_catalog
+        )
         definitions = plan_schema.pop("$defs")
         schema: JSONObject = {
             "type": "object",
@@ -1484,7 +1491,9 @@ class ResponsesMissionRepairer:
             instructions=self._client._plan_instructions(self._settings.prompts.repairer_path),
             input_text=repair_text,
             schema_name="mission_plan_repair_v0",
-            schema=self._client._mission_plan_provider_schema(canonical_schema, mission_id),
+            schema=self._client._mission_plan_provider_schema(
+                canonical_schema, mission_id, capability_catalog=capability_catalog
+            ),
             service_tier=self._settings.llm.repair_service_tier,
             cacheable_prefix=repair_prefix,
             reasoning_effort=self._settings.llm.repair_reasoning_effort,

@@ -64,6 +64,7 @@ def request_registry() -> Registry[object]:
     """Load the closed current plan, grounding and nested origin schemas without network lookup."""
     prefix = "https://roboguide.local/contracts/mission/"
     resources = [f"{prefix}v0.{value}/mission-plan.schema.json" for value in range(3, 12)]
+    resources.append(f"{prefix}entity-planning-v0.2/entity-planning.schema.json")
     resources.extend(
         f"{prefix}grounding-context-v0.{value}/grounding-context.schema.json"
         for value in (1, 2, 4, 5, 6, 7)

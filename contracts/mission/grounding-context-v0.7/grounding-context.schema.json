@@ -93,7 +93,7 @@
       ]
     },
     "entity_planning": {
-      "oneOf": [
+      "anyOf": [
         {
           "type": "object",
           "additionalProperties": false,
@@ -156,6 +156,9 @@
         },
         {
           "type": "null"
+        },
+        {
+          "$ref": "../entity-planning-v0.2/entity-planning.schema.json"
         }
       ]
     },

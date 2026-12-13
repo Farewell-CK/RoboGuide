@@ -2051,7 +2051,7 @@ where
                 .map_err(|_| "controller lock is poisoned")?;
             match tenant.as_deref() {
                 Some(tenant) if principal.mtls && principal.tenants.is_some() => {
-                    super::view::planning_entities(&controller, tenant)
+                    super::view::planning_entities(&controller, tenant, query)
                 }
                 _ => (
                     "403 Forbidden",

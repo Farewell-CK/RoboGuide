@@ -218,7 +218,7 @@ pub(crate) fn recovery_driver_node(node_id: &str, resource_id: &str) -> domain::
 }
 
 /// Declares fake deployment implementation support independently from the plan and operation.
-fn recovery_driver_node_with_support(
+pub(crate) fn recovery_driver_node_with_support(
     node_id: &str,
     resource_id: &str,
     support: Option<(&str, &str)>,
