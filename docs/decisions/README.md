@@ -270,3 +270,4 @@ Original records retain their status, date and language. / 原件保留原状态
 | [0266-memory-v1-admission-and-service-lifecycle](0266-memory-v1-admission-and-service-lifecycle.md) | ADR-0266 Memory V1 passage admission and service lifecycle |
 | [0267-capability-catalog-state-exports](0267-capability-catalog-state-exports.md) | ADR-0267 Capability Catalog State exports |
 | [0268-observation-shared-view](0268-observation-shared-view.md) | ADR-0268 MissionPlan v0.12 observation bindings in Group shared views |
+| [0269-capability-catalog-peer-channels](0269-capability-catalog-peer-channels.md) | ADR-0269 Capability Catalog peer channels |

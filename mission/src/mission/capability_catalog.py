@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -19,7 +20,9 @@ from mission.models import (
     TaskSatisfactionBasis,
 )
 
+CAPABILITY_CATALOG_V05_SCHEMA = "roboguide.capability-catalog/v0.5"
 CAPABILITY_CATALOG_V04_SCHEMA = "roboguide.capability-catalog/v0.4"
+_STATE_EXPORT_SCHEMAS = frozenset({CAPABILITY_CATALOG_V04_SCHEMA, CAPABILITY_CATALOG_V05_SCHEMA})
 CAPABILITY_CATALOG_SCHEMA = "roboguide.capability-catalog/v0.3"
 _PREVIOUS_CAPABILITY_CATALOG_SCHEMA = "roboguide.capability-catalog/v0.2"
 _LEGACY_CAPABILITY_CATALOG_SCHEMA = "roboguide.capability-catalog/v0.1"
@@ -381,6 +384,48 @@ def _state_exports(value: JSONValue) -> tuple[CanonicalStateExportDefinition, ..
 
 
 @dataclass(frozen=True, slots=True)
+class CanonicalPeerChannelDefinition:
+    """Declare one direct peer channel contract independently of its transport."""
+
+    profile_id: str
+    message_schema: str
+    description: str
+
+    @classmethod
+    def from_json(cls, value: JSONValue, path: str) -> CanonicalPeerChannelDefinition:
+        """Parse a closed declaration preserving the exact MissionPlan peer identity."""
+        item = _object(value, path)
+        _exact_keys(item, {"profile_id", "message_schema", "description"}, path)
+        profile_id = _text(item["profile_id"], f"{path}.profile_id")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", profile_id):
+            raise CapabilityCatalogError(f"{path}.profile_id must be a MissionPlan identifier")
+        return cls(
+            profile_id=profile_id,
+            message_schema=_text(item["message_schema"], f"{path}.message_schema"),
+            description=_text(item["description"], f"{path}.description"),
+        )
+
+    def to_json(self) -> JSONObject:
+        """Expose the declared profile and message schema to all planning stages."""
+        return {
+            "profile_id": self.profile_id,
+            "message_schema": self.message_schema,
+            "description": self.description,
+        }
+
+
+def _peer_channels(value: JSONValue) -> tuple[CanonicalPeerChannelDefinition, ...]:
+    """Order peer channels deterministically and require one schema per profile."""
+    declarations = [
+        CanonicalPeerChannelDefinition.from_json(item, f"peer_channels[{index}]")
+        for index, item in enumerate(_array(value, "peer_channels"))
+    ]
+    if len({item.profile_id for item in declarations}) != len(declarations):
+        raise CapabilityCatalogError("peer_channels contains duplicate profile_id")
+    return tuple(sorted(declarations, key=lambda item: (item.profile_id, item.message_schema)))
+
+
+@dataclass(frozen=True, slots=True)
 class CanonicalCapabilityCatalog:
     """Hold the stable Mission semantic vocabulary independently of live providers."""
 
@@ -388,6 +433,7 @@ class CanonicalCapabilityCatalog:
     capabilities: tuple[CanonicalCapabilityDefinition, ...]
     contracts: tuple[CanonicalCapabilityContract, ...]
     state_exports: tuple[CanonicalStateExportDefinition, ...] = ()
+    peer_channels: tuple[CanonicalPeerChannelDefinition, ...] = ()
 
     @classmethod
     def load(cls, path: Path) -> CanonicalCapabilityCatalog:
@@ -406,13 +452,15 @@ class CanonicalCapabilityCatalog:
         item = _object(value, "capability_catalog")
         schema_version = _text(item.get("schema_version"), "capability_catalog.schema_version")
         if schema_version in {
-            CAPABILITY_CATALOG_V04_SCHEMA,
+            *_STATE_EXPORT_SCHEMAS,
             CAPABILITY_CATALOG_SCHEMA,
             _PREVIOUS_CAPABILITY_CATALOG_SCHEMA,
         }:
             keys = {"schema_version", "capabilities", "operations"}
-            if schema_version == CAPABILITY_CATALOG_V04_SCHEMA:
+            if schema_version in _STATE_EXPORT_SCHEMAS:
                 keys.add("state_exports")
+            if schema_version == CAPABILITY_CATALOG_V05_SCHEMA:
+                keys.add("peer_channels")
             _exact_keys(item, keys, "capability_catalog")
             operation_field = "operations"
         elif schema_version == _LEGACY_CAPABILITY_CATALOG_SCHEMA:
@@ -478,7 +526,10 @@ class CanonicalCapabilityCatalog:
             capabilities=capabilities,
             contracts=contracts,
             state_exports=_state_exports(item["state_exports"])
-            if schema_version == CAPABILITY_CATALOG_V04_SCHEMA
+            if schema_version in _STATE_EXPORT_SCHEMAS
+            else (),
+            peer_channels=_peer_channels(item["peer_channels"])
+            if schema_version == CAPABILITY_CATALOG_V05_SCHEMA
             else (),
         )
 
@@ -497,9 +548,11 @@ class CanonicalCapabilityCatalog:
         definition.validate_intent(intent, path)
 
     def validate_plan(self, plan: MissionPlan) -> None:
-        """Validate every Role requirement and intent without consulting live providers."""
-        if self.schema_version == CAPABILITY_CATALOG_V04_SCHEMA:
+        """Validate Context contracts and Role requirements without consulting live providers."""
+        if self.schema_version in _STATE_EXPORT_SCHEMAS:
             self._validate_state_exports(plan)
+        if self.schema_version == CAPABILITY_CATALOG_V05_SCHEMA:
+            self._validate_peer_channels(plan)
         for task_index, task in enumerate(plan.tasks):
             for role_index, role in enumerate(task.roles):
                 role_capabilities = {_contract_id(item.contract) for item in role.capabilities}
@@ -577,6 +630,21 @@ class CanonicalCapabilityCatalog:
                         f"(field, state_export_id, payload_schema): {sorted(declared)!r}"
                     )
 
+    def _validate_peer_channels(self, plan: MissionPlan) -> None:
+        """Require every peer channel to match one complete declared pair."""
+        declared = {(item.profile_id, item.message_schema) for item in self.peer_channels}
+        for index, context in enumerate(plan.contexts):
+            channel = context.peer_channel
+            if channel is None:
+                continue
+            selected = (channel.profile_id, channel.message_schema)
+            if selected not in declared:
+                raise CapabilityCatalogError(
+                    f"contexts[{index}].peer_channel {selected!r} "
+                    "must match capability_catalog.peer_channels "
+                    f"(profile_id, message_schema): {sorted(declared)!r}"
+                )
+
     def contract_ids(self) -> tuple[str, ...]:
         """Return stable canonical identities for diagnostics and deterministic tests."""
         return tuple(_contract_id(definition.contract) for definition in self.contracts)
@@ -589,6 +657,8 @@ class CanonicalCapabilityCatalog:
         else:
             result["capabilities"] = [definition.to_json() for definition in self.capabilities]
             result["operations"] = [definition.to_json() for definition in self.contracts]
-        if self.schema_version == CAPABILITY_CATALOG_V04_SCHEMA or self.state_exports:
+        if self.schema_version in _STATE_EXPORT_SCHEMAS or self.state_exports:
             result["state_exports"] = [item.to_json() for item in self.state_exports]
+        if self.schema_version == CAPABILITY_CATALOG_V05_SCHEMA or self.peer_channels:
+            result["peer_channels"] = [item.to_json() for item in self.peer_channels]
         return result

@@ -12,6 +12,7 @@ import pytest
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from mission.capability_catalog import (
     CAPABILITY_CATALOG_V04_SCHEMA,
+    CAPABILITY_CATALOG_V05_SCHEMA,
     CanonicalCapabilityCatalog,
     CapabilityCatalogError,
 )
@@ -211,8 +212,10 @@ def _guidance(instructions: str) -> str:
     )
 
 
-@pytest.mark.parametrize("with_exports", [False, True])
-def test_all_deliberation_paths_receive_the_same_coordination_contract(with_exports: bool) -> None:
+@pytest.mark.parametrize(
+    "version", [None, CAPABILITY_CATALOG_V04_SCHEMA, CAPABILITY_CATALOG_V05_SCHEMA]
+)
+def test_all_deliberation_paths_receive_the_same_coordination_contract(version: str | None) -> None:
     """All four adapter paths deliver identical semantics without claiming model adherence."""
     raw = _coordination_plan()
     transport = FakeTransport(
@@ -227,21 +230,28 @@ def test_all_deliberation_paths_receive_the_same_coordination_contract(with_expo
     planner = ResponsesMissionPlanner(settings, {"OPENAI_API_KEY": "test-only-key"}, transport)
     repairer = ResponsesMissionRepairer(settings, {"OPENAI_API_KEY": "test-only-key"}, transport)
     intent, catalog, grounding = _intent(raw), _current_catalog(), _grounding()
-    if with_exports:
-        catalog = CanonicalCapabilityCatalog.from_json(
-            dict(
-                catalog.to_json(),
-                schema_version=CAPABILITY_CATALOG_V04_SCHEMA,
-                state_exports=[
-                    {
-                        "field": "pose",
-                        "state_export_id": "observer-pose",
-                        "payload_schema": "pose/v1",
-                        "description": "Observer pose",
-                    }
-                ],
-            )
+    if version:
+        declarations = catalog.to_json()
+        declarations.update(
+            schema_version=version,
+            state_exports=[
+                {
+                    "field": "pose",
+                    "state_export_id": "observer-pose",
+                    "payload_schema": "pose/v1",
+                    "description": "Observer pose",
+                }
+            ],
         )
+        if version == CAPABILITY_CATALOG_V05_SCHEMA:
+            declarations["peer_channels"] = [
+                {
+                    "profile_id": "observer-peer",
+                    "message_schema": "observer/v1",
+                    "description": "Observer status",
+                }
+            ]
+        catalog = CanonicalCapabilityCatalog.from_json(declarations)
     plan = planner.plan("mission-inspection", intent, catalog, grounding)
     previous = _provider_plan(raw)
     _context(previous).pop("shared_view")
