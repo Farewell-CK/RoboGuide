@@ -444,12 +444,44 @@ pub(crate) fn state_record_matches(
         .is_none_or(|include| *include != "false" || record["stale"].as_bool() != Some(true))
 }
 
-/// Projects only declared operation and capability facts from one tenant-scoped routing snapshot.
+/// Projects only the public stop and continuation fields for operations with an exact owner.
+fn planning_recovery(
+    registration: &domain::NodeRegistration,
+) -> BTreeMap<String, serde_json::Value> {
+    registration
+        .operation_support()
+        .iter()
+        .filter_map(|declaration| {
+            let operation = declaration.operation();
+            let support = registration.execution_recovery_support(operation)?.support;
+            Some((
+                operation.to_string(),
+                serde_json::json!({
+                    "stop_scope": support.stop_scope,
+                    "continuation": support.continuation,
+                }),
+            ))
+        })
+        .collect()
+}
+
+/// Projects registered planning declarations from one tenant-scoped routing snapshot.
 pub(super) fn planning_entities(
     controller: &ControllerState,
     tenant: &str,
+    query: &str,
 ) -> (&'static str, serde_json::Value) {
     use ports::SharedNodeStateReader;
+    let (schema, include_recovery) = match query {
+        "" | "version=v0.1" => ("roboguide.entity-planning/v0.1", false),
+        "version=v0.2" => ("roboguide.entity-planning/v0.2", true),
+        _ => {
+            return (
+                "400 Bad Request",
+                serde_json::json!({"error":"unsupported entity planning query"}),
+            );
+        }
+    };
     let control = controller.bridge.control();
     let (Some(routes), Some(owners)) = (
         control.physical_entity_registry(),
@@ -507,12 +539,17 @@ pub(super) fn planning_entities(
                         (contract.to_string(), attributes)
                     })
                     .collect();
-                Some(serde_json::json!({"operations":operations,"capabilities":capabilities}))
+                let mut row =
+                    serde_json::json!({"operations":operations,"capabilities":capabilities});
+                if include_recovery {
+                    row["execution_recovery"] = serde_json::json!(planning_recovery(registration));
+                }
+                Some(row)
             });
         entities.insert(entry.entity_id().as_str(), declaration);
     }
     (
         "200 OK",
-        serde_json::json!({"schema_version":"roboguide.entity-planning/v0.1","routing_revision":routes.revision(),"entities":entities}),
+        serde_json::json!({"schema_version":schema,"routing_revision":routes.revision(),"entities":entities}),
     )
 }
