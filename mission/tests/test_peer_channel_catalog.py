@@ -193,9 +193,9 @@ def test_provider_preserves_exact_peer_pairs(count: int | None) -> None:
     validator = Draft202012Validator(projected)
     contexts = cast(JSONObject, cast(JSONObject, projected["properties"])["contexts"])
     branches = cast(list[JSONObject], cast(JSONObject, contexts["items"])["anyOf"])
-    assert len(branches) == (2 if count == 0 else 3)
+    assert len(branches) == (3 if count == 0 else 4)
     if count is None:
-        assert cast(JSONObject, branches[2]["properties"])["peer_channel"] == {
+        assert cast(JSONObject, branches[-1]["properties"])["peer_channel"] == {
             "$ref": "#/$defs/peer_channel"
         }
 

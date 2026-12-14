@@ -606,11 +606,17 @@ def test_context_variants_have_distinct_leading_keys() -> None:
     schema = build_mission_plan_provider_schema(_canonical_schema(), mission_id="test")
     contexts = cast(JSONObject, cast(JSONObject, schema["properties"])["contexts"])
     items = cast(JSONObject, contexts["items"])
-    plain, concurrent, tight = cast(list[JSONObject], items["anyOf"])
+    plain, handoff, concurrent, tight = cast(list[JSONObject], items["anyOf"])
     assert plain == {"$ref": "#/$defs/context"}
     context = cast(JSONObject, cast(JSONObject, schema["$defs"])["context"])
-    first = [next(iter(cast(JSONObject, b["properties"]))) for b in (context, concurrent, tight)]
-    assert len(set(first)) == 3
+    branches = (context, handoff, concurrent, tight)
+    fields = [cast(JSONObject, branch["properties"]) for branch in branches]
+    assert len({next(iter(properties)) for properties in fields}) == 4
+    assert fields[1]["coupling_mode"] == {"enum": ["sequential-handoff"]}
+    assert fields[1]["shared_view"] == {
+        "anyOf": [{"$ref": "#/$defs/shared_view"}, {"type": "null"}]
+    }
+    assert fields[1]["peer_channel"] == {"type": "null"}
     assert cast(JSONObject, tight["properties"])["peer_channel"] == {"$ref": "#/$defs/peer_channel"}
 
 

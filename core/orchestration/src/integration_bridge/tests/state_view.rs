@@ -84,14 +84,165 @@ fn view_fixture() -> domain::MissionPlan {
     crate::decode_mission_plan(&document.to_string()).expect("v0.4 plan validates")
 }
 
-/// Drives registration, binding and State ingress for each selected field.
-fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
-    let context_id = plan.contexts()[0].context_id().clone();
-    let task = &plan.task_graph().tasks()[0];
-    let requirement = task.requirement();
-    let role_id = requirement.roles()[0].role_id().clone();
-    let group_id = domain::ExecutionGroupId::new("group-view").expect("group id is valid");
-    let correlation = CorrelationId::new("group-view-test").expect("correlation is valid");
+/// Only satisfaction unlocks the dependent Task. Its Context can still read the
+/// predecessor's original State after both Mission and bridge checkpoint recovery.
+#[test]
+fn sequential_handoff_preserves_predecessor_view_for_ready_successor() {
+    use domain::GroupViewField::{Observation, Pose, Velocity};
+
+    let mut doc = observation_document();
+    let context = &mut doc["contexts"][0];
+    context["coupling_mode"] = "sequential-handoff".into();
+    context["relations"] = serde_json::json!([]);
+    context["shared_view"] = serde_json::json!({
+        "include_freshness": true,
+        "bindings": [
+            {"context_role_id":"safety", "field":"pose",
+             "state_export_id":"safety-pose", "payload_schema":"roboguide.pose/v1"},
+            {"context_role_id":"safety", "field":"velocity",
+             "state_export_id":"safety-velocity", "payload_schema":"roboguide.velocity/v1"},
+            {"context_role_id":"safety", "field":"observation",
+             "state_export_id":"safety-observation", "payload_schema":"roboguide.observation/v1"}
+        ]
+    });
+    // Group views select current assignments. Task-scoped assignments are released
+    // at satisfaction, so the producer must remain bound to this Context.
+    doc["tasks"][0]["roles"][0]["resource_scope"] = "context".into();
+    doc["tasks"][1]["depends_on"] = serde_json::json!(["observe-safety"]);
+    let plan = crate::decode_mission_plan(&doc.to_string()).unwrap();
+    let mission = plan.goal().mission_id();
+    let group = domain::ExecutionGroupId::new("handoff").unwrap();
+    let correlation = CorrelationId::new("handoff-test").unwrap();
+    let context = plan.contexts()[0].context_id();
+    let predecessor = plan.task_graph().tasks()[0].requirement().task_ref();
+    let successor = plan.task_graph().tasks()[1].requirement().task_ref();
+    let (mut missions, mut bridge) = bind_view_source(&plan, &group, &correlation);
+    bridge
+        .register_execution_relations(&plan, &group, TimestampMs::new(4), &correlation)
+        .unwrap();
+    assert_eq!(
+        bridge.coordination_readiness(&group, context),
+        Some(runtime::CoordinationReadiness::Ready)
+    );
+    bridge
+        .control
+        .activate_task_execution(
+            &group,
+            predecessor,
+            TimestampMs::new(5),
+            &correlation,
+            &mut bridge.events,
+        )
+        .unwrap();
+    publish_view_state(&mut bridge, &correlation);
+    missions
+        .record_task_execution_completed(
+            mission,
+            predecessor,
+            &mut bridge.control,
+            TimestampMs::new(11),
+            &correlation,
+            &mut bridge.events,
+        )
+        .unwrap();
+    assert!(missions.ready_tasks(mission, &bridge.control).is_empty());
+    missions
+        .satisfy_task_from_execution_report(
+            mission,
+            predecessor,
+            &mut bridge.control,
+            TimestampMs::new(12),
+            &correlation,
+            &mut bridge.events,
+        )
+        .unwrap();
+    assert_eq!(
+        missions.ready_tasks(mission, &bridge.control),
+        std::slice::from_ref(successor)
+    );
+
+    let before = bridge
+        .group_shared_view(&plan, &group, context, TimestampMs::new(13))
+        .unwrap();
+    let restored = IntegrationRuntimeBridge::restore_from_checkpoint(
+        &bridge.checkpoint_json().unwrap(),
+        InMemoryEventLog::new(),
+        GrpcNodeRouter::default(),
+        TimestampMs::new(20),
+    )
+    .unwrap();
+    let missions =
+        crate::MissionOrchestrator::restore_json(&missions.checkpoint_json().unwrap()).unwrap();
+    missions
+        .validate_control_authority(&restored.control)
+        .unwrap();
+    let recovered = missions.execution(mission).unwrap().plan();
+    assert_eq!(recovered, &plan);
+    restored
+        .validate_execution_relations(recovered, &group)
+        .unwrap();
+    assert!(restored.relation_snapshots(&group).is_empty());
+    let completed = restored
+        .control
+        .group(&group)
+        .unwrap()
+        .task_execution(predecessor)
+        .unwrap();
+    assert_eq!(
+        completed.lifecycle(),
+        domain::TaskExecutionLifecycle::Completed
+    );
+    let checkpoint = restored.checkpoint_json().unwrap();
+    let snapshot = restored
+        .group_shared_view(recovered, &group, context, TimestampMs::new(50))
+        .unwrap();
+    assert_eq!(snapshot, before);
+    assert_eq!(snapshot.entries().len(), 3);
+    for (field, export, value) in [
+        (Pose, "safety-pose", serde_json::json!({"x":1})),
+        (Velocity, "safety-velocity", serde_json::json!({"vx":2})),
+        (
+            Observation,
+            "safety-observation",
+            serde_json::json!({"clear":true}),
+        ),
+    ] {
+        let entry = snapshot
+            .entries()
+            .iter()
+            .find(|entry| entry.field() == field)
+            .unwrap();
+        assert_eq!(entry.task_ref(), predecessor);
+        assert_eq!(entry.node_id().as_str(), "cane-a");
+        assert_eq!(entry.state_export_id(), Some(export));
+        assert_eq!(entry.record().unwrap().value(), &value);
+        assert_eq!(entry.freshness(), Some(GroupViewFreshness::Fresh));
+    }
+    let expired = restored
+        .group_shared_view(recovered, &group, context, TimestampMs::new(111))
+        .unwrap();
+    assert!(
+        expired
+            .entries()
+            .iter()
+            .all(|entry| entry.freshness() == Some(GroupViewFreshness::Stale))
+    );
+    assert_eq!(restored.checkpoint_json().unwrap(), checkpoint);
+    assert_eq!(
+        missions.ready_tasks(mission, &restored.control),
+        std::slice::from_ref(successor)
+    );
+}
+
+/// Admit the plan and bind its initially ready observer to the registered State source.
+fn bind_view_source(
+    plan: &domain::MissionPlan,
+    group_id: &domain::ExecutionGroupId,
+    correlation: &CorrelationId,
+) -> (
+    crate::MissionOrchestrator,
+    IntegrationRuntimeBridge<InMemoryEventLog>,
+) {
     let mut bridge = IntegrationRuntimeBridge::new(
         ControlPlane::new(),
         InMemorySharedNodeState::new(),
@@ -125,26 +276,33 @@ fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
                     resources: Vec::new(),
                     metadata: Default::default(),
                     node_contract_version: "roboguide.node.v0.3".to_string(),
-                    state_exports: ["safety-pose", "pose-shadow"]
-                        .into_iter()
-                        .map(|export_id| integration::grpc::v0_4::StateExportDescriptor {
+                    state_exports: [
+                        ("safety-pose", "pose"),
+                        ("pose-shadow", "pose"),
+                        ("safety-velocity", "velocity"),
+                        ("safety-observation", "observation"),
+                    ]
+                    .into_iter()
+                    .map(
+                        |(export_id, field)| integration::grpc::v0_4::StateExportDescriptor {
                             export_id: export_id.to_string(),
                             local_system_id: "safety".to_string(),
                             object_class: integration::grpc::v0_4::StateObjectClass::Node as i32,
-                            object_type: "pose".to_string(),
+                            object_type: field.to_string(),
                             object_id: "cane-a".to_string(),
                             semantic: integration::grpc::v0_4::StateSemantic::Reported as i32,
-                            payload_schema: "roboguide.pose/v1".to_string(),
+                            payload_schema: format!("roboguide.{field}/v1"),
                             valid_for_ms: 100,
-                        })
-                        .collect(),
+                        },
+                    )
+                    .collect(),
                     memory_providers: Vec::new(),
                     capability_profiles: Vec::new(),
                     operation_support: Vec::new(),
                 },
             },
             TimestampMs::new(1),
-            &correlation,
+            correlation,
         )
         .expect("node registration is accepted");
     bridge
@@ -165,36 +323,29 @@ fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
                 },
             },
             TimestampMs::new(2),
-            &correlation,
+            correlation,
         )
         .expect("online heartbeat is accepted");
-    bridge
-        .control
-        .create_mission_group(
+    let mut missions = crate::MissionOrchestrator::new();
+    missions
+        .submit(
+            plan.clone(),
             group_id.clone(),
-            plan,
+            &mut bridge.control,
             TimestampMs::new(3),
-            &correlation,
+            correlation,
             &mut bridge.events,
         )
-        .expect("Mission Group is created");
-    bridge
-        .control
-        .ready_task_execution(
-            &group_id,
-            requirement.task_ref(),
-            TimestampMs::new(3),
-            &correlation,
-            &mut bridge.events,
-        )
-        .expect("Task becomes ready");
+        .unwrap();
+    let requirement = plan.task_graph().tasks()[0].requirement();
+    let role_id = requirement.roles()[0].role_id().clone();
     let candidates = bridge
         .control
         .match_capabilities(
             &bridge.state,
             requirement,
             TimestampMs::new(3),
-            &correlation,
+            correlation,
             &mut bridge.events,
         )
         .expect("node matches exact observation contract");
@@ -210,7 +361,7 @@ fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
                 Vec::new(),
             )],
             TimestampMs::new(3),
-            &correlation,
+            correlation,
             &mut bridge.events,
         )
         .expect("zero-resource proposal is valid");
@@ -220,21 +371,73 @@ fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
             &bridge.state,
             &proposal,
             TimestampMs::new(3),
-            &correlation,
+            correlation,
             &mut bridge.events,
         )
         .expect("proposal commits");
     bridge
         .control
         .bind_task_execution_with_requirement(
-            &group_id,
+            group_id,
             &committed,
             requirement,
             TimestampMs::new(3),
-            &correlation,
+            correlation,
             &mut bridge.events,
         )
         .expect("Task binds to the State-producing node");
+
+    (missions, bridge)
+}
+
+/// Publish distinct values and a decoy pose under one original receive clock.
+fn publish_view_state(
+    bridge: &mut IntegrationRuntimeBridge<InMemoryEventLog>,
+    correlation: &CorrelationId,
+) {
+    bridge
+        .consume(
+            GrpcNodeEvent::NodeMessage {
+                node_id: "cane-a".to_string(),
+                session_id: "session-view".to_string(),
+                message: integration::grpc::v0_4::NodeMessage {
+                    message: Some(NodePayload::StateObservationBatch(
+                        integration::grpc::v0_4::StateObservationBatch {
+                            session_id: "session-view".to_string(),
+                            sequence: 2,
+                            observations: [
+                                ("pose-shadow", r#"{"x":999}"#),
+                                ("safety-pose", r#"{"x":1}"#),
+                                ("safety-velocity", r#"{"vx":2}"#),
+                                ("safety-observation", r#"{"clear":true}"#),
+                            ]
+                            .into_iter()
+                            .map(
+                                |(export_id, value)| integration::grpc::v0_4::StateObservation {
+                                    export_id: export_id.to_string(),
+                                    json_value: value.as_bytes().to_vec(),
+                                    ..Default::default()
+                                },
+                            )
+                            .collect(),
+                        },
+                    )),
+                },
+            },
+            TimestampMs::new(10),
+            correlation,
+        )
+        .expect("State evidence is accepted");
+}
+
+/// Drives registration, binding and State ingress for each selected field.
+fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
+    let context_id = plan.contexts()[0].context_id().clone();
+    let task = &plan.task_graph().tasks()[0];
+    let requirement = task.requirement();
+    let group_id = domain::ExecutionGroupId::new("group-view").expect("group id is valid");
+    let correlation = CorrelationId::new("group-view-test").expect("correlation is valid");
+    let (_, mut bridge) = bind_view_source(plan, &group_id, &correlation);
 
     let missing_coordination = bridge.execute_task_bound(
         "execution-without-coordination".to_string(),
@@ -272,43 +475,7 @@ fn check_group_view(plan: &domain::MissionPlan, field: domain::GroupViewField) {
     assert_eq!(unknown.entries()[1].execution_status(), None);
     assert_eq!(unknown.entries()[1].state_export_id(), None);
 
-    bridge
-        .consume(
-            GrpcNodeEvent::NodeMessage {
-                node_id: "cane-a".to_string(),
-                session_id: "session-view".to_string(),
-                message: integration::grpc::v0_4::NodeMessage {
-                    message: Some(NodePayload::StateObservationBatch(
-                        integration::grpc::v0_4::StateObservationBatch {
-                            session_id: "session-view".to_string(),
-                            sequence: 2,
-                            observations: vec![
-                                integration::grpc::v0_4::StateObservation {
-                                    export_id: "pose-shadow".to_string(),
-                                    json_value: br#"{"x":999}"#.to_vec(),
-                                    has_source_observed_at: false,
-                                    source_observed_at_ms: 0,
-                                    has_confidence: false,
-                                    confidence_millionths: 0,
-                                },
-                                integration::grpc::v0_4::StateObservation {
-                                    export_id: "safety-pose".to_string(),
-                                    json_value: br#"{"x":1}"#.to_vec(),
-                                    has_source_observed_at: false,
-                                    source_observed_at_ms: 0,
-                                    has_confidence: false,
-                                    confidence_millionths: 0,
-                                },
-                            ],
-                        },
-                    )),
-                },
-            },
-            TimestampMs::new(10),
-            &correlation,
-        )
-        .expect("State evidence is accepted");
-
+    publish_view_state(&mut bridge, &correlation);
     let fresh = bridge
         .group_shared_view(plan, &group_id, &context_id, TimestampMs::new(50))
         .expect("fresh view is readable");

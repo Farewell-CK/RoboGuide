@@ -46,6 +46,7 @@ from mission.review import MissionPlanReview
 from mission.semantic_evidence import AuthoritativeSemanticEvidence, SemanticExpression
 from test_planners import (
     FakeTransport,
+    _assert_strict_provider_objects,
     _current_catalog,
     _grounding,
     _local_settings,
@@ -435,7 +436,12 @@ def test_provider_requires_cooperative_view_and_executable_relations(version: st
     assert not contexts.is_valid([dict(tight, peer_channel={"profile_id": "observer-peer"})])
     del tight["peer_channel"]
     assert not contexts.is_valid([tight])
-    for mode in ("independent", "sequential-handoff", None):
+    handoff = dict(context, coupling_mode="sequential-handoff", relations=[])
+    contexts.validate([handoff])
+    contexts.validate([dict(handoff, shared_view=None)])
+    assert not contexts.is_valid([dict(handoff, peer_channel=peer)])
+    assert not contexts.is_valid([dict(handoff, shared_view=None, peer_channel=peer)])
+    for mode in ("independent", None):
         plain = dict(context, coupling_mode=mode, shared_view=None, relations=[])
         contexts.validate([plain])
         assert not contexts.is_valid([dict(plain, shared_view=view)])
@@ -1053,6 +1059,21 @@ def test_cooperative_provider_round_trip(version: str, compact: bool, tight: boo
         compact_planner_output=compact,
         capability_catalog=_current_catalog(),
     )
+    dto, objective = _coordination_dto(raw, compact)
+    Draft202012Validator(projected).validate(dto)
+    normalized = normalize_mission_plan_provider_output(
+        dto,
+        schema,
+        profile=HOST_OBJECTIVE_PROFILE,
+        objective=objective,
+        compact_planner_output=compact,
+    )
+    assert normalized == raw
+    assert MissionPlan.from_json(normalized) == MissionPlan.from_json(raw)
+
+
+def _coordination_dto(raw: JSONObject, compact: bool) -> tuple[JSONObject, str]:
+    """Encode a capacity-aware host-objective plan with strict provider null sentinels."""
     dto = _provider_plan(dict(raw, schema_version="roboguide.mission-plan/v0.8"))
     dto.update(schema_version=raw["schema_version"], provider_profile=HOST_OBJECTIVE_PROFILE)
     mission = cast(JSONObject, dto["mission"])
@@ -1075,7 +1096,51 @@ def test_cooperative_provider_round_trip(version: str, compact: bool, tight: boo
         else:
             for role in cast(list[JSONObject], task["roles"]):
                 cast(JSONObject, role["requirements"])["memories"] = None
-    Draft202012Validator(projected).validate(dto)
+    context.setdefault("shared_view", None)
+    return dto, objective
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("freshness", [None, False, True])
+def test_handoff_provider_round_trip(compact: bool, freshness: bool | None) -> None:
+    """Keep an optional catalog-bound predecessor view through both v0.12 writer formats."""
+    raw = _coordination_plan(cooperative=False)
+    raw["schema_version"] = "roboguide.mission-plan/v0.12"
+    watch, infer = cast(list[JSONObject], raw["tasks"])
+    cast(list[JSONObject], watch["roles"])[0]["resource_scope"] = "context"
+    infer["depends_on"] = ["watch"]
+    context = _context(raw)
+    context["coupling_mode"] = "sequential-handoff"
+    exports = [
+        {"field": field, "state_export_id": f"watch-{field}", "payload_schema": f"{field}/v1"}
+        for field in ("pose", "velocity", "observation")
+    ]
+    if freshness is not None:
+        context["shared_view"] = {
+            "bindings": [dict(export, context_role_id="watch") for export in exports],
+            "include_freshness": freshness,
+            "spatial_reference": None,
+        }
+    catalog = CanonicalCapabilityCatalog.from_json(
+        dict(
+            _current_catalog().to_json(),
+            schema_version=CAPABILITY_CATALOG_V04_SCHEMA,
+            state_exports=[dict(export, description="Watch state") for export in exports],
+        )
+    )
+    schema = json.loads(Path("contracts/mission/v0.12/mission-plan.schema.json").read_bytes())
+    projected = build_mission_plan_provider_schema(
+        schema,
+        mission_id="mission-inspection",
+        profile=HOST_OBJECTIVE_PROFILE,
+        compact_planner_output=compact,
+        capability_catalog=catalog,
+    )
+    _assert_strict_provider_objects(projected)
+    Draft202012Validator.check_schema(projected)
+    validator = Draft202012Validator(projected)
+    dto, objective = _coordination_dto(raw, compact)
+    validator.validate(dto)
     normalized = normalize_mission_plan_provider_output(
         dto,
         schema,
@@ -1084,4 +1149,23 @@ def test_cooperative_provider_round_trip(version: str, compact: bool, tight: boo
         compact_planner_output=compact,
     )
     assert normalized == raw
-    assert MissionPlan.from_json(normalized) == MissionPlan.from_json(raw)
+    Draft202012Validator(schema).validate(normalized)
+    plan = MissionPlan.from_json(normalized)
+    plan.validate_implementation_support()
+    catalog.validate_plan(plan)
+
+    view = _context(dto)["shared_view"]
+    if view is None:
+        del _context(dto)["shared_view"]
+        assert not validator.is_valid(dto)
+        return
+    assert isinstance(view, dict)
+    binding = cast(list[JSONObject], view["bindings"])[0]
+    for key in ("field", "state_export_id", "payload_schema"):
+        binding[key] = exports[1][key]
+        assert not validator.is_valid(dto)
+        binding[key] = exports[0][key]
+    view["include_freshness"] = None
+    assert not validator.is_valid(dto)
+    del view["include_freshness"]
+    assert not validator.is_valid(dto)
