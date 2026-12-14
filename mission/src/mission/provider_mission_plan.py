@@ -150,7 +150,15 @@ def _restrict_coordination(
         raise ProviderMissionPlanError("canonical Context schema is unexpected")
     relations = _object(properties.get("relations"), "context.relations")
     cooperative_relations: JSONObject = {**relations, "minItems": 1}
-    # Keep the original id-first reference for non-cooperative Contexts.
+    # Only a handoff may optionally read predecessor State. Keep the canonical
+    # reference so the same Catalog binding restrictions apply to every view.
+    handoff = _strict_branch(
+        context,
+        "shared_view",
+        coupling_mode={"enum": ["sequential-handoff"]},
+        shared_view=_nullable_schema(properties["shared_view"]),
+        peer_channel={"type": "null"},
+    )
     concurrent = _strict_branch(
         context,
         "coupling_mode",
@@ -158,7 +166,7 @@ def _restrict_coordination(
         relations=cooperative_relations,
         peer_channel={"type": "null"},
     )
-    branches = [contexts["items"], concurrent]
+    branches = [contexts["items"], handoff, concurrent]
     # Legacy Catalogs leave the canonical peer reference open. An explicit
     # empty v0.5 array rules out tight cooperation altogether.
     if peer_channels is None or peer_channels:
@@ -177,7 +185,7 @@ def _restrict_coordination(
                 peer_channel=peer,
             )
         )
-    mode["enum"] = ["independent", "sequential-handoff"]
+    mode["enum"] = ["independent"]
     properties["shared_view"] = {"type": "null"}
     properties["peer_channel"] = {"type": "null"}
     contexts["items"] = {"anyOf": branches}
@@ -625,7 +633,7 @@ def _project_strict_provider_schema(value: JSONValue) -> JSONValue:
     return projected
 
 
-def _nullable_schema(value: JSONValue) -> JSONValue:
+def _nullable_schema(value: JSONValue) -> JSONObject:
     """Accept null for one provider-required representation of an optional property."""
     if isinstance(value, dict):
         type_value = value.get("type")
