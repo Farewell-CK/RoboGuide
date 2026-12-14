@@ -13,6 +13,9 @@ import java.util.Map;
 final class MapTransform {
     static final int WIDTH = 80, HEIGHT = 80;
     static final float RESOLUTION = 0.2f;
+    // LocalPlanner treats the origin as the coordinate of sample [0,0].
+    // The phone's (40,40) sample and its on-screen camera must both be (0,0).
+    static final float PHONE_ORIGIN = -(WIDTH / 2) * RESOLUTION;
     private static final int MAPILLARY_ROAD_RGB = 0x804080;
     private static final int MAPILLARY_SIDEWALK_RGB = 0xf423e8;
     private static final float HARD_SEMANTIC_DEGREE = 0.9f;
@@ -63,17 +66,17 @@ final class MapTransform {
     static Grid octree2localprmapSource(Context context, float[] leaves,
                                        float captureX, float captureY, float captureZ,
                                        float projectionX, float projectionY, float projectionYaw,
-                                       boolean preserveMeasuredDisplay) throws Exception {
+                                       boolean phoneCamera) throws Exception {
         return octree2localprmapSource(context, leaves, captureX, captureY, captureZ,
-                projectionX, projectionY, projectionYaw, preserveMeasuredDisplay, false);
+                projectionX, projectionY, projectionYaw, phoneCamera, false);
     }
 
     static Grid octree2localprmapSource(Context context, float[] leaves,
                                        float captureX, float captureY, float captureZ,
                                        float projectionX, float projectionY, float projectionYaw,
-                                       boolean preserveMeasuredDisplay, boolean recordStages) throws Exception {
+                                       boolean phoneCamera, boolean recordStages) throws Exception {
         return sourcePlanningGrid(leaves, captureX, captureY, captureZ, projectionX, projectionY,
-                projectionYaw, loadConfig(context), preserveMeasuredDisplay, recordStages);
+                projectionYaw, loadConfig(context), phoneCamera, recordStages);
     }
 
     static Grid sourcePlanningGrid(float[] leaves,float x,float y,float z,float yaw,
@@ -87,14 +90,14 @@ final class MapTransform {
 
     static Grid sourcePlanningGrid(float[] leaves, float x, float y, float z,
                                    float projectionX, float projectionY, float yaw, Map<Integer,Float> config,
-                                   boolean preserveMeasuredDisplay) {
+                                   boolean phoneCamera) {
         return sourcePlanningGrid(leaves, x, y, z, projectionX, projectionY, yaw, config,
-                preserveMeasuredDisplay, false);
+                phoneCamera, false);
     }
 
     static Grid sourcePlanningGrid(float[] leaves, float x, float y, float z,
                                    float projectionX, float projectionY, float yaw, Map<Integer,Float> config,
-                                   boolean preserveMeasuredDisplay, boolean recordStages) {
+                                   boolean phoneCamera, boolean recordStages) {
         // Upstream planning applies its filters in the world-aligned grid.
         // Rotate that filtered map into this Android planner's ego frame.
         Grid world=octree2localprmapSource(leaves,x,y,z,0,config);
@@ -114,7 +117,8 @@ final class MapTransform {
         int furthestMeasuredRow = -1;
         int centerWorldCell = -1;
         for(int r=0;r<HEIGHT;r++)for(int q=0;q<WIDTH;q++) {
-            double ex=-7.9+(q+.5)*.2,ey=-7.9+(r+.5)*.2;
+            double ex = phoneCamera ? (q - WIDTH / 2) * .2 : -7.9 + (q + .5) * .2;
+            double ey = phoneCamera ? (r - HEIGHT / 2) * .2 : -7.9 + (r + .5) * .2;
             int col=(int)Math.floor((projectionX-x+c*ex-s*ey+7.9)/.2);
             int row=(int)Math.floor((projectionY-y+s*ex+c*ey+7.9)/.2);
             int i = r * WIDTH + q;
@@ -127,7 +131,7 @@ final class MapTransform {
             int j=row*WIDTH+col;ego[i]=planned[row][col];
             if (r == HEIGHT / 2 && q == WIDTH / 2) centerWorldCell = j;
             // Keep sparse measured surfaces visible without changing planning costs.
-            display[i] = preserveMeasuredDisplay && filtered[j] < 0 && world.cost[j] >= 0
+            display[i] = phoneCamera && filtered[j] < 0 && world.cost[j] >= 0
                     ? world.cost[j] : filtered[j];
             heights[i]=world.height[j];if(filtered[j]>=0)known++;
             if (stages != null) {
@@ -151,6 +155,7 @@ final class MapTransform {
             result.centerHeightEdge = edges[centerWorldCell] > 0;
         }
         result.observedForwardMeters = furthestMeasuredRow < 0 ? Float.NaN
+                : phoneCamera ? Math.max(0, furthestMeasuredRow - HEIGHT / 2) * RESOLUTION
                 : Math.max(0f, -7.9f + (furthestMeasuredRow + .5f) * RESOLUTION);
         return result;
     }

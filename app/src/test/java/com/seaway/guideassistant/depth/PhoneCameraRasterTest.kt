@@ -1,9 +1,47 @@
 package com.seaway.guideassistant.depth
 
+import com.elabrador.mobilenavigation.MonocularDepth
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.nio.ByteBuffer
 
 class PhoneCameraRasterTest {
+    @Test
+    fun bulkPlaneReadsPreservePositionAndSampleTheSamePaddedYuvPixels() {
+        val raster = PhoneCameraRaster(8, 6, true, 0f, 0)
+        val x = 173
+        val y = 211
+        val column = raster.sourceCols[y]
+        val row = raster.sourceRows[x]
+        val luma = plane(6, 8, 11, 1, row, column, 100)
+        val blue = plane(3, 4, 10, 2, row / 2, column / 2, 150)
+        val red = plane(3, 4, 9, 2, row / 2, column / 2, 110)
+        val gray = ByteArray(MonocularDepth.WIDTH * MonocularDepth.HEIGHT) { 120.toByte() }
+        val colors = raster.decodeColors(luma, blue, red, gray)
+        val index = y * MonocularDepth.WIDTH + raster.imageLeft + x
+
+        assertEquals(0xff45688e.toInt(), colors[index])
+        assertEquals(100.toByte(), gray[index])
+        assertEquals(120.toByte(), gray[y * MonocularDepth.WIDTH])
+        val lumaOnly = ByteArray(gray.size) { 120.toByte() }
+        raster.decodeGray(luma, lumaOnly)
+        assertArrayEquals(gray, lumaOnly)
+    }
+
+    private fun plane(height: Int, width: Int, rowStride: Int, pixelStride: Int,
+                      row: Int, column: Int, sample: Int): PhoneCameraRaster.Plane {
+        val start = 3
+        val length = (height - 1) * rowStride + (width - 1) * pixelStride + 1
+        val buffer = ByteBuffer.allocateDirect(start + length)
+        buffer.put(start + row * rowStride + column * pixelStride, sample.toByte())
+        buffer.position(start)
+        return PhoneCameraRaster.Plane().also {
+            it.read(buffer, rowStride, pixelStride)
+            assertEquals(start, buffer.position())
+        }
+    }
+
     @Test
     fun cropSelectsBottomOfUprightImageWithEitherSensorOrientation() {
         val clockwise = PhoneCameraRaster(1080, 1080, true, 0.5f, 270)

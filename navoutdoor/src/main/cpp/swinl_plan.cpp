@@ -17,11 +17,43 @@ struct Runner {
     std::string cacheDir;
     RuntimeOptions options{ANEURALNETWORKS_PREFER_FAST_SINGLE_ANSWER, false, true, true, "mtk-mdla_shim", false, false};
     const ANeuralNetworksDevice* device = nullptr;
-    TemplateCache templates{16};
+    TemplateCache templates;
+    static constexpr size_t idleBufferLimit = 96 * 1024 * 1024;
+    bool reuseBuffers;
+    bool auditFrames;
+    std::vector<size_t> additionalTemplates;
+    uint64_t frameNumber = 0;
+    size_t idleBufferBytes = 0;
+    std::unordered_map<size_t, std::vector<SharedBuffer>> idleBuffers;
+
+    void reuseOutput(uint32_t id) {
+        auto& buffer = buffers.at(id);
+        if (!buffer.empty()) return;
+        const auto& desc = bufferDescs[id];
+        auto group = idleBuffers.find(byte_size(desc.type, desc.dims));
+        if (group == idleBuffers.end() || group->second.empty()) return;
+        buffer = std::move(group->second.back());
+        group->second.pop_back();
+        idleBufferBytes -= buffer.size();
+    }
+
+    void releaseIntermediate(uint32_t id) {
+        auto& buffer = buffers[id];
+        if (!reuseBuffers || buffer.empty() || idleBufferBytes + buffer.size() > idleBufferLimit) {
+            buffer.reset();
+            return;
+        }
+        const size_t bytes = buffer.size();
+        idleBuffers[bytes].push_back(std::move(buffer));
+        idleBufferBytes += bytes;
+    }
 
     Runner(const std::string& path, const std::string& cache,
            int preference = ANEURALNETWORKS_PREFER_FAST_SINGLE_ANSWER,
-           bool highPriority = false, bool measureTiming = false, bool burst = true) : cacheDir(cache) {
+           bool highPriority = false, bool measureTiming = false, bool burst = true,
+           bool useBufferPool = false, bool logFrameAudit = false, size_t templateSlots = 16,
+           bool retainLargeModels = false)
+        : cacheDir(cache), templates(templateSlots), reuseBuffers(useBufferPool), auditFrames(logFrameAudit) {
         Reader reader(path);
         if (reader.get<uint32_t>() != 0x4e414c50u) throw std::runtime_error("plan magic");
         uint32_t version = reader.get<uint32_t>();
@@ -58,12 +90,19 @@ struct Runner {
         for (auto id : resultBuffers) lastUse[id] = subgraphs.size();
         for (uint32_t id = 0; id < buffers.size(); id++) if (externalInput[id]) lastUse[id] = subgraphs.size();
 
-        // Same cost policy and 16-slot limit as verified170. Retain selected
-        // templates across frames without retaining all learned models.
+        // Keep the highest-scoring reusable templates across frames.
         keys.resize(subgraphs.size());
+        // The phone's 44-subgraph Swin-S has four large-constant models.
+        // Give these models their own entries without sharing compiled weights.
+        const bool keepLargeModels = retainLargeModels && subgraphs.size() == 44;
+        if (keepLargeModels) templates.capacity = subgraphs.size();
         std::unordered_map<std::string, uint32_t> frequency;
         for (uint32_t s = 0; s < subgraphs.size(); s++) {
             keys[s] = template_key(subgraphs[s]);
+            if (keepLargeModels && keys[s].empty()) {
+                keys[s] = "individual-subgraph-" + std::to_string(s);
+                additionalTemplates.push_back(s);
+            }
             if (!keys[s].empty()) frequency[keys[s]]++;
         }
         std::unordered_map<std::string, uint64_t> score;
@@ -75,7 +114,7 @@ struct Runner {
             return a.first != b.first ? a.first > b.first : a.second < b.second;
         });
         std::unordered_map<std::string, bool> selected;
-        for (size_t i = 0; i < ranked.size() && i < 16; i++) selected[ranked[i].second] = true;
+        for (size_t i = 0; i < ranked.size() && i < templates.capacity; i++) selected[ranked[i].second] = true;
         for (auto& key : keys) if (!key.empty() && !selected.count(key)) key.clear();
         readyPaths.resize(subgraphs.size());
         compiled.assign(subgraphs.size(), false);
@@ -86,11 +125,21 @@ struct Runner {
             for (auto b : signature) { readyPaths[s] += hex[b >> 4]; readyPaths[s] += hex[b & 15]; }
             compiled[s] = static_cast<bool>(std::ifstream(readyPaths[s]));
         }
-        __android_log_print(ANDROID_LOG_INFO, "SwinLPlan", "loaded subgraphs=%zu cache_slots=16 prefetch=true burst=%d measure_timing=%d cpu_fallback=false", subgraphs.size(), options.burst, options.measureTiming);
+        __android_log_print(ANDROID_LOG_INFO, "SwinLPlan", "loaded subgraphs=%zu cache_slots=%zu prefetch=true burst=%d measure_timing=%d cpu_fallback=false", subgraphs.size(), templates.capacity, options.burst, options.measureTiming);
+    }
+
+    bool useSmallerCache() {
+        if (additionalTemplates.empty()) return false;
+        templates.clear();
+        templates.capacity = 24;
+        for (size_t index : additionalTemplates) keys[index].clear();
+        additionalTemplates.clear();
+        return true;
     }
 
     double run(const DirectBuffer& input, const DirectBuffer& mask, const DirectBuffer& confidence, int64_t timing[5]) {
         auto start = std::chrono::steady_clock::now();
+        const bool logFrame = auditFrames && frameNumber < 2;
         size_t inputBytes = byte_size(bufferDescs[0].type, bufferDescs[0].dims);
         if (!input.address || input.capacity != inputBytes) throw std::runtime_error("input direct buffer size");
         buffers[0].resize(inputBytes);
@@ -100,6 +149,10 @@ struct Runner {
         struct Prepared { uint32_t sub; std::unique_ptr<ModelHolder> holder; SubgraphResult result; };
         std::future<Prepared> pending;
         for (uint32_t s = 0; s < subgraphs.size(); s++) {
+            if (reuseBuffers) {
+                for (uint32_t output : subgraphs[s].outputs)
+                    reuseOutput(subgraphs[s].values[output].binding);
+            }
             bool wasCompiled = compiled[s];
             if (!wasCompiled) { templates.clear(); coldCompiles++; }
             auto* resident = wasCompiled ? templates.slot(keys[s]) : nullptr;
@@ -142,7 +195,13 @@ struct Runner {
             compileMs += result.compileMs;
             computeMs += result.computeMs;
             for (uint32_t id = 0; id < buffers.size(); id++)
-                if (!externalInput[id] && lastUse[id] == s) buffers[id].reset();
+                if (!externalInput[id] && lastUse[id] == s) releaseIntermediate(id);
+            if (logFrame) {
+                __android_log_print(ANDROID_LOG_INFO, "SwinAudit",
+                        "PHONE_MDLA_EXEC frame=%llu sub=%u/%zu ops=%u compute_ms=%.3f io_ms=%.3f cache_reused=%d",
+                        static_cast<unsigned long long>(frameNumber), s + 1, subgraphs.size(),
+                        result.accepted, result.computeMs, result.ioMs, result.reused);
+            }
             if (!wasCompiled || s % 20 == 0)
                 __android_log_print(ANDROID_LOG_INFO, "SwinLPlan", "sub=%u/%zu compile_ms=%.1f compute_ms=%.1f", s + 1, subgraphs.size(), result.compileMs, result.computeMs);
         }
@@ -155,6 +214,7 @@ struct Runner {
         double total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         timing[0] = compileMs * 1000000; timing[1] = computeMs * 1000000; timing[2] = total * 1000000;
         timing[3] = cacheHits; timing[4] = coldCompiles;
+        frameNumber++;
         __android_log_print(ANDROID_LOG_INFO, "SwinLPlan", "complete ms=%.3f cache_hits=%u cold_compiles=%u cpu_fallback=false", total, cacheHits, coldCompiles);
         return total;
     }
@@ -175,12 +235,33 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_elabrador_mobilenavigation_NativeSwi
     try { return reinterpret_cast<jlong>(new Runner(utf8(env, plan), utf8(env, cache), preference, highPriority, measureTiming, burst)); }
     catch (const std::exception& e) { __android_log_print(ANDROID_LOG_ERROR, "SwinLPlan", "tuned create failed: %s", e.what()); return 0; }
 }
+extern "C" JNIEXPORT jlong JNICALL Java_com_elabrador_mobilenavigation_NativeSwinlPlan_nativeCreatePhoneSwinS(JNIEnv* env, jclass, jstring plan, jstring cache, jboolean reuse) {
+    try {
+        return reinterpret_cast<jlong>(new Runner(utf8(env, plan), utf8(env, cache),
+                ANEURALNETWORKS_PREFER_FAST_SINGLE_ANSWER, false, false, false, reuse, true, reuse ? 24 : 16, reuse));
+    } catch (const std::exception& error) {
+        __android_log_print(ANDROID_LOG_ERROR, "SwinLPlan", "phone Swin-S create failed: %s", error.what());
+        return 0;
+    }
+}
 extern "C" JNIEXPORT jlong JNICALL Java_com_elabrador_mobilenavigation_NativeSwinlPlan_nativeRun(JNIEnv* env, jclass, jlong handle, jobject input, jobject mask, jobject confidence, jlongArray timings) {
     if (!handle) return -1;
     try {
         auto direct = [&](jobject b) { return DirectBuffer{env->GetDirectBufferAddress(b), env->GetDirectBufferCapacity(b)}; };
         int64_t values[5]{};
-        double total = reinterpret_cast<Runner*>(handle)->run(direct(input), direct(mask), direct(confidence), values);
+        auto& runner = *reinterpret_cast<Runner*>(handle);
+        const auto rgb = direct(input);
+        const auto labels = direct(mask);
+        const auto scores = direct(confidence);
+        double total;
+        try {
+            total = runner.run(rgb, labels, scores, values);
+        } catch (const std::exception& error) {
+            if (!runner.useSmallerCache()) throw;
+            __android_log_print(ANDROID_LOG_WARN, "SwinLPlan",
+                    "retrying with 24 MDLA cache slots after: %s", error.what());
+            total = runner.run(rgb, labels, scores, values);
+        }
         if (timings) { jlong out[5]; for (int i = 0; i < 5; i++) out[i] = values[i]; env->SetLongArrayRegion(timings, 0, std::min<jsize>(5, env->GetArrayLength(timings)), out); }
         return static_cast<jlong>(total);
     } catch (const std::exception& e) { __android_log_print(ANDROID_LOG_ERROR, "SwinLPlan", "run failed: %s", e.what()); return -1; }

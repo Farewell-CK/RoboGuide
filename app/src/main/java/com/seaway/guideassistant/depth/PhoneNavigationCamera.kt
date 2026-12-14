@@ -75,6 +75,8 @@ internal class PhoneNavigationCamera(
     private var lastRecordedSegment: NavigationRecording.CameraSegment? = null
     private var lastRecordedReader: ImageReader? = null
     private var maxImageGap = 0L
+    private var cameraCatchUps = 0L
+    private val yuv = Array(3) { PhoneCameraRaster.Plane() }
     private var rearId: String? = null
     private val rotation = FloatArray(9)
     private var magneticHeading = Float.NaN
@@ -164,18 +166,30 @@ internal class PhoneNavigationCamera(
             " picture_width=${geometry.imageRight - geometry.imageLeft} fx=${geometry.fx} fy=${geometry.fy}" +
             " cx=${geometry.cx} cy=${geometry.cy} crop_top=$cropTop" +
             " vins_width=${tracking.calibrationImage.width} vins_fx=${tracking.fx} vins_fy=${tracking.fy}" +
-            " vins_cx=${tracking.cx} vins_cy=${tracking.cy} requested_fps=$targetFps timestamp=REALTIME queue=fifo")
+            " vins_cx=${tracking.cx} vins_cy=${tracking.cy} requested_fps=$targetFps timestamp=REALTIME" +
+            " queue=fifo catch_up_age_ms=${CAMERA_CATCH_UP_AGE_NS / 1_000_000L}")
         lastImage = 0L
         lastReport = 0L
         frameCount = 0L
         maxImageGap = 0L
+        cameraCatchUps = 0L
         val imageReader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 3).apply {
             setOnImageAvailableListener({ source ->
                 if (closed || reader !== source) return@setOnImageAvailableListener
                 try {
-                    // The feature tracker needs intermediate frames when callbacks briefly fall behind.
-                    source.acquireNextImage()?.use { frame ->
-                        receive(frame, source, geometry, tracking, physicalId ?: rear, calibrationReference)
+                    source.acquireNextImage()?.use { first ->
+                        // Keep intermediate images for VINS during normal operation. If the first
+                        // queued exposure is already old, give the newer exposure to the pipeline.
+                        val age = SystemClock.elapsedRealtimeNanos() - first.timestamp
+                        val latest = if (lastImage != 0L && first.timestamp > lastImage && age > CAMERA_CATCH_UP_AGE_NS) {
+                            source.acquireLatestImage()
+                        } else null
+                        if (latest == null) {
+                            receive(first, source, geometry, tracking, physicalId ?: rear, calibrationReference)
+                        } else latest.use {
+                            cameraCatchUps++
+                            receive(it, source, geometry, tracking, physicalId ?: rear, calibrationReference)
+                        }
                     }
                 } catch (error: RuntimeException) {
                     if (!closed) fail(error)
@@ -327,9 +341,24 @@ internal class PhoneNavigationCamera(
         }
         lastImage = timestamp
         frameCount++
-        val trackingGray = ByteArray(WIDTH * HEIGHT) { 120.toByte() }
-        val colors = geometry.decodeColors(image, trackingGray.takeIf { tracking === geometry })
-        if (tracking !== geometry) tracking.decodeGray(image.planes[0], trackingGray)
+        val planes = image.planes
+        // Keep the full tracking field of view but omit the unused canvas padding.
+        var trackingGray = ByteArray(tracking.raster.sourceRows.size * HEIGHT)
+        val (y, u, v) = planes
+        val colors = PhoneRasterSampler.decode(geometry.raster, tracking.raster,
+            y.buffer, y.rowStride, y.pixelStride, u.buffer, u.rowStride, u.pixelStride,
+            v.buffer, v.rowStride, v.pixelStride, trackingGray) ?: run {
+            trackingGray = ByteArray(WIDTH * HEIGHT) { 120 }
+            for (index in yuv.indices) {
+                val plane = planes[index]
+                yuv[index].read(plane.buffer, plane.rowStride, plane.pixelStride)
+            }
+            val result = geometry.raster.decodeColors(yuv[0], yuv[1], yuv[2],
+                trackingGray.takeIf { tracking === geometry })
+            if (tracking !== geometry) tracking.raster.decodeGray(yuv[0], trackingGray)
+            result
+        }
+        val rasterReadyAt = SystemClock.elapsedRealtimeNanos()
         val number = frameCount
         val recording = NavigationRecording.capture(NavigationRecording.PHONE, timestamp / 1_000_000L)
         if (recording != null) NavigationRecording.safe {
@@ -354,20 +383,29 @@ internal class PhoneNavigationCamera(
         val attitude = attitudes.minByOrNull { kotlin.math.abs(it.timestamp - timestamp) }
             ?.takeIf { kotlin.math.abs(it.timestamp - timestamp) < 120_000_000L }
         val turn = attitude?.turn ?: Float.NaN
-        if (timestamp - lastReport >= 1_000_000_000L) {
-            val preparedAt = SystemClock.elapsedRealtimeNanos()
+        val preparedAt = SystemClock.elapsedRealtimeNanos()
+        val frameTimings = if (timestamp - lastReport >= 1_000_000_000L) {
             lastReport = timestamp
-            Log.i(TAG, "frame_ms=${timestamp / 1_000_000L} imu_turn=$turn imu_present=${attitude != null}" +
+            val message = "frame_ms=${timestamp / 1_000_000L} imu_turn=$turn imu_present=${attitude != null}" +
                 " frames=$frameCount max_image_gap_ms=${maxImageGap / 1_000_000.0}" +
                 " image_age_ms=${(receivedAt - timestamp) / 1_000_000.0}" +
-                " prepare_ms=${(preparedAt - receivedAt) / 1_000_000.0}")
+                " prepare_ms=${(preparedAt - receivedAt) / 1_000_000.0}" +
+                " raster_ms=${(rasterReadyAt - receivedAt) / 1_000_000.0}" +
+                " record_ms=${(preparedAt - rasterReadyAt) / 1_000_000.0} catch_ups=$cameraCatchUps"
             maxImageGap = 0L
-        }
+            message
+        } else null
         main.post {
-            if (!closed && reader === source)
+            if (!closed && reader === source) {
+                if (frameTimings != null) {
+                    val dispatchedAt = SystemClock.elapsedRealtimeNanos()
+                    Log.i(TAG, "$frameTimings main_wait_ms=${(dispatchedAt - preparedAt) / 1_000_000.0}" +
+                        " delivered_age_ms=${(dispatchedAt - timestamp) / 1_000_000.0}")
+                }
                 onFrame(Frame(timestamp / 1_000_000L, colors, vinsImage, geometry.fx, geometry.fy, geometry.cx, geometry.cy,
-                heading, turn, attitude?.matrix, geometry.imageLeft, geometry.imageRight, cameraId, calibrationReference,
-                recording, number, timestamp))
+                    heading, turn, attitude?.matrix, geometry.imageLeft, geometry.imageRight, cameraId, calibrationReference,
+                    recording, number, timestamp))
+            }
         }
     }
 
@@ -394,7 +432,7 @@ internal class PhoneNavigationCamera(
         private val rawHeight = size.height
         private val square = size == SQUARE_SIZE
         private val sampleOffset = if (square) 0.5f else 0f
-        private val raster = PhoneCameraRaster(rawWidth, rawHeight, orientation == 90, sampleOffset, cropTop)
+        val raster = PhoneCameraRaster(rawWidth, rawHeight, orientation == 90, sampleOffset, cropTop)
         val imageLeft = raster.imageLeft
         val imageRight = raster.imageRight
 
@@ -435,56 +473,13 @@ internal class PhoneNavigationCamera(
             calibrationImage = CalibrationImage(imageRight - imageLeft, fx, fy, cx - imageLeft, cy)
         }
 
-        fun decodeGray(luma: Image.Plane, gray: ByteArray) {
-            val buffer = luma.buffer
-            val start = buffer.position()
-            val rowOffsets = raster.sourceRows
-            for (y in 0 until HEIGHT) {
-                val rawColumn = start + raster.sourceCols[y] * luma.pixelStride
-                val target = y * WIDTH + imageLeft
-                for (x in rowOffsets.indices) {
-                    gray[target + x] = buffer.get(rawColumn + rowOffsets[x] * luma.rowStride)
-                }
-            }
-        }
-
-        fun decodeColors(image: Image, gray: ByteArray?): IntArray {
-            val colors = IntArray(WIDTH * HEIGHT) { 0xff7b7468.toInt() }
-            val (luma, blue, red) = image.planes
-            val yBuffer = luma.buffer
-            val uBuffer = blue.buffer
-            val vBuffer = red.buffer
-            val yStart = yBuffer.position()
-            val uStart = uBuffer.position()
-            val vStart = vBuffer.position()
-            for (y in 0 until HEIGHT) {
-                val column = raster.sourceCols[y]
-                val rowStart = y * WIDTH
-                val yColumn = yStart + column * luma.pixelStride
-                val uColumn = uStart + column / 2 * blue.pixelStride
-                val vColumn = vStart + column / 2 * red.pixelStride
-                for (x in imageLeft until imageRight) {
-                    val row = raster.sourceRows[x - imageLeft]
-                    val index = rowStart + x
-                    val luminance = yBuffer.get(yColumn + row * luma.rowStride)
-                    gray?.set(index, luminance)
-                    val level = ((luminance.toInt() and 255) - 16).coerceAtLeast(0) * 298
-                    val u = (uBuffer.get(uColumn + row / 2 * blue.rowStride).toInt() and 255) - 128
-                    val v = (vBuffer.get(vColumn + row / 2 * red.rowStride).toInt() and 255) - 128
-                    val r = ((level + 409 * v + 128) shr 8).coerceIn(0, 255)
-                    val g = ((level - 100 * u - 208 * v + 128) shr 8).coerceIn(0, 255)
-                    val b = ((level + 516 * u + 128) shr 8).coerceIn(0, 255)
-                    colors[index] = 0xff000000.toInt() or (r shl 16) or (g shl 8) or b
-                }
-            }
-            return colors
-        }
     }
 
     companion object {
         private const val TAG = "PhoneNavigation"
         private val SQUARE_SIZE = Size(1080, 1080)
         private const val MAX_SQUARE_FRAME_DURATION_NS = 1_000_000_000L / 24
+        private const val CAMERA_CATCH_UP_AGE_NS = 250_000_000L
         private const val WIDTH = MonocularDepth.WIDTH
         private const val HEIGHT = MonocularDepth.HEIGHT
     }

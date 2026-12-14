@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only structural validation of recorded MP4, JPEG and lossless Z16 archive files.
+"""Read-only structural validation of recorded MP4, JPEG, PNG and depth files.
 
 Uses Python stdlib. H.264 NAL structure and MP4 sample tables are checked; this is
 not a video decoder or a visual-quality assessment. No image content is rendered.
@@ -11,10 +11,12 @@ from collections import Counter, defaultdict
 import gzip
 import hashlib
 import json
+import math
 from pathlib import Path
 import statistics
 import struct
 import sys
+import zlib
 
 
 class MediaError(ValueError):
@@ -250,6 +252,55 @@ def jpeg_info(path: Path):
     raise MediaError('JPEG dimension SOF not found')
 
 
+def png_info(path: Path):
+    data = path.read_bytes()
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise MediaError('PNG signature missing')
+    offset = 8
+    width = height = components = 0
+    image_data = []
+    while offset + 12 <= len(data):
+        size, kind = struct.unpack_from('>I4s', data, offset)
+        end = offset + 8 + size
+        if end + 4 > len(data) or zlib.crc32(data[offset + 4:end]) != u32(data, end):
+            raise MediaError('Invalid PNG chunk length or CRC')
+        payload = data[offset + 8:end]
+        if offset == 8:
+            if kind != b'IHDR' or size != 13:
+                raise MediaError('PNG must start with IHDR')
+            width, height, precision, color_type, compression, filtering, interlace = struct.unpack('>IIBBBBB', payload)
+            components = {2: 3, 6: 4}.get(color_type, 0)
+            if not width or not height or not components or precision != 8 or any((compression, filtering, interlace)):
+                raise MediaError('Expected a non-interlaced 8-bit RGB or RGBA PNG')
+        elif kind == b'IDAT':
+            image_data.append(payload)
+        elif kind == b'IEND':
+            if size or end + 4 != len(data) or not image_data:
+                raise MediaError('Invalid PNG image terminator or missing image data')
+            row_bytes = width * components + 1
+            expected = row_bytes * height
+            if expected > 64 * 1024 * 1024:
+                raise MediaError('PNG decoded raster is too large for archive validation')
+            decoder = zlib.decompressobj()
+            scanlines = decoder.decompress(b''.join(image_data), expected + 1)
+            if len(scanlines) != expected or not decoder.eof or decoder.unused_data or any(
+                    row_filter > 4 for row_filter in scanlines[::row_bytes]):
+                raise MediaError('Invalid PNG scanlines')
+            return {'width': width, 'height': height, 'precision_bits': precision,
+                    'components': components, 'file_bytes': len(data), 'crc_valid': True}
+        offset = end + 4
+    raise MediaError('PNG terminator missing')
+
+
+def inference_image_info(path: Path):
+    suffix = path.suffix.lower()
+    if suffix == '.png':
+        return {'format': 'png', **png_info(path)}
+    if suffix in ('.jpg', '.jpeg'):
+        return {'format': 'jpeg', **jpeg_info(path)}
+    raise MediaError('Unsupported inference image extension')
+
+
 def depth_info(path: Path, meta):
     raw = gzip.decompress(path.read_bytes())
     width, height, stride = (int(meta[k]) for k in ['width', 'height', 'stride_bytes'])
@@ -272,6 +323,39 @@ def depth_info(path: Path, meta):
     if valid:
         result.update({'min_valid_m': min(valid) * unit, 'median_valid_m': statistics.median(valid) * unit, 'max_valid_m': max(valid) * unit})
     return result
+
+
+def phone_depth_info(path: Path, meta):
+    width, height = (int(meta[k]) for k in ('width', 'height'))
+    expected = width * height * 4
+    if width <= 0 or height <= 0 or expected > 64 * 1024 * 1024:
+        raise MediaError('Invalid Metric3D depth size')
+    with gzip.open(path, 'rb') as stream:
+        raw = stream.read(expected + 1)
+    if len(raw) != expected:
+        raise MediaError('Metric3D float32 shape mismatch')
+    return {'width': width, 'height': height, 'depth_unit_m': 1.0, 'gzip_crc_valid': True,
+            'uncompressed_bytes': len(raw), 'compressed_bytes': path.stat().st_size}
+
+
+def phone_pair_checks(group):
+    rgb = group.get('inference_rgb', {})
+    depth = group.get('phone_metric_depth', {})
+    intrinsics = ('fx_px', 'fy_px', 'cx_px', 'cy_px')
+    rgb_meta, depth_meta = (item.get('metadata', {}) for item in (rgb, depth))
+    identities = [(item['metadata'].get('camera_frame_number'), item['metadata'].get('capture_elapsed_ns'))
+                  for item in group.values()]
+    return {
+        'phone_input_pair_present': bool(rgb and depth),
+        'phone_frame_identity_identical': (
+            all(isinstance(value, int) and value > 0 for identity in identities for value in identity)
+            and len(set(identities)) == 1 if len(identities) >= 2 else None),
+        'phone_input_dimensions_match': (
+            all(rgb[k] == depth[k] for k in ('width', 'height')) if rgb and depth else None),
+        'phone_intrinsics_match': (
+            all(isinstance(rgb_meta.get(key), (int, float)) and math.isfinite(rgb_meta[key]) and
+                rgb_meta[key] == depth_meta.get(key) for key in intrinsics) if rgb and depth else None),
+    }
 
 
 def validate(root: Path):
@@ -303,16 +387,20 @@ def validate(root: Path):
                 info = video_info(root / relative, meta)
                 info['path'] = relative
                 videos.append(info)
-            elif kind in {'inference_raw_depth', 'inference_aligned_depth'}:
-                info = depth_info(root / relative, meta)
+            elif kind in {'inference_raw_depth', 'inference_aligned_depth', 'phone_metric_depth'}:
+                info = phone_depth_info(root / relative, meta) if kind == 'phone_metric_depth' else depth_info(root / relative, meta)
                 info.update({'path': relative, 'type': kind, 'inference_id': meta.get('inference_id'), 'capture': meta.get('capture')})
                 depths.append(info)
-                groups[meta.get('inference_id')][kind] = info
+                groups[meta.get('inference_id')][kind] = {**info, 'metadata': meta}
             elif kind == 'inference_rgb':
-                info = jpeg_info(root / relative)
+                info = inference_image_info(root / relative)
+                if any(k in meta and meta[k] != info[k] for k in ('width', 'height')):
+                    raise MediaError('Inference image file dimensions differ from archive metadata')
+                if meta.get('format') == 'png' and info['format'] != 'png':
+                    raise MediaError('Inference image format differs from archive metadata')
                 info.update({'path': relative, 'inference_id': meta.get('inference_id'), 'capture': meta.get('capture')})
                 images.append(info)
-                groups[meta.get('inference_id')][kind] = info
+                groups[meta.get('inference_id')][kind] = {**info, 'metadata': meta}
             elif kind in {'semantic_labels', 'semantic_confidence'}:
                 groups[meta.get('inference_id')][kind] = {'path': relative, 'metadata': meta}
         except Exception as error:
@@ -329,11 +417,22 @@ def validate(root: Path):
                          'pair_skew_ms': captures[0].get('pair_skew_ms'),
                          'same_time_domain': captures[0].get('rgb_time_domain') == captures[0].get('depth_time_domain'),
                          'calibration_present': all(k in captures[0] for k in ['color_intrinsic', 'raw_depth_intrinsic', 'depth_to_color_rotation_column_major', 'depth_to_color_translation_m'])})
+        if 'phone_metric_depth' in group or any(v['metadata'].get('camera_source') == 'phone' for v in group.values()):
+            pair.update(phone_pair_checks(group))
+            phone_png = group.get('inference_rgb', {}).get('format') == 'png'
+            mismatches = [k for k in ('phone_frame_identity_identical', 'phone_input_dimensions_match',
+                                      'phone_intrinsics_match') if pair[k] is False]
+            if phone_png and mismatches:
+                failures.append({'path': group['inference_rgb']['path'],
+                                 'error': f"Phone inference association mismatch: {', '.join(mismatches)}"})
         pairs.append(pair)
     video_seconds = sum(v['duration_seconds'] for v in videos)
     video_bytes = sum(v['file_bytes'] for v in videos)
     raw_depth = [d for d in depths if d['type'] == 'inference_raw_depth']
     aligned_depth = [d for d in depths if d['type'] == 'inference_aligned_depth']
+    phone_depth = [d for d in depths if d['type'] == 'phone_metric_depth']
+    video_drops = Counter((e.get('data') or {}).get('reason') or 'unknown'
+                          for e in events if e.get('type') == 'video_frame_dropped')
     aggregate = {
         'video_files': len(videos), 'video_seconds': video_seconds, 'video_bytes': video_bytes,
         'video_average_fps': sum(v['sample_count'] for v in videos) / video_seconds if video_seconds else None,
@@ -341,14 +440,18 @@ def validate(root: Path):
         'rgb_keyframes': len(images), 'raw_depth_frames': len(raw_depth), 'aligned_depth_frames': len(aligned_depth),
         'raw_depth_compressed_bytes': sum(d['compressed_bytes'] for d in raw_depth),
         'aligned_depth_compressed_bytes': sum(d['compressed_bytes'] for d in aligned_depth),
-        'depth_pairs_compressed_bytes': sum(d['compressed_bytes'] for d in depths),
+        'depth_pairs_compressed_bytes': sum(d['compressed_bytes'] for d in raw_depth + aligned_depth),
+        'phone_metric_depth_frames': len(phone_depth),
+        'phone_input_pairs': sum(bool(p.get('phone_input_pair_present')) for p in pairs),
+        'rgb_formats': dict(Counter(i['format'] for i in images)),
+        'video_drops_by_reason': dict(video_drops),
         'input_triplets': sum(p['input_triplet_present'] for p in pairs),
         'triplets_with_semantic_result': sum(p['input_triplet_present'] and p['semantic_result_present'] for p in pairs),
         'codec_profiles': sorted({v['avc_profile_idc'] for v in videos}),
         'codec_levels': sorted({v['avc_level_idc'] for v in videos}),
     }
     return {'session_id': manifest['session_id'], 'source': str(root), 'source_state': manifest['state'],
-            'scope': 'Real D455 phone capture copied while recording; only files in this snapshot manifest are validated. Not final task coverage.',
+            'scope': 'Validates files listed in the supplied snapshot manifest.',
             'verified_manifest_files': len(files), 'manifest_hash_or_size_errors': sha_errors,
             'events_scanned': len(events), 'event_json_parse_failures': torn,
             'video_decoder_available': False, 'video_validation': 'MP4 box/sample timing and H.264 NAL structure only; no frame decode or visual-quality claim.',

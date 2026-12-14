@@ -64,3 +64,16 @@ $env:ANDROID_HOME='C:/Users/27728/AppData/Local/Android/Sdk'
 
 该速度测量只包括预处理、模型和解码，没有摄像头、深度、VINS、建图。
 1.5 秒导航新鲜度检查没有放宽，2 秒模型耗时仍不能据此宣称实时导航可用。
+
+## Redmi 手机后摄 Swin-S v51
+
+在仓库根目录执行下列命令。Python 环境需要 NumPy。输入是已验证的 15 类 Swin-S 384×288 FP16 v50 计划。转换器校验原始与输出 SHA-256，其他检查点需要重新做逐帧验证。输出路径应与输入分开。深度目录沿用 v50 的 trunk.plan 和 tail.onnx。
+
+```sh
+python3 tools/swinl_plan_export/optimize_phone_swin_s.py "$V50_PLAN" "$V51_PLAN"
+./gradlew :navoutdoor:testSwinlDebugUnitTest :app:testDebugUnitTest :app:assembleDebug \
+  -PswinlFast=true -ParchiveTest=true -PphoneSwinSPlan="$V51_PLAN" \
+  -PglassesDepthModelDir="$METRIC3D_DIR"
+```
+
+构建后核对 APK 中的 assets/models/swin-s-navigation-384.plan、assets/glasses-depth/trunk.plan 和 assets/glasses-depth/tail.onnx。手机后摄首次加载后核对应用私有目录的模型哈希。D455f 的 Swin-L 不走此转换。

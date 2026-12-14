@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import java.util.BitSet
+import java.util.LongSummaryStatistics
 import java.util.function.LongSupplier
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -24,8 +25,18 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
         val headingReference: HeadingReference? = null,
         val phoneCamera: Boolean = false,
         val poseReceivedAt: Long = evidence.submittedElapsedMillis,
-        val routeBearingAt: Long = evidence.submittedElapsedMillis
+        val routeBearingAt: Long = evidence.submittedElapsedMillis,
+        val routeRevision: Long = 0
     ) {
+        // Preserve the original pose timestamp. An automatic reroute cannot refresh a stale pose.
+        fun awaitingPhoneRoute(revision: Long): View {
+            require(phoneCamera && navigationActive)
+            return copy(routeRevision = revision, routeBearing = Float.NaN, routeBearingAt = -1L)
+        }
+
+        fun sameRoute(other: View) = evidence.generation == other.evidence.generation &&
+            routeRevision == other.routeRevision && phoneCamera == other.phoneCamera
+
         fun hasFreshPose(now: Long): Boolean = pose != null &&
             if (phoneCamera) SemanticObservationPolicy.phoneSearchInputUsable(poseReceivedAt, now)
             else evidence.fresh(now)
@@ -52,9 +63,11 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
     private var handle = 0L
     private var trackerGeneration: Long? = null
     private var routeGeneration: Long? = null
+    private var routeRevision = 0L
     private var projectionTrackerGeneration: Long? = null
     private var headingOffset = Double.NaN
     private var capture: View? = null
+    fun currentEvidence(): FrameEvidence? = capture?.evidence
     private var mapReadyAt = -1L
     private var leaves: FloatArray? = null
     private var insertedFrames = 0
@@ -63,8 +76,9 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
     private var recordedPhoneFrontHard = BitSet()
     private var recordedPhoneGridAt = -1L
 
+    @JvmOverloads
     fun insert(view: View, cloud: SemanticPointCloud.Data, classColors: IntArray,
-               groundFitPoints: FloatArray?): Boolean {
+               groundFitPoints: FloatArray?, plane: SourceGroundConfidence.Plane? = null): Boolean {
         val pose = view.pose ?: return false
         if (cloud.confidence.isEmpty()) return false
         if (trackerGeneration != pose.generation) {
@@ -80,10 +94,15 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
         val gravitySample = if (view.phoneCamera || gravity.isAligned) null else
             SemanticPointCloud.Data(cloud.xyz, cloud.semanticRgb, cloud.confidence.clone())
         val worldForGround = if (view.phoneCamera) transform else gravity.alignPose(transform)
-        SourceGroundConfidence.apply(cloud, worldForGround, walkable, groundFitPoints)
+        val begin = SystemClock.elapsedRealtimeNanos()
+        if (view.phoneCamera && plane != null) SourceGroundConfidence.applyPlane(cloud, worldForGround, walkable, plane, true)
+        else if (view.phoneCamera) SourceGroundConfidence.applyPhone(cloud, worldForGround, walkable, groundFitPoints)
+        else SourceGroundConfidence.apply(cloud, worldForGround, walkable, groundFitPoints)
+        val weighted = SystemClock.elapsedRealtimeNanos()
         val inserted = NativeOctomap.nativeInsert(handle, cloud.xyz, cloud.semanticRgb, cloud.confidence, transform)
         if (inserted <= 0) return false
         val snapshot = NativeOctomap.nativeExportLeafs(handle) ?: return false
+        val exported = SystemClock.elapsedRealtimeNanos()
         if (snapshot.isEmpty()) return false
         if (gravitySample != null && gravity.observe(gravitySample, transform, walkable)) {
             // The planner's retained path used the previous vertical axis.
@@ -103,8 +122,15 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
         if (view.phoneCamera && NavigationRecording.active(view.evidence.recordingSegment)) {
             NavigationRecording.safe {
                 NavigationRecording.phoneCloud(cloud, pose, view.evidence, transform)
+                val cloudRecorded = SystemClock.elapsedRealtimeNanos()
                 NavigationRecording.phoneMap(snapshot, view.evidence, pose, transform)
+                val localRecorded = SystemClock.elapsedRealtimeNanos()
                 FullMapRecorder.record(handle, view.evidence)
+                NavigationRecording.cameraEvent(view.evidence.recordingSegment, "phone_map_insert_timing",
+                    NavigationRecording.j("inference_id", view.evidence.inferenceId, "weight_ns", weighted - begin,
+                        "octomap_ns", exported - weighted, "archive_ns", SystemClock.elapsedRealtimeNanos() - exported,
+                        "cloud_record_ns", cloudRecorded - exported, "local_delta_ns", localRecorded - cloudRecorded,
+                        "prefit", plane != null, "pose_generation", pose.generation))
             }
         }
         Log.i("GlassesOctomap", "frame=${view.evidence.cameraSeconds} tracker=${pose.generation}" +
@@ -124,7 +150,9 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
         } else if (original.generation != measured.generation ||
             !SemanticObservationPolicy.usable(captured.evidence, now)) return null
         val voxels = leaves ?: return null
-        if (routeGeneration != view.evidence.generation || projectionTrackerGeneration != measured.generation) {
+        if (routeGeneration != view.evidence.generation || routeRevision != view.routeRevision ||
+            projectionTrackerGeneration != measured.generation) {
+            routeRevision = view.routeRevision
             planner.clearTargetPath()
             routeGeneration = view.evidence.generation
             projectionTrackerGeneration = measured.generation
@@ -161,9 +189,21 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
             grid.known == 0 -> LocalPlanner.PathResult.waitingWithGrid("等待有效 OctoMap 局部代价图", display)
             else -> {
                 val radians = Math.toRadians(target.toDouble())
-                planner.plan(rows(grid.cost), MapTransform.RESOLUTION, -7.9f, -7.9f, 0f, 0f,
+                val searches = if (recordGrid) LongSummaryStatistics() else null
+                val started = SystemClock.elapsedRealtimeNanos()
+                val origin = if (view.phoneCamera) MapTransform.PHONE_ORIGIN else -7.9f
+                val plan = planner.plan(rows(grid.cost), MapTransform.RESOLUTION, origin, origin, 0f, 0f,
                     sin(radians).toFloat(), cos(radians).toFloat(),
-                    plannerPose(to, yaw, view.evidence.cameraSeconds), display)
+                    plannerPose(to, yaw, view.evidence.cameraSeconds), display, null, searches)
+                val duration = SystemClock.elapsedRealtimeNanos() - started
+                if (searches != null) NavigationRecording.safe {
+                    NavigationRecording.cameraEvent(captured.evidence.recordingSegment, "phone_planner_timing",
+                        NavigationRecording.j("evidence", NavigationRecording.evidence(captured.evidence),
+                            "projection_elapsed_ms", view.evidence.captureElapsedMillis, "route_revision", view.routeRevision,
+                            "local_planner_ns", duration, "astar_searches", searches.count,
+                            "astar_ns", searches.sum, "success", plan.success, "blocked", plan.blocked))
+                }
+                plan
             }
         }
         if (recordGrid) {
@@ -280,7 +320,7 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
         internal fun nearby(a: View, b: View): Boolean {
             val old = a.pose ?: return false
             val current = b.pose ?: return false
-            if (a.evidence.generation != b.evidence.generation || old.generation != current.generation) return false
+            if (!a.sameRoute(b) || old.generation != current.generation) return false
             val headingChange = rightAxisYaw(cameraToWorld(current)) - rightAxisYaw(cameraToWorld(old))
             return hypot(old.position[0] - current.position[0], old.position[2] - current.position[2]) <
                 MapTransform.RESOLUTION && abs(DynamicHeadingCalibrator.normalizeDegrees(

@@ -78,6 +78,15 @@ final class SourceGroundConfidence {
 
     static Result apply(SemanticPointCloud.Data cloud, float[] cameraToWorld,
                         int[] walkableTreeColors, float[] depthFitPoints, Random random) {
+        return apply(cloud, cameraToWorld, walkableTreeColors, depthFitPoints, random, false);
+    }
+
+    static Result applyPhone(SemanticPointCloud.Data cloud, float[] transform, int[] colors, float[] fit) {
+        return apply(cloud, transform, colors, fit, ThreadLocalRandom.current(), true);
+    }
+
+    static Result apply(SemanticPointCloud.Data cloud, float[] cameraToWorld, int[] walkableTreeColors,
+                        float[] depthFitPoints, Random random, boolean phone) {
         if (cloud == null || cloud.xyz == null || cloud.semanticRgb == null
                 || cloud.confidence == null || cameraToWorld == null
                 || cameraToWorld.length != 16 || walkableTreeColors == null || random == null
@@ -91,6 +100,21 @@ final class SourceGroundConfidence {
         }
 
         float[] fit = depthFitPoints == null ? cloud.xyz : depthFitPoints;
+        return applyPlane(cloud, cameraToWorld, walkableTreeColors, fitPlane(fit, random, phone), phone);
+    }
+
+    // RANSAC needs only the captured depth raster. The vertical test and semantic
+    // weighting must still use this frame's VINS pose and unmodified class mask.
+    static final class Plane {
+        final double x, y, z, offset;
+        final int inliers, candidates;
+        Plane(double x, double y, double z, double offset, int inliers, int candidates) {
+            this.x=x; this.y=y; this.z=z; this.offset=offset;
+            this.inliers=inliers; this.candidates=candidates;
+        }
+    }
+
+    static Plane fitPlane(float[] fit, Random random, boolean phone) {
         int[] candidates = new int[fit.length / 3];
         int candidateCount = 0;
         for (int i = 0; i < candidates.length; i++) {
@@ -99,10 +123,14 @@ final class SourceGroundConfidence {
                 candidates[candidateCount++] = p;
             }
         }
-        if (candidateCount < 3) return new Result(0, 0, false, candidateCount);
+        if (candidateCount < 3) return new Plane(0, 0, 0, 0, 0, candidateCount);
 
         int bestInliers = 0;
         double bestX = 0, bestY = 0, bestZ = 0, bestOffset = 0;
+        // The phone fit buffer is densely packed. Use exactly the same random triples,
+        // Java normals and tie order, batching only the expensive distance counts.
+        double[] planes = phone && candidateCount * 3 == fit.length ? new double[TRIALS * 4] : null;
+        if (planes != null) Arrays.fill(planes, Double.NaN);
         for (int trial = 0; trial < TRIALS; trial++) {
             // np.random.choice(len(points), 3) samples with replacement by default.
             int a = candidates[random.nextInt(candidateCount)];
@@ -123,6 +151,14 @@ final class SourceGroundConfidence {
             ny /= length;
             nz /= length;
             double offset = -(nx * fit[a] + ny * fit[a + 1] + nz * fit[a + 2]);
+            if (planes != null) {
+                int j = trial * 4;
+                planes[j] = nx;
+                planes[j + 1] = ny;
+                planes[j + 2] = nz;
+                planes[j + 3] = offset;
+                continue;
+            }
             int inliers = 0;
             for (int i = 0; i < candidateCount; i++) {
                 int p = candidates[i];
@@ -138,6 +174,31 @@ final class SourceGroundConfidence {
                 bestOffset = offset;
             }
         }
+        if (planes != null) {
+            int[] counts = PhoneMapGeometry.countInliers(fit, planes, INLIER_DISTANCE);
+            for (int i = 0; i < counts.length; i++) {
+                if (counts[i] <= bestInliers) continue;
+                bestInliers = counts[i];
+                bestX = planes[4 * i];
+                bestY = planes[4 * i + 1];
+                bestZ = planes[4 * i + 2];
+                bestOffset = planes[4 * i + 3];
+            }
+        }
+        return new Plane(bestX, bestY, bestZ, bestOffset, bestInliers, candidateCount);
+    }
+
+    static Result applyPlane(SemanticPointCloud.Data cloud, float[] cameraToWorld,
+                             int[] walkableTreeColors, Plane plane) {
+        return applyPlane(cloud, cameraToWorld, walkableTreeColors, plane, false);
+    }
+
+    static Result applyPlane(SemanticPointCloud.Data cloud, float[] cameraToWorld,
+                             int[] walkableTreeColors, Plane plane, boolean phone) {
+        for (float value : cameraToWorld)
+            if (!Float.isFinite(value)) return new Result(0, 0, false, 0);
+        double bestX = plane.x, bestY = plane.y, bestZ = plane.z, bestOffset = plane.offset;
+        int bestInliers = plane.inliers, candidateCount = plane.candidates;
         if (bestInliers == 0) return new Result(0, 0, false, candidateCount);
 
         // Upstream transforms normal and camera origin as points, then subtracts
@@ -153,6 +214,11 @@ final class SourceGroundConfidence {
             return new Result(0, bestInliers, false, candidateCount);
         }
 
+        if (phone) {
+            int count = PhoneMapGeometry.weightFloor(cloud.xyz, cloud.semanticRgb, cloud.confidence,
+                    walkableTreeColors, bestX, bestY, bestZ, bestOffset, INLIER_DISTANCE);
+            if (count >= 0) return new Result(count, bestInliers, true, candidateCount);
+        }
         int boosted = 0;
         for (int i = 0; i < cloud.semanticRgb.length; i++) {
             int p = i * 3;

@@ -90,6 +90,7 @@ public final class NavigationRecording {
                 "model_height",BuildConfig.SEMANTIC_MODEL_HEIGHT,"model_asset",BuildConfig.SEMANTIC_MODEL_ASSET,
                 "model_sha256",modelSha256,"source_version",BuildConfig.NAV_SOURCE_VERSION,"raw_rgb",false,
                 "depth_by_source",j(D455F,"raw_and_rgb_aligned_z16_per_semantic_inference",PHONE,"rgb_aligned_metric3d_float32_per_semantic_inference"),
+                "inference_rgb_format_by_source",j(D455F,"jpeg",PHONE,"png"),
                 "inference_rgb_jpeg_quality",80,"video",j("resolution","camera_stream","target_fps",15,
                         "base_bitrate_640x480",1000000,"segment_seconds",30),
                 "point_cloud_interval_ms",10000,"point_cloud_ground_included",true,
@@ -351,7 +352,8 @@ public final class NavigationRecording {
         put(meta, "width", MapTransform.WIDTH);
         put(meta, "height", MapTransform.HEIGHT);
         put(meta, "resolution_m", MapTransform.RESOLUTION);
-        put(meta, "origin_xy_m", array(new double[]{-7.9, -7.9}));
+        put(meta, "origin_xy_m", array(new double[]{MapTransform.PHONE_ORIGIN, MapTransform.PHONE_ORIGIN}));
+        put(meta, "origin_reference", "cell_center");
         put(meta, "coordinate_system", "ego_camera_right_forward");
         put(meta, "camera_to_world_row_major", array(cameraToWorld));
         put(meta, "vins_generation", vinsGeneration);
@@ -372,7 +374,7 @@ public final class NavigationRecording {
         put(metadata, "width", MapTransform.WIDTH);
         put(metadata, "height", MapTransform.HEIGHT);
         put(metadata, "resolution_m", MapTransform.RESOLUTION);
-        put(metadata, "origin_xy_m", array(new double[]{-7.9, -7.9}));
+        if (!metadata.has("origin_xy_m")) put(metadata, "origin_xy_m", array(new double[]{-7.9, -7.9}));
         put(metadata, "coordinate_system", "ego_camera_right_forward");
         put(metadata, "format", "row_major:i8_semantic_cost,i8_height_bin,i8_height_edge,i8_cost_before_dilation");
         NavigationArchive.blobFor(capture.recordingSessionId, "local_cost_grid_stages", "bin",

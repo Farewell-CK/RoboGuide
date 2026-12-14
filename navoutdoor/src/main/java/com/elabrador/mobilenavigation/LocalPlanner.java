@@ -3,6 +3,7 @@ package com.elabrador.mobilenavigation;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
+import java.util.function.LongConsumer;
 
 /** Port of the local_planner A* call and grid/world path conversion. */
 final class LocalPlanner {
@@ -122,6 +123,14 @@ final class LocalPlanner {
     PathResult plan(int[][] sourceMap, float resolution, float originX, float originY,
                     float locationX, float locationY, float dirX, float dirY,
                     VinsMono.Pose mapPose, int[][] sourceDisplayMap, LocalPlannerGrid.Target observedTarget) {
+        return plan(sourceMap, resolution, originX, originY, locationX, locationY, dirX, dirY,
+                mapPose, sourceDisplayMap, observedTarget, null);
+    }
+
+    PathResult plan(int[][] sourceMap, float resolution, float originX, float originY,
+                    float locationX, float locationY, float dirX, float dirY,
+                    VinsMono.Pose mapPose, int[][] sourceDisplayMap, LocalPlannerGrid.Target observedTarget,
+                    LongConsumer searchTiming) {
         final List<float[]> retainedPath;
         final List<float[]> retainedPendingPath;
         final long planGeneration;
@@ -184,7 +193,7 @@ final class LocalPlanner {
                     // Extend only the persistent main route. The temporary connector
                     // must never enter the saved route, including on tail success.
                     List<float[]> extended=extendSafeTail(safeRetained,collisionMap,
-                            resolution,originX,originY,target.row,target.col);
+                            resolution,originX,originY,target.row,target.col,searchTiming);
                     if(!extended.isEmpty()){
                         List<float[]> connected=connectRetainedStart(extended,collisionMap,
                                 resolution,originX,originY,locationX,locationY,MAX_REJOIN_DISTANCE_METERS);
@@ -207,7 +216,7 @@ final class LocalPlanner {
                 connectedRetained.isEmpty()?Collections.emptyList():retainedPath);
         int startCost=map[startRow][startCol], targetCost=map[target.row][target.col];
         AStar astar=new AStar(new int[]{target.row,target.col},new int[]{startRow,startCol},map,env.obstacles,AStar.Heuristic.EUCLIDEAN,3f);
-        List<int[]> path=astar.searching();
+        List<int[]> path=search(astar,searchTiming);
         List<int[]> shortestPath = new ArrayList<>(path);
         // This is a final safety invariant, independent of the renderer: never publish
         // a route containing a hard cell even if a future A* change regresses collision
@@ -242,7 +251,7 @@ final class LocalPlanner {
         if (!world.isEmpty()) {
             path = chooseFewestTurnPath(shortestPath, path, map, collisionMap,
                     env.obstacles, new int[]{target.row,target.col},
-                    new int[]{startRow,startCol});
+                    new int[]{startRow,startCol}, searchTiming);
             world = gridPathToWorld(path, resolution, originX, originY);
         }
         if (world.isEmpty()) {
@@ -373,7 +382,7 @@ final class LocalPlanner {
                                                      List<int[]> initialCandidate,
                                                      int[][] costMap, int[][] collisionMap,
                                                      Set<Long> obstacles,
-                                                     int[] searchStart, int[] searchGoal) {
+                                                     int[] searchStart, int[] searchGoal, LongConsumer searchTiming) {
         if (shortestPath.isEmpty()) return initialCandidate;
         double maximumLength=gridPathLength(shortestPath)*MAX_LENGTH_RATIO_FOR_FEWER_TURNS;
         List<int[]> best=simplifyPath(initialCandidate,collisionMap,costMap);
@@ -382,8 +391,8 @@ final class LocalPlanner {
         double bestLength=gridPathLength(best),bestCost=pathCost(best,costMap);
         for(double penalty:TURN_SEARCH_PENALTIES) {
             if(bestTurns==0)break;
-            List<int[]> raw=new AStar(searchStart,searchGoal,costMap,obstacles,
-                    AStar.Heuristic.EUCLIDEAN,3f,penalty).searching();
+            List<int[]> raw=search(new AStar(searchStart,searchGoal,costMap,obstacles,
+                    AStar.Heuristic.EUCLIDEAN,3f,penalty), searchTiming);
             if(raw.isEmpty())continue;
             List<int[]> candidate=simplifyPath(raw,collisionMap,costMap);
             double length=gridPathLength(candidate);
@@ -422,6 +431,12 @@ final class LocalPlanner {
     /** Search only the missing tail; preserve every already validated near waypoint. */
     static List<float[]> extendSafeTail(List<float[]> prefix,int[][] collisionMap,float resolution,
                                        float originX,float originY,int targetRow,int targetCol){
+        return extendSafeTail(prefix, collisionMap, resolution, originX, originY, targetRow, targetCol, null);
+    }
+
+    private static List<float[]> extendSafeTail(List<float[]> prefix, int[][] collisionMap, float resolution,
+                                               float originX, float originY, int targetRow, int targetCol,
+                                               LongConsumer searchTiming) {
         if(prefix.isEmpty())return Collections.emptyList();
         float[] first=prefix.get(0),end=prefix.get(prefix.size()-1);
         if(safePrefix(prefix,collisionMap,resolution,originX,originY,first[0],first[1]).size()!=prefix.size())
@@ -442,10 +457,10 @@ final class LocalPlanner {
         tailMap[endRow][endCol]=collisionMap[endRow][endCol];
         Env tailEnv=new Env();tailEnv.obsMapSet(tailMap.length,tailMap[0].length,tailMap);
         int[] searchStart={targetRow,targetCol},searchGoal={endRow,endCol};
-        List<int[]> tail=new AStar(searchStart,searchGoal,tailMap,tailEnv.obstacles,
-                AStar.Heuristic.EUCLIDEAN,3f).searching();
+        List<int[]> tail=search(new AStar(searchStart,searchGoal,tailMap,tailEnv.obstacles,
+                AStar.Heuristic.EUCLIDEAN,3f), searchTiming);
         if(tail.isEmpty())return Collections.emptyList();
-        tail=chooseFewestTurnPath(tail,tail,tailMap,tailMap,tailEnv.obstacles,searchStart,searchGoal);
+        tail=chooseFewestTurnPath(tail,tail,tailMap,tailMap,tailEnv.obstacles,searchStart,searchGoal,searchTiming);
         List<float[]> combined=new ArrayList<>(prefix);
         for(float[] p:gridPathToWorld(tail,resolution,originX,originY)){
             float[] last=combined.get(combined.size()-1);
@@ -453,6 +468,14 @@ final class LocalPlanner {
         }
         return safePrefix(combined,collisionMap,resolution,originX,originY,first[0],first[1]).size()==combined.size()
                 ?combined:Collections.emptyList();
+    }
+
+    private static List<int[]> search(AStar planner, LongConsumer searchTiming) {
+        if (searchTiming == null) return planner.searching();
+        long started = System.nanoTime();
+        List<int[]> path = planner.searching();
+        searchTiming.accept(System.nanoTime() - started);
+        return path;
     }
 
     /** Project onto the nearest segment rather than walking back to a sampled vertex.

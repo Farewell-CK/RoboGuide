@@ -72,6 +72,7 @@ final class ArchiveStore implements AutoCloseable {
         final java.util.Set<String> requiredTypes=new java.util.HashSet<>();
         final AtomicLong dropped = new AtomicLong();
         final AtomicLong errors = new AtomicLong();
+        final AtomicLong videoFramesDropped = new AtomicLong();
         OutputStream events;
         FileOutputStream eventFile;
         File currentEventFile;
@@ -197,7 +198,9 @@ final class ArchiveStore implements AutoCloseable {
     void problem(String id,String type,JSONObject details) {
         synchronized(lock) {
             if(active==null||!active.id.equals(id))return;
-            active.errors.incrementAndGet();event(id,type,details);
+            active.errors.incrementAndGet();
+            if ("video_frame_dropped".equals(type)) active.videoFramesDropped.incrementAndGet();
+            event(id,type,details);
         }
     }
     void flush() {
@@ -325,7 +328,7 @@ final class ArchiveStore implements AutoCloseable {
 
     private static void addSummary(JSONObject entry,JSONObject metadata) {
         JSONObject summary=new JSONObject();
-        for(String key:new String[]{"camera_source","camera_segment","inference_id","image_id","generation","sequence","scope","full_native_tree","format","width","height","rotation_degrees","target_fps","target_bitrate","stride_bytes","depth_unit_m","start_elapsed_ns","last_pts_us","camera_seconds","capture_elapsed_ms","capture_elapsed_ns","camera_frame_number","point_count","sha256","base_sha256","delta_format"}) {
+        for(String key:new String[]{"camera_source","camera_segment","inference_id","image_id","generation","sequence","scope","full_native_tree","format","width","height","pixel_format","fx_px","fy_px","cx_px","cy_px","rotation_degrees","target_fps","target_bitrate","stride_bytes","depth_unit_m","start_elapsed_ns","last_pts_us","camera_seconds","capture_elapsed_ms","capture_elapsed_ns","camera_frame_number","point_count","sha256","base_sha256","delta_format"}) {
             if(metadata.has(key))try{summary.put(key,metadata.get(key));}catch(Exception ignored){}
         }
         try{entry.put("metadata",summary);}catch(Exception ignored){}
@@ -341,6 +344,7 @@ final class ArchiveStore implements AutoCloseable {
             session.manifest.put("artifacts_count", session.blobCount);
             session.manifest.put("dropped_records", session.dropped.get());
             session.manifest.put("write_errors", session.errors.get());
+            session.manifest.put("video_frames_dropped", session.videoFramesDropped.get());
             atomicJson(new File(session.dir, "manifest.json"), session.manifest);
             session.lastCheckpoint = System.nanoTime();
         } catch (Exception error) { throw new IOException(error); }
@@ -362,6 +366,7 @@ final class ArchiveStore implements AutoCloseable {
             session.manifest.put("end_reason", reason);
             session.manifest.put("state", session.dropped.get() == 0 && session.errors.get() == 0 ? "completed" : "incomplete");
             session.manifest.put("capture_complete", session.dropped.get() == 0 && session.errors.get() == 0);
+            session.manifest.put("video_frames_dropped", session.videoFramesDropped.get());
             if (session.errors.get() > 0) session.manifest.put("last_error", lastError);
             addReports(session);
         } catch (Exception error) {
@@ -490,7 +495,9 @@ final class ArchiveStore implements AutoCloseable {
                         "started_at_ms", manifest.optLong("started_at_ms"),
                         "ended_at_ms", manifest.optLong("ended_at_ms"),
                         "dropped_records", manifest.optLong("dropped_records", manifest.optLong("dropped", 0)),
-                        "write_errors", manifest.optLong("write_errors"));
+                        "write_errors", manifest.optLong("write_errors"),
+                        "video_frames_dropped", manifest.optLong("video_frames_dropped"),
+                        "missing_required_types", manifest.optJSONArray("missing_required_types"));
                 long bytes = 0;
                 JSONArray files = manifest.optJSONArray("files");
                 if (files != null) {

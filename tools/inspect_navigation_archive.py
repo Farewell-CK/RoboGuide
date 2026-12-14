@@ -36,7 +36,9 @@ MAX_EVENT_LINE = 16 * 1024 * 1024
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
 MAP_TYPES = {"octomap_full_checkpoint", "octomap_full_delta", "octomap_full_final_snapshot"}
-INFERENCE_TYPES = {"inference_rgb", "inference_raw_depth", "inference_aligned_depth", "semantic_labels", "semantic_confidence"}
+INFERENCE_COMMON = {"inference_rgb", "semantic_labels", "semantic_confidence"}
+D455F_INFERENCE_TYPES = INFERENCE_COMMON | {"inference_raw_depth", "inference_aligned_depth"}
+PHONE_INFERENCE_TYPES = INFERENCE_COMMON | {"phone_metric_depth"}
 
 
 class ArchiveError(Exception):
@@ -230,29 +232,38 @@ class Archive:
                 terminal.append({"type": kind, "processing_id": processing.get("id"),
                                  "processing_type": processing.get("type"), "status": data.get("status"),
                                  "elapsed_time_ns": event.get("elapsed_time_ns")})
-            elif kind in {"inference_result_use", "inference_failed"} or kind.startswith("cloud.") and kind.endswith((".result", ".failure", ".cancelled")):
+            elif kind in {"inference_result_use", "inference_failed", "phone_semantic_failed"} or kind.startswith("cloud.") and kind.endswith((".result", ".failure", ".cancelled")):
                 identifier = data.get("inference_id") or data.get("request_id")
                 if identifier is not None and not isinstance(identifier, str):
                     raise ArchiveError("Invalid inference/request identity")
                 terminal.append({"type": kind, "processing_id": identifier,
                                  "status": data.get("status", data.get("reason")),
                                  "elapsed_time_ns": event.get("elapsed_time_ns")})
-                if kind == "inference_failed":
+                if kind in {"inference_failed", "phone_semantic_failed"}:
                     failed_ids.add(identifier)
             if any(word in kind for word in ("dropped", "_gap", "_failed", "_error", "interrupted", "capture_reject")):
                 interruptions.append({"type": kind, "elapsed_time_ns": event.get("elapsed_time_ns"),
                                       "inference_id": data.get("inference_id"), "reason": data.get("reason")})
         inferences = defaultdict(set)
+        phone_inferences = set()
         for entry in self.files.values():
             kind = entry.get("type")
-            identifier = entry.get("metadata", {}).get("inference_id")
+            metadata = entry.get("metadata", {})
+            identifier = metadata.get("inference_id")
             if identifier is not None and not isinstance(identifier, str):
                 raise ArchiveError("Invalid artifact inference_id")
-            if identifier and kind in INFERENCE_TYPES:
+            if identifier and kind in D455F_INFERENCE_TYPES | PHONE_INFERENCE_TYPES:
                 inferences[identifier].add(kind)
-        missing = [{"inference_id": identifier, "missing": sorted(INFERENCE_TYPES - found),
-                    "status": "pending_at_session_end" if identifier in pending_ids else "inference_failed" if identifier in failed_ids else "unexplained"}
-                   for identifier, found in sorted(inferences.items()) if INFERENCE_TYPES - found]
+                if kind == "phone_metric_depth" or metadata.get("camera_source") == "phone":
+                    phone_inferences.add(identifier)
+        missing = []
+        for identifier, found in sorted(inferences.items()):
+            expected = PHONE_INFERENCE_TYPES if identifier in phone_inferences else D455F_INFERENCE_TYPES
+            if expected <= found:
+                continue
+            status = ("pending_at_session_end" if identifier in pending_ids else
+                      "inference_failed" if identifier in failed_ids else "unexplained")
+            missing.append({"inference_id": identifier, "missing": sorted(expected - found), "status": status})
         started, ended = self.manifest.get("started_at_ms"), self.manifest.get("ended_at_ms")
         duration = (ended - started) / 1000 if isinstance(started, (float, int)) and isinstance(ended, (float, int)) else None
         return {"session_id": self.manifest["session_id"], "state": self.manifest.get("state"),

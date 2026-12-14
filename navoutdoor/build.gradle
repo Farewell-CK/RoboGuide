@@ -18,6 +18,21 @@ if (localPropertiesFile.exists()) {
     localPropertiesFile.withInputStream { localProperties.load(it) }
 }
 
+def phoneSwinPlanPath = providers.gradleProperty('phoneSwinSPlan').orNull
+def phoneSwinPlan = phoneSwinPlanPath == null ? null : rootProject.file(phoneSwinPlanPath)
+if (phoneSwinPlan != null && (!phoneSwinPlan.isFile() || phoneSwinPlan.length() == 0)) {
+    throw new GradleException("Swin-S plan is missing or empty: ${phoneSwinPlan}")
+}
+def phoneSwinAssets = layout.buildDirectory.dir('generated/phoneSwinAssets')
+if (phoneSwinPlan != null) {
+    tasks.register('stagePhoneSwinPlan', Sync) {
+        from(phoneSwinPlan) { rename { 'swin-s-navigation-384.plan' } }
+        into(phoneSwinAssets.map { it.dir('models') })
+    }
+    tasks.matching { it.name.startsWith('mergeSwinl') && it.name.endsWith('Assets') }.configureEach {
+        dependsOn('stagePhoneSwinPlan')
+    }
+}
 
 
 android {
@@ -31,6 +46,7 @@ android {
         buildConfigField 'String', 'QWEN_ENDPOINT', visionLiteral('endpoint', 'https://llm-kxnt0v5zfjcvnwzv.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions')
         buildConfigField 'String', 'QWEN_MODEL', visionLiteral('model', 'qwen3-vl-plus')
         buildConfigField 'String', 'NAV_SOURCE_VERSION', '"1.4-swinl-npu-384-v16-archive"'
+        buildConfigField 'long', 'PHONE_SWINS_PLAN_BYTES', "${phoneSwinPlan?.length() ?: 0}L"
         buildConfigField "String", "LLM_VISUAL_API_KEY", "\"${System.getenv("LLM_VISUAL_API_KEY") ?: localProperties.getProperty("LLM_VISUAL_API_KEY", "")}\""
 
         ndk { abiFilters 'arm64-v8a' }
@@ -119,6 +135,7 @@ android {
         // PIDNet 和 Swin-L 各自保留独立的模型资产目录。
         npu.assets.srcDirs = ['src/npu/assets']
         swinl.assets.srcDirs = ['src/swinlFast/assets']
+        if (phoneSwinPlan != null) swinl.assets.srcDir(phoneSwinAssets)
     }
 
     externalNativeBuild {
@@ -166,7 +183,7 @@ dependencies {
     testImplementation 'com.google.ai.edge.litert:litert-gpu:1.4.1'
 }
 
-// 与原 mobile-navigation 一致的原生库完整性校验：打包前检查三个 VINS/native .so 是否
+// 与原 mobile-navigation 一致的原生库完整性校验：打包前检查 VINS/native .so 是否
 // 是真实 ELF 二进制而非未拉取的 git-lfs 占位符。
 def verifyNativeLibraries = tasks.register('verifyNativeLibraries') {
     group = 'verification'
@@ -175,7 +192,8 @@ def verifyNativeLibraries = tasks.register('verifyNativeLibraries') {
         def requiredFiles = [
                 project.file('src/main/jniLibs/arm64-v8a/libelabrador_native.so'),
                 project.file('src/main/jniLibs/arm64-v8a/libvins_feature_tracker.so'),
-                project.file('src/main/jniLibs/arm64-v8a/libvins_estimator.so')
+                project.file('src/main/jniLibs/arm64-v8a/libvins_estimator.so'),
+                project.file('src/main/jniLibs/arm64-v8a/libvins_phone_estimator.so')
         ]
         def missingFiles = requiredFiles.findAll { file ->
             if (!file.isFile() || file.length() < 4) return true

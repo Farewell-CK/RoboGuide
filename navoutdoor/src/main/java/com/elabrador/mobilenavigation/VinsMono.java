@@ -205,6 +205,9 @@ final class VinsMono implements AutoCloseable {
         }
     }
 
+    private final boolean phoneCamera;
+    private final JSONObject recordingConfiguration;
+    private NavigationRecording.CameraSegment configuredSegment;
     private long trackerHandle;
     private long estimatorHandle;
     private final Object trackerLock = new Object();
@@ -223,6 +226,7 @@ final class VinsMono implements AutoCloseable {
     }
 
     VinsMono(Intrinsic colorIntrinsic, Extrinsic cameraToImu, boolean phoneCamera, boolean fixedPhoneExtrinsic) {
+        this.phoneCamera = phoneCamera;
         double focalLength = phoneCamera ? colorIntrinsic.getFx() : FOCAL_LENGTH;
         int extrinsicMode = phoneCamera && !fixedPhoneExtrinsic ? 1 : SOURCE_EXTRINSIC_MODE;
         int minimumFeatureDistance = phoneCamera ? 12 : TRACKER_MIN_DISTANCE;
@@ -242,17 +246,29 @@ final class VinsMono implements AutoCloseable {
         }
         float[] sourceTranslation = cameraToImu.getTranslation();
         double[] translation = {sourceTranslation[0], sourceTranslation[1], sourceTranslation[2]};
-        estimatorHandle = NativeVinsEstimator.nativeCreate(
-                colorIntrinsic.getWidth(), colorIntrinsic.getHeight(), focalLength,
-                ACC_NOISE, GYRO_NOISE, ACC_RANDOM_WALK, GYRO_RANDOM_WALK, GRAVITY,
-                SOLVER_TIME, SOLVER_ITERATIONS, keyframeParallax, ESTIMATE_TIME_OFFSET, INITIAL_TIME_OFFSET, extrinsicMode,
-                rotationRowMajor, translation);
-        JSONObject recordingConfiguration = RuntimeRecordingConfiguration.json(
+        try {
+            estimatorHandle = phoneCamera
+                    ? PhoneVinsEstimator.nativeCreate(
+                            colorIntrinsic.getWidth(), colorIntrinsic.getHeight(), focalLength,
+                            ACC_NOISE, GYRO_NOISE, ACC_RANDOM_WALK, GYRO_RANDOM_WALK, GRAVITY,
+                            SOLVER_TIME, SOLVER_ITERATIONS, keyframeParallax, ESTIMATE_TIME_OFFSET,
+                            INITIAL_TIME_OFFSET, extrinsicMode, rotationRowMajor, translation)
+                    : NativeVinsEstimator.nativeCreate(
+                            colorIntrinsic.getWidth(), colorIntrinsic.getHeight(), focalLength,
+                            ACC_NOISE, GYRO_NOISE, ACC_RANDOM_WALK, GYRO_RANDOM_WALK, GRAVITY,
+                            SOLVER_TIME, SOLVER_ITERATIONS, keyframeParallax, ESTIMATE_TIME_OFFSET,
+                            INITIAL_TIME_OFFSET, extrinsicMode, rotationRowMajor, translation);
+        } catch (RuntimeException | LinkageError error) {
+            close();
+            throw error;
+        }
+        recordingConfiguration = RuntimeRecordingConfiguration.json(
                 "available",trackerHandle!=0&&estimatorHandle!=0,"source","Arguments supplied to native tracker/estimator creation",
                 "color_intrinsic",InferenceCapture.intrinsic(colorIntrinsic),
                 "tracker",RuntimeRecordingConfiguration.json("max_count",TRACKER_MAX_COUNT,"min_distance_pixels",minimumFeatureDistance,
                         "fundamental_threshold",TRACKER_FUNDAMENTAL_THRESHOLD,"equalize",TRACKER_EQUALIZE),
-                "estimator",RuntimeRecordingConfiguration.json("focal_length_parameter",focalLength,
+                "estimator",RuntimeRecordingConfiguration.json("library", phoneCamera ? "vins_phone_estimator" : "vins_estimator",
+                        "focal_length_parameter",focalLength,
                         "acc_noise_parameter",ACC_NOISE,"gyro_noise_parameter",GYRO_NOISE,
                         "acc_random_walk_parameter",ACC_RANDOM_WALK,"gyro_random_walk_parameter",GYRO_RANDOM_WALK,
                         "gravity_m_per_s2",GRAVITY,"solver_time_seconds",SOLVER_TIME,"iterations",SOLVER_ITERATIONS,
@@ -264,11 +280,7 @@ final class VinsMono implements AutoCloseable {
                 "extrinsic_relation","p_imu = R_imu_from_camera * p_camera + t_imu_from_camera",
                 "extrinsic_origin",phoneCamera ? (fixedPhoneExtrinsic ? "phone_calibration_file" : "phone_default_with_online_estimation")
                         : "factory_librealsense_color_to_gyro");
-        if (phoneCamera) {
-            NavigationRecording.CameraSegment segment = NavigationRecording.capture(
-                    NavigationRecording.PHONE, android.os.SystemClock.elapsedRealtime());
-            NavigationRecording.cameraEvent(segment, "recording.vins_configuration", recordingConfiguration);
-        } else {
+        if (!phoneCamera) {
             RuntimeRecordingConfiguration.observe("vins", recordingConfiguration);
         }
         if (trackerHandle == 0 || estimatorHandle == 0) {
@@ -293,6 +305,20 @@ final class VinsMono implements AutoCloseable {
         long frameGeneration;
         synchronized (trackerLock) {
             if (trackerHandle == 0 || image == null) return null;
+            // Preview may create this engine before an archive or camera segment exists.
+            NavigationRecording.CameraSegment segment = image.recordingSegment;
+            if (phoneCamera && segment != null && segment != configuredSegment && NavigationRecording.active(segment)) {
+                NavigationRecording.safe(() -> {
+                    JSONObject config = new JSONObject();
+                    java.util.Iterator<String> keys = recordingConfiguration.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        NavigationRecording.put(config, key, recordingConfiguration.opt(key));
+                    }
+                    NavigationRecording.cameraEvent(segment, "recording.vins_configuration", config);
+                    configuredSegment = segment;
+                });
+            }
             features = NativeVinsFeatureTracker.nativeTrack(
                     trackerHandle, image.grayscale, image.width, image.height,
                     image.stride, image.timestampSeconds);
@@ -362,10 +388,14 @@ final class VinsMono implements AutoCloseable {
                 imu[offset + 5] = sample.gy;
                 imu[offset + 6] = sample.gz;
             }
-            if (!NativeVinsEstimator.nativeProcess(estimatorHandle,
-                    tracked.image.timestampSeconds, imu, tracked.features)) return null;
-            cachedTimeOffsetSeconds =
-                    NativeVinsEstimator.nativeCurrentTimeOffset(estimatorHandle);
+            double timestamp = tracked.image.timestampSeconds;
+            boolean processed = phoneCamera
+                    ? PhoneVinsEstimator.nativeProcess(estimatorHandle, timestamp, imu, tracked.features)
+                    : NativeVinsEstimator.nativeProcess(estimatorHandle, timestamp, imu, tracked.features);
+            if (!processed) return null;
+            cachedTimeOffsetSeconds = phoneCamera
+                    ? PhoneVinsEstimator.nativeCurrentTimeOffset(estimatorHandle)
+                    : NativeVinsEstimator.nativeCurrentTimeOffset(estimatorHandle);
             return latestPoseLocked();
         }
     }
@@ -384,7 +414,8 @@ final class VinsMono implements AutoCloseable {
 
     private Pose latestPoseLocked() {
         if (estimatorHandle == 0) return null;
-        double[] value = NativeVinsEstimator.nativeLatestPose(estimatorHandle);
+        double[] value = phoneCamera ? PhoneVinsEstimator.nativeLatestPose(estimatorHandle)
+                : NativeVinsEstimator.nativeLatestPose(estimatorHandle);
         if (value.length != 24) return null;
         double[] rotation = new double[9];
         double[] translation = new double[3];
@@ -395,7 +426,10 @@ final class VinsMono implements AutoCloseable {
 
     private void resetEstimatorOnly() {
         synchronized (estimatorLock) {
-            if (estimatorHandle != 0) NativeVinsEstimator.nativeReset(estimatorHandle);
+            if (estimatorHandle != 0) {
+                if (phoneCamera) PhoneVinsEstimator.nativeReset(estimatorHandle);
+                else NativeVinsEstimator.nativeReset(estimatorHandle);
+            }
             cachedTimeOffsetSeconds = 0.0;
         }
     }
@@ -420,7 +454,8 @@ final class VinsMono implements AutoCloseable {
         }
         synchronized (estimatorLock) {
             if (estimatorHandle != 0) {
-                NativeVinsEstimator.nativeDestroy(estimatorHandle);
+                if (phoneCamera) PhoneVinsEstimator.nativeDestroy(estimatorHandle);
+                else NativeVinsEstimator.nativeDestroy(estimatorHandle);
                 estimatorHandle = 0;
             }
         }

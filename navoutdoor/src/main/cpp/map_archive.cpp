@@ -112,21 +112,40 @@ uint64_t readNumber(std::istream&in,unsigned bytes){uint64_t value=0;for(unsigne
 void expectNumber(std::istream&in,uint64_t value,unsigned bytes){if(readNumber(in,bytes)!=value)throw std::runtime_error("Semantic sidecar field mismatch");}
 void writeHeader(std::ostream&out,const TreeInfo&t){out.write("NSEM0001",8);writeNumber(out,1,4);writeNumber(out,t.depth,4);writeNumber(out,t.resolutionBits,8);writeNumber(out,t.nodes,8);writeNumber(out,t.leaves,8);writeNumber(out,25,4);out.write(reinterpret_cast<const char*>(librarySha.data()),librarySha.size());out.write(reinterpret_cast<const char*>(buildId.data()),buildId.size());}
 void verifyHeader(std::istream&in,const TreeInfo&t){std::array<char,8> magic{};in.read(magic.data(),magic.size());if(!in||std::memcmp(magic.data(),"NSEM0001",8))throw std::runtime_error("Invalid semantic sidecar header");expectNumber(in,1,4);expectNumber(in,t.depth,4);expectNumber(in,t.resolutionBits,8);expectNumber(in,t.nodes,8);expectNumber(in,t.leaves,8);expectNumber(in,25,4);for(uint8_t b:librarySha)expectNumber(in,b,1);for(uint8_t b:buildId)expectNumber(in,b,1);}
+std::array<uint8_t,25> encodeSidecarNode(const void* node,uint8_t depth,uint64_t path,uint8_t mask) {
+    std::array<uint8_t,25> record{};
+    record[0]=depth;
+    for(unsigned i=0;i<8;i++)record[1+i]=static_cast<uint8_t>(path>>(8*i));
+    record[9]=mask;
+    auto encodeBits=[&](size_t recordOffset,size_t nodeOffset) {
+        uint32_t value=load<uint32_t>(node,nodeOffset);
+        for(unsigned i=0;i<4;i++)record[recordOffset+i]=static_cast<uint8_t>(value>>(8*i));
+    };
+    encodeBits(10,8);
+    for(unsigned i=0;i<3;i++) {
+        record[14+i]=load<uint8_t>(node,12+i);
+        record[17+i]=load<uint8_t>(node,16+i);
+    }
+    encodeBits(20,20);
+    record[24]=load<uint8_t>(node,24);
+    if(record[24]>1)throw std::runtime_error("Invalid native semantic display flag");
+    return record;
+}
 void writeSidecar(const TreeInfo&t,const std::string&filename) {
     std::ofstream out(filename,std::ios::binary|std::ios::trunc);if(!out)throw std::runtime_error("Cannot create semantic sidecar");
     writeHeader(out,t);
     walk(t,[&](const void*node,uint8_t depth,uint64_t path,uint8_t mask){
-        writeNumber(out,depth,1);writeNumber(out,path,8);writeNumber(out,mask,1);writeNumber(out,load<uint32_t>(node,8),4);
-        for(size_t offset:{12,13,14,16,17,18})writeNumber(out,load<uint8_t>(node,offset),1);
-        writeNumber(out,load<uint32_t>(node,20),4);uint8_t flag=load<uint8_t>(node,24);if(flag>1)throw std::runtime_error("Invalid native semantic display flag");writeNumber(out,flag,1);
+        auto record=encodeSidecarNode(node,depth,path,mask);
+        out.write(reinterpret_cast<const char*>(record.data()),record.size());
     });
     out.flush();if(!out)throw std::runtime_error("Semantic sidecar write failed");out.close();
     // Parse the sidecar and compare EVERY field with the unchanged original, including NaN bits.
     std::ifstream in(filename,std::ios::binary);verifyHeader(in,t);
     walk(t,[&](const void*node,uint8_t depth,uint64_t path,uint8_t mask){
-        expectNumber(in,depth,1);expectNumber(in,path,8);expectNumber(in,mask,1);expectNumber(in,load<uint32_t>(node,8),4);
-        for(size_t offset:{12,13,14,16,17,18})expectNumber(in,load<uint8_t>(node,offset),1);
-        expectNumber(in,load<uint32_t>(node,20),4);expectNumber(in,load<uint8_t>(node,24),1);
+        std::array<uint8_t,25> record{};
+        in.read(reinterpret_cast<char*>(record.data()),record.size());
+        if(!in||record!=encodeSidecarNode(node,depth,path,mask))
+            throw std::runtime_error("Semantic sidecar node mismatch");
     });
     if(in.peek()!=EOF)throw std::runtime_error("Unexpected trailing semantic sidecar bytes");
 }

@@ -5,7 +5,15 @@ internal class GlassesNavigationGuidance(
     private val stopMeters: Float,
     private val warningMeters: Float
 ) {
-    data class Cue(val text: String, val level: GuidanceLevel)
+    data class Cue(
+        val text: String,
+        val level: GuidanceLevel,
+        val stopDepth: GlassesObstacleGuidance.Observation? = null
+    )
+
+    companion object {
+        const val PHONE_STOP_RELEASE_MARGIN_METERS = 0.20f
+    }
 
     private val stabilizer = GuidanceStabilizer()
     private val tracker = NavigationCue.Tracker()
@@ -19,8 +27,17 @@ internal class GlassesNavigationGuidance(
 
     var sourceLabel = "眼镜"
     var phoneCamera = false
+        set(active) {
+            if (field != active) {
+                phoneStopDepth = null
+                firstClearPhoneDepthAt = null
+            }
+            field = active
+        }
     private var viewDirection = Float.NaN
     private var viewAttitude: FloatArray? = null
+    private var phoneStopDepth: GlassesObstacleGuidance.Observation? = null
+    private var firstClearPhoneDepthAt: Long? = null
 
     fun observeViewDirection(direction: Float, cameraToInertial: FloatArray? = null) {
         viewDirection = direction
@@ -71,13 +88,15 @@ internal class GlassesNavigationGuidance(
         viewDirection = Float.NaN
         viewAttitude = null
         observation = null
+        firstClearPhoneDepthAt = null
         projection = null
         lastMeasuredGrid = null
         return hadPlan
     }
 
-    fun reset() {
+    fun reset(keepPhoneDepthStop: Boolean = false) {
         clearView()
+        if (!keepPhoneDepthStop) phoneStopDepth = null
         stabilizer.reset()
         tracker.reset()
         composer.reset()
@@ -92,6 +111,32 @@ internal class GlassesNavigationGuidance(
 
     fun previewCue(now: Long): GlassesObstacleGuidance.Cue =
         GlassesObstacleGuidance.evaluate(currentDepth(), now, stopMeters, warningMeters)
+
+    private fun phoneDepthStop(now: Long): GlassesObstacleGuidance.Observation? {
+        val depth = currentDepth()
+        when {
+            depth == null || GlassesObstacleGuidance.unavailableReason(depth, now) != null ->
+                firstClearPhoneDepthAt = null
+            depth.front <= stopMeters -> {
+                phoneStopDepth = depth
+                firstClearPhoneDepthAt = null
+            }
+            phoneStopDepth != null -> {
+                val firstClearAt = firstClearPhoneDepthAt
+                when {
+                    depth.front < stopMeters + PHONE_STOP_RELEASE_MARGIN_METERS ->
+                        firstClearPhoneDepthAt = null
+                    firstClearAt == null || depth.capturedAt - firstClearAt >= GlassesObstacleGuidance.MAX_AGE_MILLIS ->
+                        firstClearPhoneDepthAt = depth.capturedAt
+                    depth.capturedAt > firstClearAt -> {
+                        phoneStopDepth = null
+                        firstClearPhoneDepthAt = null
+                    }
+                }
+            }
+        }
+        return phoneStopDepth
+    }
 
     fun retainedMap(now: Long): LocalPlanner.PathResult? {
         val current = view ?: return null
@@ -115,6 +160,14 @@ internal class GlassesNavigationGuidance(
     }
 
     fun update(now: Long, routeBearing: Float, headingAlignmentNeeded: Boolean = false): Cue {
+        if (phoneCamera) {
+            phoneDepthStop(now)?.let { depth ->
+                tracker.reset()
+                composer.reset()
+                val stop = GlassesObstacleGuidance.Cue.STOP
+                return Cue(stop.text, stop.level, depth)
+            }
+        }
         val latest = view
         val result = projection?.takeIf { latest != null && usable(it, latest, now) &&
             routeBearingMatches(it.view.routeBearing, routeBearing) }?.result

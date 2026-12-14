@@ -131,6 +131,13 @@ class MonocularDepth @JvmOverloads constructor(
             else -> 4f
         }
         val metricDepth = if (includeMetricDepth && scale != null) FloatArray(PIXELS) else null
+        // Only the bundled phone tail uses the 6 m colour scale and this calibration.
+        // Sector and independent stop distances have already been calculated above.
+        if (applyPhoneCalibration && scale != null &&
+            PhoneMapGeometry.renderDepth(depths, scale, previewColors, metricDepth)) {
+            return Result(Bitmap.createBitmap(previewColors, WIDTH, HEIGHT, Bitmap.Config.ARGB_8888),
+                sectors, metricDepth)
+        }
         for (i in depths.indices) {
             val raw = depths[i] * (scale ?: 1f)
             val value = if (applyPhoneCalibration) calibratePhoneDistance(raw) else raw

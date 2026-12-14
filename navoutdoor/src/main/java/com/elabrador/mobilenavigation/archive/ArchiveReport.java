@@ -84,7 +84,7 @@ final class ArchiveReport {
         entry(d,"semantic_configuration","JSON：类别、颜色与规划代价配置。","类别ID及RGB语义颜色");
         entry(d,"events","UTF-8 JSONL：每行一个事件；artifact事件保存每个文件的完整metadata与关联编号。","wall_time_ms为Unix毫秒；elapsed_time_ns为Android单调时钟纳秒；两者不能混算");
         entry(d,"navigation_video","H.264 MP4，使用相机实际输出尺寸，目标15FPS，约30秒一段，无音频。逐帧索引在artifact事件metadata.frames。","用width、height和rotation_degrees读取尺寸及播放朝向。PTS为微秒，索引提供采集时间与帧号。");
-        entry(d,"inference_rgb","JPEG质量80，只保存实际执行的语义推理输入。","手机448×336，D455f使用彩色输入尺寸。用inference_id关联深度及结果。");
+        entry(d,"inference_rgb","手机后摄保存 448×336 的无损 RGB8 PNG，历史手机档案使用 JPEG。D455f 保存质量 80 的 JPEG。","在语义推理实际执行时保存。手机后摄用 inference_id、camera_frame_number、capture_elapsed_ns 关联深度、标签和置信度，内参为 fx_px、fy_px、cx_px、cy_px。");
         entry(d,"inference_raw_depth","D455f 未对齐深度。gzip 解压后为小端 uint16 Z16，含行跨度。","米=uint16×depth_unit_m；0无效；按原始深度相机内参解释");
         entry(d,"inference_aligned_depth","gzip解压后小端uint16 Z16，librealsense Align(COLOR)。","米=uint16×depth_unit_m；0无效；使用彩色内参");
         entry(d,"phone_metric_depth","手机后摄 Metric3D 深度，gzip 解压后为小端 float32，逐行排列。","相机光学轴 Z 深度，单位米；与同 inference_id 的 RGB 对齐；内参见元数据");
@@ -118,7 +118,8 @@ final class ArchiveReport {
         out.append("没有语义或地图文件不自动意味着文件丢失：检查摘要的模块状态、是否完成VINS初始化，以及失败/缺失事件。结束时未完成的推理/云请求单独列出。录制完整只表示已观测数据写入成功，不表示所有算法均就绪。\n\n");
         out.append("人工标注在 artifacts/experiment_annotation/，按revision递增，最新版本为当前说明，历史版本保留。未确认到达/接管为未知，不能当成否。封存后补填的标注可能晚于这份摘要，务必检查此目录。\n\n");
         out.append("完整地图文件为 .navmap，含 occupancy.ot 及 semantics.bin。差分按 camera_segment、generation、sequence 和 SHA 恢复。导航会裁剪远处地图，可用 inspect_navigation_archive.py --reconstruct-maps 恢复各版地图。\n\n");
-        out.append("视频/JPEG有损压缩；Z16深度gzip无损；不保存连续原始RGB/深度、音频、API Key或认证头。模型文件本体另行保留，包内用模型SHA标识。\n\n");
+        out.append("v45 起手机后摄推理图为无损 RGB8 PNG，历史档案的推理图使用 JPEG。按 inference_id、相机帧号和采集纳秒查找同帧深度、语义标签和置信度。\n\n");
+        out.append("视频和 JPEG 使用有损压缩。PNG 推理图与 gzip 深度使用无损压缩。不保存连续原始 RGB 或深度、音频、API Key 或认证头。包内用 SHA 标识模型。\n\n");
         out.append("## 文件数量（不含本说明与摘要/字典）\n\n");
         JSONObject counts=summary.optJSONObject("file_counts_by_type");if(counts!=null){java.util.Iterator<String> keys=counts.keys();while(keys.hasNext()){String k=keys.next();out.append("- ").append(k).append(": ").append(counts.optLong(k)).append("\n");}}
         return out.toString();

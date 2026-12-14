@@ -24,6 +24,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CompletableFuture
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -197,54 +198,68 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
         vins?.close()
     }
 
+    fun phoneProgress(now: Long) = phoneVins?.startupProgress(now)
+
+    fun phonePoseReady(now: Long) = phoneVins?.hasRecentPose(now) == true
+
     fun onPhoneMotion(gyro: Boolean, timestampNanos: Long, x: Float, y: Float, z: Float) {
         phoneVins?.addMotion(gyro, timestampNanos, x, y, z)
     }
 
     fun samplePhone(frame: PhoneNavigationCamera.Frame, project: Boolean, navigate: Boolean, plan: Boolean,
-                    heading: Float, onPose: (Long, GlassesPose?, Float) -> Unit) {
+                    heading: Float, onPose: (Long, GlassesPose?, Float) -> Unit,
+                    submitMapping: ((GlassesNavigationFrame, CompletableFuture<FloatArray>) -> Unit)?) {
         if (closed) return
         val tracking = frame.vinsImage
         val intrinsics = tracking.calibration
-        if (navigate && phoneVins != null &&
+        if (phoneVins != null &&
             (phoneVinsCameraId != frame.cameraId || phoneVinsPictureWidth != intrinsics.width)) resetPhoneTracking()
         val requestGeneration = generation
-        val vins = if (navigate) {
-            val vins = phoneVins ?: PhoneVisualInertialTracker(intrinsics.fx, intrinsics.fy,
-                intrinsics.cx + tracking.imageLeft, intrinsics.cy, tracking.imageLeft, tracking.imageLeft + intrinsics.width,
-                phoneImuCalibration?.forFrame(frame), onRestart = { at ->
-                    main.post {
-                        if (!closed && generation == requestGeneration) onPose(at, null, Float.NaN)
-                    }
-                }) { at, pose, poseHeading ->
+        // Warm the same calibrated tracker while the rear-camera preview is visible.
+        // Only captures from an active navigation session may enter semantic mapping.
+        val vins = phoneVins ?: PhoneVisualInertialTracker(intrinsics.fx, intrinsics.fy,
+            intrinsics.cx + tracking.imageLeft, intrinsics.cy, tracking.imageLeft, tracking.imageLeft + intrinsics.width,
+            phoneImuCalibration?.forFrame(frame), onRestart = { at ->
                 main.post {
-                    if (!closed && generation == requestGeneration && phoneVins?.isCurrent(pose) == true) {
-                        onPose(at, pose, poseHeading)
-                    }
+                    if (!closed && generation == requestGeneration) onPose(at, null, Float.NaN)
                 }
-            }.also {
-                phoneVinsCameraId = frame.cameraId
-                phoneVinsPictureWidth = intrinsics.width
-                phoneVins = it
+            }) { at, pose, poseHeading ->
+            main.post {
+                if (!closed && generation == requestGeneration && phoneVins?.isCurrent(pose) == true) {
+                    onPose(at, pose, poseHeading)
+                }
             }
-            vins
-        } else null
-        val captureGeneration = vins?.generation
-        if (vins != null) {
-            vins.addFrame(tracking.gray, frame.capturedAt, heading, frame.recordingSegment)
+        }.also {
+            phoneVinsCameraId = frame.cameraId
+            phoneVinsPictureWidth = intrinsics.width
+            phoneVins = it
         }
+        val captureGeneration = vins.generation
+        vins.addFrame(tracking.gray, frame.capturedAt, heading, frame.recordingSegment)
         if (depthBusy.compareAndSet(false, true)) {
             val number = ++frameNumber
+            val mappingTracker = vins.takeIf { navigate && plan }
+            val pendingDepth = if (mappingTracker != null && submitMapping != null)
+                CompletableFuture<FloatArray>() else null
             if (!worker.post {
-                runPhoneDepth(frame, requestGeneration, number, project, vins.takeIf { plan },
-                    captureGeneration ?: 0L, heading)
-            }) depthBusy.set(false)
+                runPhoneDepth(frame, requestGeneration, number, project, mappingTracker,
+                    captureGeneration, heading, pendingDepth)
+            }) {
+                depthBusy.set(false)
+                return
+            }
+            if (pendingDepth != null && submitMapping != null) {
+                submitMapping(GlassesNavigationFrame(frame.capturedAt, heading, frame.focal, null,
+                    null, null, null, frame.cx, frame.cy, frame.focalY,
+                    mappingTracker, captureGeneration, frame.recordingSegment,
+                    frame.cameraFrameNumber, frame.captureNanos, frame.colors), pendingDepth)
+            }
         }
     }
 
     private fun runPhoneDepth(frame: PhoneNavigationCamera.Frame, requestGeneration: Long,
                               number: Long, project: Boolean, vins: PhoneVisualInertialTracker?,
-                              captureGeneration: Long, heading: Float) {
+                              captureGeneration: Long, heading: Float, pendingDepth: CompletableFuture<FloatArray>?) {
         try {
             if (closed || generation != requestGeneration) return
             val startedAt = SystemClock.elapsedRealtime()
@@ -261,10 +276,11 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
                 }
             }
             val depth = result.metricDepth
+            if (!closed && generation == requestGeneration) pendingDepth?.complete(depth)
             val projection = if (project) depth?.let {
                 GlassesDepthProjection.project(it, frame.focal, frame.cx)
             } else null
-            val rgb = if (vins != null && depth != null) copyPhoneRgb(frame.colors) else null
+            val rgb = if (pendingDepth == null && vins != null && depth != null) copyPhoneRgb(frame.colors) else null
             main.post deliver@{
                 if (closed || generation != requestGeneration) return@deliver
                 val navigation = GlassesNavigationFrame(frame.capturedAt, heading, frame.focal, result.sectorsMeters,
@@ -277,6 +293,7 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
             Log.w("PhoneDepth", "Metric3D failed", error)
             main.post { if (!closed && generation == requestGeneration) listener.onError() }
         } finally {
+            pendingDepth?.complete(null)
             depthBusy.set(false)
         }
     }

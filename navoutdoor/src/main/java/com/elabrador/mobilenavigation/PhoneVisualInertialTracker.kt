@@ -26,10 +26,22 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
             translationMeters.copyOf())
     }
 
-    private companion object {
+    internal companion object {
         // The tracker emits features near 10 Hz. Bound a stalled solver to roughly one second of inputs.
-        const val MAX_PENDING_FEATURE_FRAMES = 10
-        val generations = AtomicLong()
+        private const val MAX_PENDING_FEATURE_FRAMES = 10
+        private val generations = AtomicLong()
+
+        // UI diagnostics only. The native relative-pose solver needs >20 matches.
+        // Having more features does not prove sufficient overlap or parallax.
+        internal fun progress(failed: Boolean, ready: Boolean, now: Long, gyro: Long,
+                              accel: Long, estimate: Long, fewSince: Long): Progress = when {
+            failed -> Progress.FAILED
+            gyro < 0 || accel < 0 || now - minOf(gyro, accel) >= 1000L -> Progress.IMU
+            ready -> Progress.READY
+            estimate >= 0 && now - estimate >= 1000L -> Progress.SOLVER
+            fewSince >= 0 && now - fewSince >= 500L -> Progress.FEATURES
+            else -> Progress.INITIALIZING
+        }
     }
 
     private class EstimateWork(val engine: VinsMono, val frame: VinsMono.TrackedFrame,
@@ -56,12 +68,30 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
     @Volatile var generation = generations.incrementAndGet()
         private set
     private var lastReportAt = -1L
-    private var lastAcceptedAt = -1L
+    @Volatile private var lastAcceptedAt = -1L
+    private var lastAcceptedSegment: NavigationRecording.CameraSegment? = null
+
+    fun hasRecentPose(now: Long): Boolean {
+        val at = lastAcceptedAt
+        return !closed && !failed && at >= 0 && now - at in 0L until 1500L
+    }
+
     private var acceptedSinceReport = 0
     private var longestAcceptedGap = 0L
 
+    enum class Progress { FAILED, IMU, FEATURES, SOLVER, INITIALIZING, READY }
+
+    @Volatile private var gyroAt = -1L
+    @Volatile private var accelerometerAt = -1L
+    @Volatile private var lastEstimateAt = -1L
+    @Volatile private var lowFeatureSince = -1L
+
+    fun startupProgress(now: Long): Progress = progress(failed, hasRecentPose(now), now,
+        gyroAt, accelerometerAt, lastEstimateAt, lowFeatureSince)
+
     fun addMotion(gyro: Boolean, timestampNanos: Long, x: Float, y: Float, z: Float) {
         if (closed || failed) return
+        if (gyro) gyroAt = timestampNanos / 1_000_000L else accelerometerAt = timestampNanos / 1_000_000L
         val timestampMillis = timestampNanos / 1_000_000.0
         if (gyro) samples.addGyroscope(timestampMillis, x, y, z)
         else samples.addAccelerometer(timestampMillis, x, y, z)
@@ -71,8 +101,13 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
     fun addFrame(gray: ByteArray, capturedAt: Long, heading: Float,
                  recordingSegment: NavigationRecording.CameraSegment? = null) {
         if (closed || failed) return
+        val stride = when (gray.size) {
+            intrinsic.width * intrinsic.height -> intrinsic.width
+            MonocularDepth.WIDTH * intrinsic.height -> MonocularDepth.WIDTH
+            else -> return
+        }
         samples.addImage(VinsInputBuffer.ImageSample(capturedAt / 1000.0, gray, intrinsic.width,
-            intrinsic.height, MonocularDepth.WIDTH, intrinsic, heading, recordingSegment))
+            intrinsic.height, stride, intrinsic, heading, recordingSegment))
         requestImageDrain()
     }
 
@@ -107,18 +142,19 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
             engine = it
             Log.i("PhoneVins", "extrinsic_mode=${if (fixedExtrinsic != null) 0 else 1}")
         }
-        // Crop away the bars used to fit Metric3D's input before tracking features.
-        for (row in 0 until intrinsic.height) {
+        // The direct Camera2 raster is already packed. Preserve the padded fallback.
+        val packed = input.stride == intrinsic.width
+        if (!packed) for (row in 0 until intrinsic.height) {
             System.arraycopy(input.grayscale, row * input.stride + imageLeft, trackingImage,
                 row * intrinsic.width, intrinsic.width)
         }
-        val image = VinsInputBuffer.ImageSample(input.timestampSeconds, trackingImage, intrinsic.width,
+        val image = VinsInputBuffer.ImageSample(input.timestampSeconds,
+            if (packed) input.grayscale else trackingImage, intrinsic.width,
             intrinsic.height, intrinsic.width, intrinsic, input.heading, input.recordingSegment)
         val features = local.track(image) {
             restartTracking((input.timestampSeconds * 1000).roundToLong())
         }
-        // The solver consumes only the feature records, timestamp and heading from this frame.
-        // Native feature tracking is the only reader of the reusable grayscale pixels.
+        // Only the native feature tracker reads grayscale pixels.
         if (features != null) enqueueEstimate(EstimateWork(local, features, SystemClock.elapsedRealtime()))
     }
 
@@ -173,6 +209,8 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
         }
         val pose = estimate?.takeIf { it.initialized && abs(it.timestamp - input.timestampSeconds) < 0.030 }
         val featureCount = features.features.size / NativeVinsFeatureTracker.FEATURE_RECORD_LENGTH
+        lastEstimateAt = capturedAt
+        lowFeatureSince = if (featureCount > 20) -1L else lowFeatureSince.takeIf { it >= 0L } ?: capturedAt
         var firstAcceptedPose = false
         if (pose != null && capturedAt > lastAcceptedAt) {
             val result = toGlassesPose(pose, featureCount)
@@ -181,7 +219,9 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
                 if (lastAcceptedAt >= 0L) {
                     longestAcceptedGap = maxOf(longestAcceptedGap, capturedAt - lastAcceptedAt)
                 }
-                firstAcceptedPose = lastAcceptedAt < 0L
+                firstAcceptedPose = lastAcceptedAt < 0L ||
+                    (input.recordingSegment != null && input.recordingSegment !== lastAcceptedSegment)
+                lastAcceptedSegment = input.recordingSegment
                 lastAcceptedAt = capturedAt
                 acceptedSinceReport++
                 onPose(capturedAt, result, input.heading)
@@ -194,7 +234,8 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
                 "accepted", pose != null && capturedAt == lastAcceptedAt,
                 "time_offset_seconds", engine?.currentTimeOffsetSeconds(),
                 "extrinsic_mode", if (fixedExtrinsic != null) 0 else 1,
-                "queued_ms", queuedMillis, "solver_ms", solverMillis))
+                "queued_ms", queuedMillis, "solver_ms", solverMillis,
+                "tracked_features", featureCount, "gyro_last_ms", gyroAt, "accel_last_ms", accelerometerAt))
         }
         if (firstAcceptedPose || capturedAt - lastReportAt >= 1000L) {
             lastReportAt = capturedAt
@@ -227,6 +268,8 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
         poseHistory.clear()
         lastReportAt = -1L
         lastAcceptedAt = -1L
+        lastEstimateAt = -1L
+        lowFeatureSince = -1L
         acceptedSinceReport = 0
         longestAcceptedGap = 0L
         Log.i("PhoneVins", "tracker_restart source=$reason capture_ms=$capturedAt generation=$generation")

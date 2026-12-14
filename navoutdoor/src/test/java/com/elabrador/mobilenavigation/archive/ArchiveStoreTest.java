@@ -88,6 +88,24 @@ public class ArchiveStoreTest {
         }
     }
 
+    @Test public void videoFrameDropIsReportedSeparatelyFromOtherRecordingIssues() throws Exception {
+        try (ArchiveStore store = new ArchiveStore(directory(), System::nanoTime)) {
+            String id = store.begin("navigation", new JSONObject());
+            store.expect("navigation_video");
+            assertTrue(store.blob(id, "navigation_video", "mp4", new byte[]{1, 2}, new JSONObject()));
+            store.problem(id, "video_frame_dropped", ArchiveStore.json("reason", "encoder_queue_full"));
+            store.problem(id, "sample_unavailable", new JSONObject());
+            store.finish("done");
+            assertTrue(store.awaitIdle(10000));
+
+            JSONObject summary = store.sessions().getJSONObject(0);
+            assertEquals("incomplete", summary.getString("state"));
+            assertEquals(2, summary.getLong("write_errors"));
+            assertEquals(1, summary.getLong("video_frames_dropped"));
+            assertEquals(0, summary.getJSONArray("missing_required_types").length());
+        }
+    }
+
     @Test public void oversizedBlobMarksSessionIncompleteAndLifecycleStillCloses() throws Exception {
         try (ArchiveStore store = new ArchiveStore(directory(), System::nanoTime)) {
             String id = store.begin("navigation", new JSONObject());

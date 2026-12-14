@@ -10,5 +10,7 @@ class GlassesNavigationFrame(
     val vinsGeneration: Long = 0L,
     val recordingSegment: NavigationRecording.CameraSegment? = null,
     val cameraFrameNumber: Long = 0L,
-    val captureNanos: Long = 0L
+    val captureNanos: Long = 0L,
+    // PhoneCameraRaster allocates a fresh, immutable ARGB raster for every exposure.
+    val phoneArgb: IntArray? = null
 )

@@ -114,20 +114,66 @@ class GlassesNavigationGuidanceTest {
     }
 
     @Test
-    fun phoneRouteUsesTheMapAndThePreviewUsesDepth() {
+    fun phoneStopOverridesAnAcceptedPlanAndWaitsForTwoNewClearFrames() {
         guidance.phoneCamera = true
         val capture = phoneView(0, observeDepth = false)
         assertTrue(guidance.accept(projection(capture, capture), 25))
         assertEquals("直走", guidance.update(25, 0f).text)
-        for ((time, distance) in listOf(400L to 0.9f, 600L to 0.55f)) {
-            phoneView(time, front = distance)
-            assertEquals("直走", guidance.update(time, 0f).text)
-        }
+        phoneView(400, front = 0.9f)
+        assertEquals("直走", guidance.update(400, 0f).text)
+        phoneView(600, front = 0.55f)
+        assertEquals(GlassesObstacleGuidance.Cue.STOP.text, guidance.update(600, 0f).text)
         assertEquals(GlassesObstacleGuidance.Cue.STOP, guidance.previewCue(600))
-        guidance.observeViewDirection(45f)
-        assertEquals(GlassesObstacleGuidance.Cue.UNAVAILABLE, guidance.previewCue(610))
-        assertEquals("直走", guidance.update(610, 0f).text)
-        assertEquals("直走", guidance.update(2_200, 0f).text)
+        phoneView(800, front = 0.80f)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(800, 0f).level)
+        phoneView(1_000, front = 0.95f)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(1_000, 0f).level)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(1_010, 0f).level)
+        phoneView(1_200, front = 0.94f)
+        assertEquals("直走", guidance.update(1_200, 0f).text)
+    }
+
+    @Test
+    fun phoneStopsBeforePoseMapAndHeadingAreReady() {
+        guidance.phoneCamera = true
+        guidance.observeViewDirection(0f)
+        guidance.observeDepth(100, GlassesObstacleGuidance.Observation(2f, 0.65f, 2f, 100, 0f))
+        val stop = guidance.update(620, Float.NaN, headingAlignmentNeeded = true)
+        assertEquals(GlassesObstacleGuidance.Cue.STOP.text, stop.text)
+        assertEquals(GuidanceLevel.DANGER, stop.level)
+        assertEquals(100L, stop.stopDepth!!.capturedAt)
+    }
+
+    @Test
+    fun phoneRejectsExpiredInvalidAndOtherViewSamplesBeforeStopping() {
+        guidance.phoneCamera = true
+        guidance.observeViewDirection(0f)
+        guidance.observeDepth(0, GlassesObstacleGuidance.Observation(2f, 0.45f, 2f, 0, 0f))
+        assertEquals(GuidanceLevel.MUTED, guidance.update(1500, 0f).level)
+        guidance.observeDepth(1510, GlassesObstacleGuidance.Observation(0.4f, Float.NaN, 2f, 1510, 0f))
+        assertEquals(GuidanceLevel.MUTED, guidance.update(1520, 0f).level)
+        guidance.observeDepth(1550, GlassesObstacleGuidance.Observation(2f, 0.45f, 2f, 1550, 25f))
+        assertEquals(GuidanceLevel.MUTED, guidance.update(1560, 0f).level)
+    }
+
+    @Test
+    fun phoneCannotResumeWithDepthLossOrAfterOnlyOneClearFrameFollowingAReset() {
+        guidance.phoneCamera = true
+        phoneView(0, front = 0.50f)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(0, 0f).level)
+        phoneView(400, front = 0.90f)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(400, 0f).level)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(1900, 0f).level)
+        guidance.reset(keepPhoneDepthStop = true)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(1910, 0f).level)
+        phoneView(2000, front = 0.90f)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(2000, 0f).level)
+        phoneView(2400, front = 0.95f)
+        assertEquals(GuidanceLevel.MUTED, guidance.update(2400, 0f).level)
+        phoneView(2800, front = 0.55f)
+        assertEquals(GuidanceLevel.DANGER, guidance.update(2800, 0f).level)
+        guidance.reset()
+        assertEquals(GuidanceLevel.MUTED, guidance.update(2810, 0f).level)
     }
 
     @Test
@@ -150,7 +196,7 @@ class GlassesNavigationGuidanceTest {
     @Test
     fun phoneSkipsFollowingAnUnavailableBlockedOrTooShortPath() {
         guidance.phoneCamera = true
-        val capture = phoneView(0, front = 0.517f)
+        val capture = phoneView(0)
         assertEquals(GuidanceLevel.MUTED, guidance.update(0, 0f).level)
         val invalid = listOf(
             LocalPlanner.PathResult.waitingForTarget(),
@@ -193,7 +239,7 @@ class GlassesNavigationGuidanceTest {
     }
 
     @Test
-    fun phoneFollowsAnInPlaceTurnDuringADepthGap() {
+    fun phoneFollowsAnInPlaceTurnDuringADepthGapUntilFreshNearDepth() {
         guidance.phoneCamera = true
         val capture = phoneView(0)
         val largeTurn = LocalPlanner.PathResult(path, true, -100f, false, 0, 0, 0)
@@ -203,7 +249,7 @@ class GlassesNavigationGuidanceTest {
         assertTrue(guidance.accept(projection(capture, late, largeTurn), 1540))
         assertEquals("原地右转100度", guidance.update(1540, 0f).text)
         phoneView(1570, front = 0.5f)
-        assertEquals("原地右转100度", guidance.update(1570, 0f).text)
+        assertEquals(GlassesObstacleGuidance.Cue.STOP.text, guidance.update(1570, 0f).text)
     }
 
     @Test

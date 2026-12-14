@@ -12,6 +12,32 @@ import java.nio.ByteOrder;
 final class SwinlNpuEngine implements AutoCloseable {
     private static final String MAPILLARY_ASSET = "models/swinl-384.plan";
     private static final long MAPILLARY_BYTES = 459572610L;
+    private static final String SWINS_ASSET = "models/swin-s-navigation-384.plan";
+
+    enum Model {
+        D455F("15 类导航 Swin-L", 15, BuildConfig.SEMANTIC_MODEL_ASSET, BuildConfig.SEMANTIC_MODEL_BYTES),
+        PHONE_SWIN_L("65 类 Mapillary Swin-L", 65, MAPILLARY_ASSET, MAPILLARY_BYTES),
+        PHONE_SWIN_S("15 类导航 Swin-S", 15, SWINS_ASSET, BuildConfig.PHONE_SWINS_PLAN_BYTES);
+
+        final String label;
+        final int classes;
+        final String asset;
+        final long bytes;
+
+        Model(String label, int classes, String asset, long bytes) {
+            this.label = label;
+            this.classes = classes;
+            this.asset = asset;
+            this.bytes = bytes;
+        }
+    }
+
+    static Model selectModel(Context context, boolean phone) {
+        if (!phone) return Model.D455F;
+        // The archive test app can switch to the baseline between processes over ADB.
+        boolean baseline = BuildConfig.DEBUG && new File(context.getFilesDir(), "phone-swin-l-baseline").isFile();
+        return Model.PHONE_SWIN_S.bytes > 0 && !baseline ? Model.PHONE_SWIN_S : Model.PHONE_SWIN_L;
+    }
     static final int WIDTH = BuildConfig.SEMANTIC_MODEL_WIDTH;
     static final int HEIGHT = BuildConfig.SEMANTIC_MODEL_HEIGHT, PIXELS = WIDTH * HEIGHT;
     private final ByteBuffer input = direct(PIXELS * 3 * 2);
@@ -36,6 +62,11 @@ final class SwinlNpuEngine implements AutoCloseable {
         runner = preference == 1 && !highPriority && !measureTiming && burst
                 ? new NativeSwinlPlan(model, cache)
                 : new NativeSwinlPlan(model, cache, preference, highPriority, measureTiming, burst);
+    }
+
+    private SwinlNpuEngine(String model, String cache, boolean reusePhoneBuffers) {
+        javaIo = false;
+        runner = new NativeSwinlPlan(model, cache, reusePhoneBuffers);
     }
 
     private static ByteBuffer direct(int bytes) {
@@ -72,10 +103,19 @@ final class SwinlNpuEngine implements AutoCloseable {
     }
 
     static SwinlNpuEngine open(Context context, boolean mapillary) throws Exception {
-        File model = mapillary ? prepareModel(context, MAPILLARY_ASSET, MAPILLARY_BYTES) : prepareModel(context);
+        return open(context, mapillary ? Model.PHONE_SWIN_L : Model.D455F);
+    }
+
+    static SwinlNpuEngine open(Context context, Model selected) throws Exception {
+        File model = prepareModel(context, selected.asset, selected.bytes);
         File cache = new File(context.getCacheDir(), model.getName() + "-nnapi");
         if (!cache.isDirectory() && !cache.mkdirs()) {
             throw new IllegalStateException("无法创建 Swin-L NPU 缓存目录");
+        }
+        if (selected == Model.PHONE_SWIN_S) {
+            boolean disableReuse = BuildConfig.DEBUG &&
+                    new File(context.getFilesDir(), "phone-swin-s-no-buffer-reuse").isFile();
+            return new SwinlNpuEngine(model.getAbsolutePath(), cache.getAbsolutePath(), !disableReuse);
         }
         return new SwinlNpuEngine(model.getAbsolutePath(), cache.getAbsolutePath());
     }

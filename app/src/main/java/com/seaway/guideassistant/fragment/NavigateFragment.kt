@@ -48,6 +48,7 @@ import com.seaway.guideassistant.base.BaseBindFragment
 import com.seaway.guideassistant.base.Constant
 import com.seaway.guideassistant.ble.GlassesManager
 import com.seaway.guideassistant.databinding.FragmentNavigateBinding
+import com.elabrador.mobilenavigation.PhoneVisualInertialTracker.Progress as VinsProgress
 import com.seaway.guideassistant.depth.GlassesDepthProjection
 import com.seaway.guideassistant.depth.GlassesDepthSampler
 import com.seaway.guideassistant.depth.PhoneNavigationCamera
@@ -93,6 +94,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     private var lastDispatchedPlanId = -1
     private var lastAnnouncedCompleted = false
     private var lastSpokenGuidance: String? = null
+    private var outdoorGuidanceLevel = GuidanceLevel.MUTED
     private var singleNavigationArchiveSession: String? = null
     private var latestPhoneLocation: Location? = null
     private var selectedArchiveDestination: PlaceSuggestion? = null
@@ -201,6 +203,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
     private var glassesDepth: GlassesDepthSampler? = null
     private var phoneCamera: PhoneNavigationCamera? = null
     private var phoneTrackingActive = false
+    private var firstNavigationCapture = Long.MAX_VALUE
     private var lastPhonePoseAt = 0L
     private var lastPhonePoseReceivedAt = -1L
     private var lastPhoneStatusAt = 0L
@@ -362,8 +365,10 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
                     updateGlassesProjectionState(now)
                 }
                 bind.btnGlassesMappingCapture.isEnabled = !mappingCaptureActive && result.sectorsMeters != null
-                bind.ivGlassesDepth.setImageBitmap(result.preview)
-                bind.ivGlassesDepth.visibility = View.VISIBLE
+                if (!useD455f.value) {
+                    bind.ivGlassesDepth.setImageBitmap(result.preview)
+                    bind.ivGlassesDepth.visibility = View.VISIBLE
+                }
                 val depthStatus = if (outdoorCameraSource() == "phone") R.string.nav_phone_depth_result
                     else R.string.nav_glasses_depth_result
                 bind.tvGlassesDepthStatus.text = getString(depthStatus, frame, elapsedMs)
@@ -617,6 +622,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         phoneCamera?.close()
         phoneCamera = null
         phoneTrackingActive = false
+        firstNavigationCapture = Long.MAX_VALUE
         lastPhoneFrameAt = -1L
         lastPhonePoseReceivedAt = -1L
         phonePreviewPixels = null
@@ -642,12 +648,17 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             phoneTrackingActive = navigating
             lastPhonePoseAt = 0L
             lastPhonePoseReceivedAt = -1L
-            glassesDepth?.resetPhoneTracking()
-            Log.i("PhonePose", "navigation_tracking=$navigating")
+            firstNavigationCapture = if (navigating) frame.capturedAt else Long.MAX_VALUE
+            if (!navigating) glassesDepth?.resetPhoneTracking()
+            Log.i("PhonePose", "navigation_tracking=$navigating prewarmed=${glassesDepth?.phonePoseReady(now)}")
         }
         if (frame.capturedAt - lastPhoneStatusAt >= 200L) {
             lastPhoneStatusAt = frame.capturedAt
             val poseStatus = getString(when {
+                !navigating && glassesDepth?.phoneProgress(now) == VinsProgress.FAILED -> R.string.nav_phone_vins_failed
+                !navigating && glassesDepth?.phoneProgress(now) == VinsProgress.IMU -> R.string.nav_phone_vins_imu
+                !navigating && glassesDepth?.phoneProgress(now) == VinsProgress.FEATURES -> R.string.nav_phone_vins_features
+                !navigating && glassesDepth?.phonePoseReady(now) == true -> R.string.nav_phone_pose_preview_ready
                 !navigating -> R.string.nav_phone_pose_standby
                 lastPhonePoseReceivedAt >= 0L && now - lastPhonePoseReceivedAt < 1500L -> R.string.nav_phone_pose_tracking
                 lastPhonePoseAt != 0L -> R.string.nav_phone_pose_recovering
@@ -659,11 +670,13 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         }
         if (!glassesDepthFailed) {
             glassesDepth?.samplePhone(frame, bind.glassesLocalPreviewGroup.visibility == View.VISIBLE,
-                navigating, navigating && controller.canPlanGlassesFrame(), heading, ::onPhoneTracking)
+                navigating, navigating && controller.canPlanGlassesFrame(), heading, ::onPhoneTracking,
+                if (controller.startsPhoneSemanticBeforeDepth()) controller::submitPhoneMappingFrame else null)
         }
     }
 
     private fun onPhoneTracking(capturedAt: Long, pose: GlassesPose?, heading: Float) {
+        if (!phoneTrackingActive || capturedAt < firstNavigationCapture) return
         if (!outdoorNavigationActive.value || phoneCamera == null || useD455f.value || indoorPhaseActive.value) return
         if (pose == null) {
             if (lastPhonePoseAt != 0L) lastPhonePoseAt = -1L
@@ -691,31 +704,38 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         val now = SystemClock.elapsedRealtime()
         if (phoneStartupSince < 0L) phoneStartupSince = now
         val model = outdoorController?.phoneSemanticState()
+        val progress = glassesDepth?.phoneProgress(now)
         val message = when {
             phoneCameraFailed -> R.string.nav_phone_map_camera_failed
             lastPhoneFrameAt < 0L || now - lastPhoneFrameAt >= 1500L -> R.string.nav_phone_map_camera
             glassesDepthFailed -> R.string.nav_phone_map_depth_failed
+            !phoneStartupMapReady && progress == VinsProgress.FAILED -> R.string.nav_phone_vins_failed
+            !phoneStartupMapReady && progress == VinsProgress.IMU && now - phoneStartupSince >= 1000L -> R.string.nav_phone_vins_imu
             model == PhoneSemanticState.FAILED -> R.string.nav_phone_map_semantic_failed
             model == PhoneSemanticState.RETRYING -> R.string.nav_phone_map_retrying
             model == PhoneSemanticState.LOADING -> R.string.nav_phone_map_loading
             model == PhoneSemanticState.WARMING -> R.string.nav_phone_map_warming
             phoneStartupMapReady -> if (phoneStartupAligning) R.string.nav_phone_map_aligning else 0
             lastGlassesDepthAt <= 0L -> R.string.nav_phone_map_depth
-            lastPhonePoseReceivedAt < phoneStartupSince && now - phoneStartupSince >= 4000L -> R.string.nav_phone_map_move
+            progress == VinsProgress.FEATURES -> R.string.nav_phone_vins_features
+            progress == VinsProgress.SOLVER -> R.string.nav_phone_vins_busy
+            lastPhonePoseReceivedAt < 0L && now - phoneStartupSince >= 4000L -> R.string.nav_phone_map_move
             lastPhonePoseReceivedAt < 0L || now - lastPhonePoseReceivedAt >= 1500L -> R.string.nav_phone_map_position
             else -> R.string.nav_phone_map_building
         }
-        if (message == phoneStartupMessage) return
-        phoneStartupMessage = message
-        val view = bind.tvPhoneMapStartup
-        view.visibility = if (message == 0) View.GONE else View.VISIBLE
-        view.isClickable = message == R.string.nav_phone_map_semantic_failed
-        if (message != 0) {
-            view.setText(message)
-            NavigationArchive.event("navigation.phone_startup_status", NavigationArchive.json(
-                "stage", resources.getResourceEntryName(message), "elapsed_ms", now - phoneStartupSince))
+        if (message != phoneStartupMessage) {
+            phoneStartupMessage = message
+            val view = bind.tvPhoneMapStartup
+            view.visibility = if (message == 0) View.GONE else View.VISIBLE
+            view.isClickable = message == R.string.nav_phone_map_semantic_failed
+            if (message != 0) {
+                view.setText(message)
+                NavigationArchive.event("navigation.phone_startup_status", NavigationArchive.json(
+                    "stage", resources.getResourceEntryName(message), "elapsed_ms", now - phoneStartupSince))
+            }
         }
-        if (message == R.string.nav_phone_map_move && !phoneStartupSpokeMovement) {
+        if (message == R.string.nav_phone_map_move && !phoneStartupSpokeMovement &&
+            outdoorGuidanceLevel != GuidanceLevel.DANGER) {
             phoneStartupSpokeMovement = true
             TtsUtils.speak(getString(message))
         }
@@ -755,11 +775,12 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             bind.tvCameraStatus.setText(R.string.nav_phone_camera_starting)
         }
         bind.tvColorPreviewLabel.setText(if (d455f) R.string.nav_color_preview_label_camera else R.string.nav_color_preview_label_phone)
-        bind.tvDepthPreviewLabel.setText(R.string.nav_depth_preview_d455f)
-        bind.tvDepthPreviewLabel.visibility = if (d455f) View.VISIBLE else View.GONE
+        bind.tvDepthPreviewLabel.setText(if (d455f) R.string.nav_depth_preview_d455f else R.string.nav_depth_preview_phone)
         bind.ivColorPreview.setImageDrawable(null)
         bind.ivColorPreview.visibility = View.VISIBLE
+        bind.ivDepthPreview.setImageDrawable(null)
         bind.ivDepthPreview.visibility = if (d455f) View.VISIBLE else View.GONE
+        if (d455f) bind.ivGlassesDepth.visibility = View.GONE
         bind.groupGlassesDepth.visibility = if (d455f) View.GONE else View.VISIBLE
         if (d455f) bind.switchGlassesObstaclePreview.isChecked = false
         bind.groupD455fDistances.visibility = if (d455f) View.VISIBLE else View.GONE
@@ -1423,12 +1444,14 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
 
     private fun showOutdoorSelectGroup() {
         bind.groupOutdoorSelect.visibility = View.VISIBLE
+        bind.groupLocalNavigation.visibility = View.GONE
         bind.groupOutdoorActive.visibility = View.GONE
         renderGlassesSingleFramePreview()
     }
 
     private fun showOutdoorActiveGroup() {
         bind.groupOutdoorSelect.visibility = View.GONE
+        bind.groupLocalNavigation.visibility = View.VISIBLE
         bind.groupOutdoorActive.visibility = View.VISIBLE
         renderGlassesSingleFramePreview()
     }
@@ -1547,6 +1570,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
         }
 
         override fun onGuidanceChanged(text: String, level: GuidanceLevel) {
+            outdoorGuidanceLevel = level
             val displayed = text.ifBlank { getString(R.string.nav_voice_placeholder) }
             val color = colorFor(level)
             if (bind.tvGuidance.text.toString() != displayed) bind.tvGuidance.text = displayed
@@ -1592,7 +1616,7 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
                 plan.waitingReason != null -> plan.waitingReason
                 plan.blocked -> "局部规划：前方受阻"
                 plan.planned && plan.success -> "局部规划：转向 %+.0f°".format(plan.steeringDegrees)
-                plan.planned -> "局部规划：规划失败"
+                plan.planned -> "局部规划：未找到可走路线"
                 else -> plan.waitingReason ?: "局部规划：等待中"
             }
             bind.localPlanView.setPlan(
@@ -1671,11 +1695,11 @@ class NavigateFragment : BaseBindFragment<FragmentNavigateBinding>() {
             lastSpokenGuidance = null
             showOutdoorActiveGroup()
             val scroll = bind.sv
-            val guidance = bind.tvGuidance
+            val views = bind.groupNavigationViews
             scroll.post {
-                if (guidance.isAttachedToWindow && outdoorNavigationActive.value) {
-                    val area = android.graphics.Rect(0, 0, guidance.width, guidance.height)
-                    scroll.offsetDescendantRectToMyCoords(guidance, area)
+                if (views.isAttachedToWindow && outdoorNavigationActive.value) {
+                    val area = android.graphics.Rect(0, 0, views.width, views.height)
+                    scroll.offsetDescendantRectToMyCoords(views, area)
                     scroll.smoothScrollTo(0, area.top - scroll.paddingTop)
                 }
             }

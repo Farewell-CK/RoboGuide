@@ -18,6 +18,7 @@ import java.util.Collections;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -189,6 +190,11 @@ final class SemanticSegmenter implements AutoCloseable {
     private final Listener listener;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable ->
             new Thread(runnable, "semantic-inference"));
+    // Speculative work has no backlog. Saturation completes the future
+    // exceptionally and the map worker falls back to the normal fit.
+    private final ExecutorService phoneGeometry = new java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>(),
+            task -> new Thread(task, "phone-ground-fit"));
     private final ExecutorService mapExecutor = Executors.newSingleThreadExecutor(runnable ->
             new Thread(runnable, "semantic-map"));
     private final AtomicBoolean inferencePending = new AtomicBoolean(false);
@@ -367,10 +373,13 @@ final class SemanticSegmenter implements AutoCloseable {
         if (closed || wantsPhoneSwinl != phone || swinlReady(phone)) return;
         closeSwinl();
         if (phone) phoneSemanticState = PhoneSemanticState.LOADING;
-        String modelName = phone ? "65 类 Mapillary Swin-L" : "15 类导航 Swin-L";
+        SwinlNpuEngine.Model selected = phone ? phoneModel : SwinlNpuEngine.Model.D455F;
+        String modelName = selected.label;
         modelPreparationStatus = "正在加载 " + modelName + " 语义模型";
         listener.onStatus(modelPreparationStatus);
-        SwinlNpuEngine engine = SwinlNpuEngine.open(context, phone);
+        long loadStarted = SystemClock.elapsedRealtimeNanos();
+        SwinlNpuEngine engine = SwinlNpuEngine.open(context, selected);
+        long loadNs = SystemClock.elapsedRealtimeNanos() - loadStarted;
         if (closed || wantsPhoneSwinl != phone) {
             engine.close();
             return;
@@ -380,10 +389,13 @@ final class SemanticSegmenter implements AutoCloseable {
         listener.onStatus(modelPreparationStatus);
         try {
             engine.infer();
-            Log.i(TAG, "SWIN_WARMUP classes=" + (phone ? 65 : 15)
+            Log.i(TAG, "SWIN_WARMUP asset=" + selected.asset + " classes=" + selected.classes
+                    + " load_ms=" + loadNs / 1_000_000
                     + " model_ms=" + engine.modelNanos / 1_000_000 + " cold_compiles=" + engine.timings[4]);
             if (phone) NavigationArchive.event("phone_semantic_warmup", NavigationRecording.j(
-                    "model_ms", engine.modelNanos / 1_000_000, "cold_compiles", engine.timings[4]));
+                    "model_asset", selected.asset, "class_count", selected.classes,
+                    "load_ns", loadNs, "model_ms", engine.modelNanos / 1_000_000,
+                    "cold_compiles", engine.timings[4]));
         } catch (RuntimeException error) {
             if (phone) {
                 engine.close();
@@ -401,9 +413,18 @@ final class SemanticSegmenter implements AutoCloseable {
         modelPreparationStatus = null;
     }
 
+    private final SwinlNpuEngine.Model phoneModel;
+    private final boolean startPhoneSemanticBeforeDepth;
+
+    String phoneModelLabel() { return phoneModel.label; }
+    boolean startsPhoneSemanticBeforeDepth() { return startPhoneSemanticBeforeDepth; }
+
     SemanticSegmenter(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        phoneModel = SwinlNpuEngine.selectModel(this.context, true);
+        startPhoneSemanticBeforeDepth = phoneModel == SwinlNpuEngine.Model.PHONE_SWIN_S &&
+                !(BuildConfig.DEBUG && new File(this.context.getFilesDir(), "phone-swin-s-serial").isFile());
     }
 
     void initialize() {
@@ -519,9 +540,10 @@ final class SemanticSegmenter implements AutoCloseable {
         final SemanticPointCloud.Data cloud;
         final int[] colors;
         final float[] groundFitPoints;
+        final SourceGroundConfidence.Plane plane;
 
         PhoneCloud(GlassesSemanticMap.View capture, PhoneVisualInertialTracker tracker, long generation,
-                   long modelMillis, SemanticPointCloud.Data cloud, int[] colors, float[] groundFitPoints) {
+                   long modelMillis, SemanticPointCloud.Data cloud, int[] colors, float[] groundFitPoints, SourceGroundConfidence.Plane plane) {
             this.capture = capture;
             this.tracker = tracker;
             this.generation = generation;
@@ -529,6 +551,7 @@ final class SemanticSegmenter implements AutoCloseable {
             this.cloud = cloud;
             this.colors = colors;
             this.groundFitPoints = groundFitPoints;
+            this.plane = plane;
         }
     }
 
@@ -588,9 +611,17 @@ final class SemanticSegmenter implements AutoCloseable {
 
     void submitGlassesFrame(byte[] rgb, float[] depth, float focalPx, float focalY, float cx, float cy, GlassesSemanticMap.View capture,
                             GlassesPlanListener callback, PhoneVisualInertialTracker tracker, long captureGeneration) {
+        submitGlassesFrame(rgb, null, CompletableFuture.completedFuture(depth), focalPx, focalY, cx, cy,
+                capture, callback, tracker, captureGeneration);
+    }
+
+    void submitGlassesFrame(byte[] submittedRgb, int[] phoneArgb, CompletableFuture<float[]> depthInput, float focalPx, float focalY,
+                            float cx, float cy, GlassesSemanticMap.View capture, GlassesPlanListener callback,
+                            PhoneVisualInertialTracker tracker, long captureGeneration) {
         boolean phone = capture.getPhoneCamera();
         if (!canAcceptGlassesFrame(phone) || (!phone && capture.getPose() == null) ||
                 !capture.getEvidence().fresh(SystemClock.elapsedRealtime())) return;
+        long admittedAt = SystemClock.elapsedRealtimeNanos();
         enqueueInference(() -> {
             FrameEvidence evidence = capture.getEvidence();
             if (closed || !swinlReady(phone) || !evidence.fresh(SystemClock.elapsedRealtime()) ||
@@ -598,29 +629,71 @@ final class SemanticSegmenter implements AutoCloseable {
             try {
                 SwinlNpuEngine engine = swinlEngine;
                 int width = MonocularDepth.WIDTH, height = MonocularDepth.HEIGHT;
+                long preprocessStarted = SystemClock.elapsedRealtimeNanos();
+                // Pack only the selected exposure, off the preview/UI thread.
+                byte[] rgb = submittedRgb != null ? submittedRgb : packPhoneRgb(phoneArgb);
                 engine.prepareRgb(rgb, width * 3, 0, 0, width, height);
+                long preprocessNs = SystemClock.elapsedRealtimeNanos() - preprocessStarted;
                 if (phone) {
                     Log.d(TAG, "phone_semantic_begin age_ms=" + evidence.ageMillis(SystemClock.elapsedRealtime()));
                     NavigationArchive.trackProcessing(evidence.recordingSessionId, evidence.inferenceId, "phone_semantic_inference");
                     NavigationRecording.safe(() -> {
-                        NavigationArchive.eventFor(evidence.recordingSessionId, "phone_semantic_started",
-                                NavigationRecording.evidence(evidence));
-                        InferenceInputRecorder.offerPhone(rgb, depth, focalPx, focalY, cx, cy, evidence);
+                        JSONObject start = NavigationRecording.evidence(evidence);
+                        NavigationRecording.put(start, "capture_to_admit_ns", evidence.captureNanos > 0
+                                ? admittedAt - evidence.captureNanos : -1L);
+                        NavigationRecording.put(start, "waiting_for_model_ns", preprocessStarted - admittedAt);
+                        NavigationRecording.put(start, "route_revision", capture.getRouteRevision());
+                        NavigationArchive.eventFor(evidence.recordingSessionId, "phone_semantic_started", start);
+                        depthInput.thenAccept(depth -> {
+                            if (depth != null) InferenceInputRecorder.offerPhone(rgb, depth, focalPx, focalY, cx, cy, evidence);
+                        });
                     });
                 }
+                // Only prepare the frame actually admitted to inference. Never run
+                // this on the camera, obstacle-depth or VINS thread.
+                CompletableFuture<SourceGroundConfidence.Plane> plane = phone
+                        ? depthInput.thenApplyAsync(depth -> {
+                            if (depth == null || closed || !tracker.isCurrentGeneration(captureGeneration)) return null;
+                            float[] fit = SourceGroundConfidence.depthFitPoints(depth, width, height, focalPx, focalY, cx, cy);
+                            return SourceGroundConfidence.fitPlane(fit, java.util.concurrent.ThreadLocalRandom.current(), true);
+                        }, phoneGeometry)
+                        : null;
                 engine.infer();
                 long modelMillis = millis(engine.modelNanos);
                 if (phone) {
+                    int[] mapLabels = engine.mask;
+                    if (phoneModel == SwinlNpuEngine.Model.PHONE_SWIN_S) {
+                        NavigationSemanticLabels.toMapillary(engine.mask, maskBuffer);
+                        mapLabels = maskBuffer;
+                    }
+                    final int[] labels = mapLabels;
                     NavigationRecording.safe(() -> {
-                        NavigationRecording.semantic(engine.mask, engine.confidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, evidence);
+                        NavigationRecording.semantic(labels, engine.confidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, evidence);
                         JSONObject timing = NavigationRecording.evidence(evidence);
                         NavigationRecording.put(timing, "model_ms", modelMillis);
+                        NavigationRecording.put(timing, "preprocess_ns", preprocessNs);
+                        NavigationRecording.put(timing, "model_ns", engine.modelNanos);
+                        NavigationRecording.put(timing, "decode_ns", engine.decodeNanos);
+                        NavigationRecording.put(timing, "model_asset", phoneModel.asset);
+                        NavigationRecording.put(timing, "class_count", phoneModel.classes);
                         NavigationArchive.eventFor(evidence.recordingSessionId, "phone_semantic_completed", timing);
                     });
-                    // The phone model already emits original Mapillary class IDs.
-                    queuePhoneMapUpdate(depth, focalPx, focalY, cx, cy, capture, callback, modelMillis,
-                            engine.mask, engine.confidence, tracker, captureGeneration);
+                    float[] depth;
+                    try {
+                        depth = depthInput.get(1, TimeUnit.SECONDS);
+                    } catch (java.util.concurrent.TimeoutException error) {
+                        phoneMapStatus(capture, "depth_wait_timeout");
+                        return;
+                    }
+                    if (depth != null) {
+                        queuePhoneMapUpdate(depth, focalPx, focalY, cx, cy, capture, callback, modelMillis,
+                                labels, engine.confidence, tracker, captureGeneration, plane);
+                    } else {
+                        phoneMapStatus(capture, "no_valid_depth");
+                    }
                 } else {
+                    float[] depth = depthInput.getNow(null);
+                    if (depth == null) return;
                     NavigationSemanticLabels.toMapillary(engine.mask, maskBuffer);
                     mapExecutor.submit(() -> {
                         insertMonocularMap(depth, focalPx, focalY, cx, cy, capture, callback, modelMillis,
@@ -642,10 +715,30 @@ final class SemanticSegmenter implements AutoCloseable {
         });
     }
 
+    static SourceGroundConfidence.Plane completedPlane(CompletableFuture<SourceGroundConfidence.Plane> task) {
+        try {
+            return task.getNow(null);
+        } catch (java.util.concurrent.CompletionException | java.util.concurrent.CancellationException ignored) {
+            return null;
+        }
+    }
+
+    static byte[] packPhoneRgb(int[] argb) {
+        byte[] rgb = new byte[argb.length * 3];
+        int j = 0;
+        for (int color : argb) {
+            rgb[j++] = (byte)(color >>> 16);
+            rgb[j++] = (byte)(color >>> 8);
+            rgb[j++] = (byte)color;
+        }
+        return rgb;
+    }
+
     private void queuePhoneMapUpdate(float[] depth, float focalPx, float focalY, float cx, float cy,
                                      GlassesSemanticMap.View capture, GlassesPlanListener callback,
                                      long modelMillis, int[] mask, float[] confidence,
-                                     PhoneVisualInertialTracker tracker, long captureGeneration) {
+                                     PhoneVisualInertialTracker tracker, long captureGeneration,
+                                     CompletableFuture<SourceGroundConfidence.Plane> planeFuture) {
         if (!phoneCaptureCurrent(capture, tracker, captureGeneration)) {
             phoneMapStatus(capture, "capture_or_tracking_no_longer_current");
             return;
@@ -654,6 +747,7 @@ final class SemanticSegmenter implements AutoCloseable {
             phoneMapStatus(capture, "map_worker_busy");
             return;
         }
+        long queuedAt = SystemClock.elapsedRealtimeNanos();
         int[] frozenMask = mask.clone();
         float[] frozenConfidence = confidence.clone();
         try {
@@ -664,19 +758,29 @@ final class SemanticSegmenter implements AutoCloseable {
                         return;
                     }
                     int[] colors = MapillaryMetadata.colors(context);
-                    SemanticPointCloud.Data cloud = GlassesCamera.INSTANCE.semanticCloud(depth, focalPx,
-                            frozenMask, frozenConfidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, colors, focalY, cx, cy);
+                    long workerAt = SystemClock.elapsedRealtimeNanos();
+                    // The old synchronous calculation remains the fallback if the
+                    // background fit was late or failed. Never delay a new map.
+                    SourceGroundConfidence.Plane plane = completedPlane(planeFuture);
+                    PhoneMapGeometry geometry = PhoneMapGeometry.build(depth, focalPx, focalY, cx, cy,
+                            frozenMask, frozenConfidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, colors, plane == null);
+                    SemanticPointCloud.Data cloud = geometry.cloud;
                     if (cloud.confidence.length == 0) {
                         phoneMapStatus(capture, "no_valid_depth");
                         return;
                     }
-                    float[] fitPoints = SourceGroundConfidence.depthFitPoints(depth, MonocularDepth.WIDTH,
-                            MonocularDepth.HEIGHT, focalPx, focalY, cx, cy);
+                    float[] fitPoints = geometry.fitPoints;
                     long previousModelMillis = insertWaitingPhoneCloud();
                     if (!phoneCaptureCurrent(capture, tracker, captureGeneration)) return;
                     PhoneCloud next = new PhoneCloud(capture, tracker, captureGeneration,
-                            modelMillis, cloud, colors, fitPoints);
+                            modelMillis, cloud, colors, fitPoints, plane);
+                    long projectedAt = SystemClock.elapsedRealtimeNanos();
                     GlassesPose pose = findPhoneCloudPose(next);
+                    FrameEvidence measured = capture.getEvidence();
+                    if (measured.recordingSessionId != null) NavigationRecording.safe(() ->
+                        NavigationRecording.cameraEvent(measured.recordingSegment, "phone_map_queue_timing",
+                            NavigationRecording.j("inference_id", measured.inferenceId, "queued_ns", workerAt - queuedAt,
+                                "cloud_ns", projectedAt - workerAt, "pose_available", pose != null)));
                     if (pose != null) {
                         boolean inserted = insertPhoneCloud(next, pose);
                         if (inserted || previousModelMillis >= 0) {
@@ -744,9 +848,9 @@ final class SemanticSegmenter implements AutoCloseable {
         if (!phoneCaptureCurrent(input.capture, input.tracker, input.generation)) return false;
         GlassesSemanticMap.View matched = input.capture.copy(evidence, pose, input.capture.getHeading(),
                 input.capture.getRouteBearing(), true, null, true,
-                input.capture.getPoseReceivedAt(), input.capture.getRouteBearingAt());
+                input.capture.getPoseReceivedAt(), input.capture.getRouteBearingAt(), input.capture.getRouteRevision());
         if (glassesMap == null) glassesMap = new GlassesSemanticMap(context, OCTOMAP_RESOLUTION_METERS);
-        boolean inserted = glassesMap.insert(matched, input.cloud, input.colors, input.groundFitPoints);
+        boolean inserted = glassesMap.insert(matched, input.cloud, input.colors, input.groundFitPoints, input.plane);
         phoneMapStatus(input.capture, inserted ? "inserted" : "empty_map_update");
         return inserted;
     }
@@ -784,13 +888,22 @@ final class SemanticSegmenter implements AutoCloseable {
         return currentPose.getGeneration() == capture.getPose().getGeneration();
     }
 
+    // Only the map worker accesses this pair. A pose task queued behind a fusion
+    // may find that the exact same view was already projected by the fusion.
+    private GlassesSemanticMap.View lastProjectedView;
+    private FrameEvidence lastProjectedCapture;
+
     private void publishGlassesProjection(GlassesPlanListener callback, long modelMillis) throws Exception {
         GlassesSemanticMap.View view = glassesView;
         if (closed || glassesMap == null || view == null) return;
+        if (view.getPhoneCamera() && view == lastProjectedView &&
+                lastProjectedCapture == glassesMap.currentEvidence()) return;
         long start = SystemClock.elapsedRealtimeNanos();
         GlassesSemanticMap.Projection result = glassesMap.project(view);
         if (!closed && result != null) {
             callback.onResult(result, modelMillis, SystemClock.elapsedRealtimeNanos() - start);
+            lastProjectedView = view;
+            lastProjectedCapture = result.getCapture();
         }
     }
 
@@ -1485,6 +1598,7 @@ final class SemanticSegmenter implements AutoCloseable {
         vinsPoseHistory.clear();
         executor.execute(this::closeInferenceResources);
         executor.shutdown();
+        phoneGeometry.shutdown();
         mapExecutor.execute(this::closeMapResources);
         mapExecutor.shutdown();
     }

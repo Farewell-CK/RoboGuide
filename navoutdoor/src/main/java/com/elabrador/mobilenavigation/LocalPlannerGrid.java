@@ -42,15 +42,29 @@ final class LocalPlannerGrid {
     }
 
     static int[][] preprocessSource(int[][] source) {
-        int rows=source.length,cols=source[0].length;int[][] out=new int[rows][cols];
-        for(int r=0;r<rows;r++)for(int c=0;c<cols;c++) {
-            if(source[r][c]<0){out[r][c]=50;continue;}
-            int maximum=0;
-            for(int dr=-3;dr<=3;dr++)for(int dc=-3;dc<=3;dc++) {
-                int rr=r+dr,cc=c+dc;
-                if(rr>=0&&rr<rows&&cc>=0&&cc<cols)maximum=Math.max(maximum,Math.max(0,source[rr][cc]));
+        int rows = source.length, cols = source[0].length;
+        int[][] horizontal = new int[rows][cols], out = new int[rows][cols];
+        // A rectangular maximum is separable. Apply unknown/zero rules only
+        // after both passes so an unknown cell cannot propagate a cost of 50.
+        for (int r = 0; r < rows; r++) {
+            int[] line = source[r];
+            for (int c = 0; c < cols; c++) {
+                int best = 0, end = Math.min(c + SAFETY_RADIUS_CELLS, cols - 1);
+                for (int k = Math.max(c - SAFETY_RADIUS_CELLS, 0); k <= end; k++)
+                    best = Math.max(best, line[k]);
+                horizontal[r][c] = best;
             }
-            out[r][c]=source[r][c]==0&&maximum>0?20:maximum;
+        }
+        for (int r = 0; r < rows; r++) {
+            int first = Math.max(r - SAFETY_RADIUS_CELLS, 0);
+            int last = Math.min(r + SAFETY_RADIUS_CELLS, rows - 1);
+            for (int c = 0; c < cols; c++) {
+                int cost = source[r][c];
+                if (cost < 0) { out[r][c] = 50; continue; }
+                int best = 0;
+                for (int k = first; k <= last; k++) best = Math.max(best, horizontal[k][c]);
+                out[r][c] = cost == 0 && best > 0 ? SAFETY_COST : best;
+            }
         }
         return out;
     }

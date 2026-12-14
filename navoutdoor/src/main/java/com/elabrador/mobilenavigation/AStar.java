@@ -12,7 +12,8 @@ final class AStar {
     enum Heuristic { MANHATTAN, EUCLIDEAN }
     private final int[] start, goal; private final int[][] map; private final Set<Long> obstacles;
     private final int rows, cols; private final double alpha, turnPenalty; private final Heuristic heuristic;
-    private double minimumCellCost;
+    private double minimumCellCost, rayLength;
+    private static final double DIAGONAL = Math.hypot(1, 1);
     private final int[][] motions={{-1,0},{-1,1},{0,1},{1,1},{1,0},{1,-1},{0,-1},{-1,-1}};
     AStar(int[] start,int[] goal,int[][] map,Set<Long> obstacles,Heuristic heuristic,double alpha){this(start,goal,map,obstacles,heuristic,alpha,0.0);}
     AStar(int[] start,int[] goal,int[][] map,Set<Long> obstacles,Heuristic heuristic,double alpha,double turnPenalty){this.start=start;this.goal=goal;this.map=map;this.obstacles=obstacles;this.heuristic=heuristic;this.alpha=alpha;this.turnPenalty=Math.max(0.0,turnPenalty);rows=map.length;cols=map[0].length;}
@@ -26,20 +27,21 @@ final class AStar {
                 ||goal[0]<0||goal[0]>=rows||goal[1]<0||goal[1]>=cols
                 ||obstacles.contains(key(start[0],start[1]))||obstacles.contains(key(goal[0],goal[1])))
             return Collections.emptyList();
-        minimumCellCost=Double.POSITIVE_INFINITY;
-        for(int r=0;r<rows;r++)for(int c=0;c<cols;c++)
-            if(!obstacles.contains(key(r,c)))minimumCellCost=Math.min(minimumCellCost,Math.abs(map[r][c]));
-        if(!Double.isFinite(minimumCellCost))return Collections.emptyList();
-        if(turnPenalty>0.0)return searchingWithTurnPenalty();
         final int cells=rows*cols;
-        double[] g=new double[cells]; Arrays.fill(g,Double.POSITIVE_INFINITY);
-        int[] parent=new int[cells]; Arrays.fill(parent,-1);
         boolean[] occupied=new boolean[cells];
         for(long obstacle:obstacles){int ox=x(obstacle),oy=y(obstacle);if(ox>=0&&ox<rows&&oy>=0&&oy<cols)occupied[ox*cols+oy]=true;}
+        // Reuse the collision mask for this scan instead of boxing a Long for every cell.
+        minimumCellCost=Double.POSITIVE_INFINITY;
+        for(int r=0;r<rows;r++)for(int c=0;c<cols;c++)
+            if(!occupied[r*cols+c])minimumCellCost=Math.min(minimumCellCost,Math.abs(map[r][c]));
+        if(!Double.isFinite(minimumCellCost))return Collections.emptyList();
+        rayLength=Math.hypot(goal[0]-start[0],goal[1]-start[1]);
+        if(turnPenalty>0.0)return searchingWithTurnPenalty(occupied);
+        double[] g=new double[cells]; Arrays.fill(g,Double.POSITIVE_INFINITY);
+        int[] parent=new int[cells]; Arrays.fill(parent,-1);
         PriorityQueue<Node> open=new PriorityQueue<>(Comparator
                 .comparingDouble((Node n)->n.f)
-                .thenComparingInt(node->node.n/cols)
-                .thenComparingInt(node->node.n%cols));
+                .thenComparingInt(node->node.n));
         int st=start[0]*cols+start[1],go=goal[0]*cols+goal[1];
         g[st]=0.0;parent[st]=st;
         open.add(new Node(st,0.0,heuristic(start[0],start[1])));
@@ -66,17 +68,13 @@ final class AStar {
     /** Direction is part of the state, so every real heading change costs once.
      * The penalty deliberately does not depend on turn angle.
      */
-    private List<int[]> searchingWithTurnPenalty(){
+    private List<int[]> searchingWithTurnPenalty(boolean[] occupied){
         final int headings=9,none=8,cells=rows*cols,states=cells*headings;
         double[] g=new double[states];Arrays.fill(g,Double.POSITIVE_INFINITY);
         int[] parent=new int[states];Arrays.fill(parent,-1);
-        boolean[] occupied=new boolean[cells];
-        for(long obstacle:obstacles){int ox=x(obstacle),oy=y(obstacle);if(ox>=0&&ox<rows&&oy>=0&&oy<cols)occupied[ox*cols+oy]=true;}
         PriorityQueue<DirectionNode> open=new PriorityQueue<>(Comparator
                 .comparingDouble((DirectionNode n)->n.f)
-                .thenComparingInt(n->n.state/headings/cols)
-                .thenComparingInt(n->n.state/headings%cols)
-                .thenComparingInt(n->n.state%headings));
+                .thenComparingInt(n->n.state));
         int startCell=start[0]*cols+start[1],goalCell=goal[0]*cols+goal[1];
         int startState=startCell*headings+none;
         g[startState]=0.0;parent[startState]=startState;
@@ -106,11 +104,11 @@ final class AStar {
         return path;
     }
     private double cost(int x,int y,int nx,int ny){
-        return alpha*Math.hypot(nx-x,ny-y)+Math.abs(map[nx][ny])
+        return alpha*(nx == x || ny == y ? 1.0 : DIAGONAL)+Math.abs(map[nx][ny])
                 + STRAIGHTNESS_TIE_BREAK*targetRayDeviation(nx,ny);
     }
     private double targetRayDeviation(int x,int y){
-        double dx=goal[0]-start[0],dy=goal[1]-start[1],length=Math.hypot(dx,dy);
+        double dx=goal[0]-start[0],dy=goal[1]-start[1],length=rayLength;
         if(length<1e-9)return 0.0;
         return Math.abs(dy*(x-start[0])-dx*(y-start[1]))/length;
     }

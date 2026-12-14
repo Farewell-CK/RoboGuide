@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Materialize only the five Git LFS assets needed for Swin-L fast builds."""
+"""Materialize the Git LFS assets needed for Swin-L fast builds."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,7 @@ REQUIRED = [
     'librealsense/src/main/jniLibs/arm64-v8a/librealsense2.so',
     'navoutdoor/src/main/jniLibs/arm64-v8a/libelabrador_native.so',
     'navoutdoor/src/main/jniLibs/arm64-v8a/libvins_estimator.so',
+    'navoutdoor/src/main/jniLibs/arm64-v8a/libvins_phone_estimator.so',
     'navoutdoor/src/main/jniLibs/arm64-v8a/libvins_feature_tracker.so',
     'navoutdoor/src/swinlFast/assets/models/swinl-384.plan',
 ]

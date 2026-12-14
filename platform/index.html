@@ -45,8 +45,15 @@ async function preview(id,file){
     const meta=file.metadata||{};video.ontimeupdate=()=>{if(Date.now()-lastTimelineTick<800)return;lastTimelineTick=Date.now();if(meta.start_elapsed_ns)timelineAt(id,meta.start_elapsed_ns/1e6+video.currentTime*1000)};
     const note=document.createElement('p');note.textContent='回放时间线显示此片段对应时刻的导航、距离、规划和模型事件。';panel.append(note);return;
   }
-  if(/\.(jpg|png)$/.test(file.path)) {
-    mediaUrl=URL.createObjectURL(new Blob([data],{type:file.path.endsWith('.jpg')?'image/jpeg':'image/png'}));const image=document.createElement('img');image.src=mediaUrl;image.style.maxWidth='100%';panel.append(image);return;
+  const imageExtension = /\.(jpe?g|png)$/i.exec(file.path);
+  if (imageExtension) {
+    const type = imageExtension[1].toLowerCase() === 'png' ? 'image/png' : 'image/jpeg';
+    mediaUrl = URL.createObjectURL(new Blob([data], {type}));
+    const image = document.createElement('img');
+    image.src = mediaUrl;
+    image.style.maxWidth = '100%';
+    panel.append(image);
+    return;
   }
   const meta=file.metadata||{};const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');panel.append(canvas);
   canvas.style.cssText='max-width:100%;image-rendering:pixelated;border:1px solid #cddbe5';

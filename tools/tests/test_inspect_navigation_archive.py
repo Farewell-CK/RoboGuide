@@ -118,6 +118,22 @@ class InspectorTest(unittest.TestCase):
                 self.assertEqual("inference-1", result["processing_terminal_events"][0]["processing_id"])
                 self.assertEqual("video_frame_dropped", result["interruptions"][0]["type"])
 
+    def test_phone_inference_uses_metric_depth_in_exported_zip(self):
+        root = self.root / "session"
+        artifacts = []
+        for inference, extension in (("new", "png"), ("old", "jpg")):
+            metadata = {"inference_id": inference, "camera_source": "phone"}
+            artifacts.append((f"artifacts/inference_rgb/{inference}.{extension}", "inference_rgb", b"RGB", metadata))
+            for kind in ("phone_metric_depth", "semantic_labels", "semantic_confidence"):
+                artifacts.append((f"artifacts/{kind}/{inference}.bin", kind, b"data", metadata))
+        fixture(root, artifacts)
+        archive_zip = exported(root, self.root / "session.zip")
+        with inspect.Archive(archive_zip) as archive:
+            self.assertEqual([], archive.summary()["missing_inference_artifacts"])
+            for inference, extension in (("new", "png"), ("old", "jpg")):
+                with archive.open(f"artifacts/inference_rgb/{inference}.{extension}") as pixels:
+                    self.assertEqual(b"RGB", pixels.read())
+
     def test_tamper_missing_and_cross_session_events_are_rejected(self):
         root = self.root / "session"
         fixture(root, [("data.bin", "synthetic", b"abc", {})])

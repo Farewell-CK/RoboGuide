@@ -15,6 +15,11 @@ final class NativeSwinlPlan implements AutoCloseable {
         if (handle == 0L) throw new IllegalStateException("Swin-L MDLA plan creation failed");
     }
 
+    NativeSwinlPlan(String planPath, String cacheDirectory, boolean reusePhoneBuffers) {
+        handle = nativeCreatePhoneSwinS(planPath, cacheDirectory, reusePhoneBuffers);
+        if (handle == 0L) throw new IllegalStateException("Swin-S MDLA plan creation failed");
+    }
+
     NativeSwinlPlan(String planPath, String cacheDirectory, int preference, boolean highPriority,
                     boolean measureTiming, boolean burst) {
         handle = nativeCreateTuned(planPath, cacheDirectory, preference, highPriority, measureTiming, burst);
@@ -35,6 +40,8 @@ final class NativeSwinlPlan implements AutoCloseable {
     }
 
     private static native long nativeCreate(String planPath, String cacheDirectory);
+    private static native long nativeCreatePhoneSwinS(String planPath, String cacheDirectory,
+                                                      boolean reusePhoneBuffers);
     private static native long nativeCreateTuned(String planPath, String cacheDirectory,
                                                  int preference, boolean highPriority, boolean measureTiming, boolean burst);
     static native void nativePrepareRgb(byte[] rgb, int stride, int xOffset, int yOffset,

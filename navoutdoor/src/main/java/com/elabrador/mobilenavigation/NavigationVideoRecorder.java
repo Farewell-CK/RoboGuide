@@ -103,6 +103,8 @@ final class NavigationVideoRecorder {
                               int offset, int width, int height, boolean writeToImage) {
         ByteBuffer plane = buffer.duplicate();
         int planeStart = plane.position();
+        byte[] interleavedRow = pixelStride > 1 && !writeToImage
+                ? new byte[(width - 1) * pixelStride + 1] : null;
         for (int row = 0; row < height; row++) {
             int planeRow = planeStart + row * rowStride;
             int packedRow = offset + row * width;
@@ -114,9 +116,11 @@ final class NavigationVideoRecorder {
                 for (int x = 0; x < width; x++) {
                     plane.put(planeRow + x * pixelStride, packed[packedRow + x]);
                 }
-            } else {
+            } else if (interleavedRow != null) {
+                plane.position(planeRow);
+                plane.get(interleavedRow);
                 for (int x = 0; x < width; x++) {
-                    packed[packedRow + x] = plane.get(planeRow + x * pixelStride);
+                    packed[packedRow + x] = interleavedRow[x * pixelStride];
                 }
             }
         }

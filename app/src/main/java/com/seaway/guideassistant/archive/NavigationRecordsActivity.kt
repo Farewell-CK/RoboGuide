@@ -192,12 +192,23 @@ class NavigationRecordsActivity : AppCompatActivity() {
                 textSize = 18f
             })
             val dropped = item.optLong("dropped_records", item.optLong("dropped", 0))
+            val videoFramesDropped = item.optLong("video_frames_dropped")
+            val missing = item.optJSONArray("missing_required_types")
+            val missingCount = missing?.length() ?: 0
+            val issues = item.optLong("write_errors") - videoFramesDropped - if (missingCount > 0) 1 else 0
             card.addView(TextView(this).apply {
                 text = buildString {
                     append("本地：${stateLabel(state)} · ${Formatter.formatFileSize(this@NavigationRecordsActivity, item.optLong("total_bytes"))}")
                     append("\n上传：${uploadLabel(item.optString("upload_state"))}")
                     if (dropped > 0) append("\n有 $dropped 条数据未能写入")
-                    val issues = item.optLong("write_errors")
+                    if (videoFramesDropped > 0) append("\n录像少录了 $videoFramesDropped 帧")
+                    if (missing != null && missingCount > 0) {
+                        val names = List(missingCount) { index ->
+                            val type = missing.optString(index)
+                            if (type == "navigation_video") "导航录像" else type
+                        }
+                        append("\n缺少必需文件（${names.joinToString("、")}）")
+                    }
                     if (issues > 0) append("\n有 $issues 条采集或写入异常")
                     val error = item.optString("upload_error")
                     if (error.isNotBlank()) append("\n$error")
