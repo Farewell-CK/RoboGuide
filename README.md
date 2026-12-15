@@ -22,8 +22,12 @@
 
 ```bash
 bash tools/build_navi_indoor.sh
-./gradlew :app:testDebugUnitTest :navoutdoor:testSwinlDebugUnitTest :app:verifyNaviDebugApk -PswinlFast=true -ParchiveTest=true -PnaviIntegrationTest=true --no-daemon
+./gradlew :app:testDebugUnitTest :navoutdoor:testSwinlDebugUnitTest :app:verifyNaviDebugApk \
+  -PswinlFast=true -ParchiveTest=true -PnaviIntegrationTest=true --no-daemon \
+  -PphoneSwinSPlan="$V51_PLAN" -PglassesDepthModelDir="$METRIC3D_DIR"
 ```
+
+构建前将 `V51_PLAN` 设为 [15 类 Swin-S 计划](tools/swinl_plan_export/README.zh-CN.md) 的绝对路径，将 `METRIC3D_DIR` 设为含 `trunk.plan` 和 `tail.onnx` 的深度模型目录。手机后摄使用 Swin-S，D455f 使用 `swinl-navigation-384.plan`。构建时排除历史对照用的 65 类 `swinl-384.plan`。缺少 Swin-S 时构建会报错。
 
 整合测试包名为 `com.seaway.guideassistant.swinl.navi`，名称为“RoboGuide·NAVI”，可以与既有导航应用并存；省略 `-PnaviIntegrationTest=true` 后沿用原分支的归档测试/正式包名规则，覆盖安装仍需签名一致。配套平台只需 Python 3 标准库，启动及手机连接方式见平台文档。
 

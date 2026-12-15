@@ -18,6 +18,7 @@ import org.json.JSONObject;
 
 public final class NavigationReplay {
     private static final int W = 448, H = 336, SW = 384, SH = 288, SP = SW * SH;
+    private static boolean exportLeaves;
     private static final class Frame {
         final String id;
         final float fx, fy, cx, cy;
@@ -38,8 +39,8 @@ public final class NavigationReplay {
             image.recycle();
             byte[] packed = SemanticSegmenter.packPhoneRgb(argb);
             System.arraycopy(packed, 0, rgb, 0, rgb.length);
-            labels = bytes(folder, id + ".labels");
-            confidence = floats(bytes(folder, id + ".confidence"));
+            labels = exportLeaves ? null : bytes(folder, id + ".labels");
+            confidence = exportLeaves ? null : floats(bytes(folder, id + ".confidence"));
             depth = floats(bytes(folder, id + ".depth"));
         }
     }
@@ -81,7 +82,7 @@ public final class NavigationReplay {
 
     private static final class Result {
         int[] labels, grid, display;
-        float[] depth, conf;
+        float[] depth, conf, leaves;
         long semanticNs, depthNs, pairedNs, mapNs;
     }
     private static float[] depth(Frame frame, MonocularDepth model, Result result) {
@@ -123,11 +124,14 @@ public final class NavigationReplay {
         SemanticPointCloud.Data cloud=g.cloud;
         if (ready!=null) SourceGroundConfidence.applyPlane(cloud,frame.pose,SourceGroundConfidence.walkableColors(colors),ready,true);
         else SourceGroundConfidence.apply(cloud,frame.pose,SourceGroundConfidence.walkableColors(colors),g.fitPoints,new Random(seed),true);
+        if (exportLeaves && cloud.confidence.length == 0) return result;
         if (NativeOctomap.nativeInsert(tree, cloud.xyz, cloud.semanticRgb, cloud.confidence, frame.pose) <= 0)
             throw new IllegalStateException("Empty tree at frame " + frame.id);
         float[] projection = frame.projection;
         float yaw = (float)Math.atan2(projection[4], projection[0]);
-        MapTransform.Grid grid = MapTransform.sourcePlanningGrid(NativeOctomap.nativeExportLeafs(tree),
+        float[] snapshot = NativeOctomap.nativeExportLeafs(tree);
+        if (exportLeaves) result.leaves = snapshot;
+        MapTransform.Grid grid = MapTransform.sourcePlanningGrid(snapshot,
                 projection[3], projection[7], projection[11], projection[3], projection[7], yaw, costs, true);
         result.grid = grid.cost;
         result.display = grid.displayCost;
@@ -150,20 +154,36 @@ public final class NavigationReplay {
                 java.nio.charset.StandardCharsets.UTF_8));
         if(frames.length()==0) throw new IllegalArgumentException("No matched frames");
         int rounds=Integer.parseInt(args[6]);
+        exportLeaves = args.length >= 8 && args[7].equals("temporal");
+        if (exportLeaves && rounds != 1) throw new IllegalArgumentException("One temporal run per export");
         long tree = NativeOctomap.nativeCreate(0.2f);
         ExecutorService worker = Executors.newSingleThreadExecutor();
         try (MonocularDepth metric = new MonocularDepth(new File(args[3]), new File(args[4]), new File(args[5]))) {
             try (SwinlNpuEngine swin=createSwin(args[1],args[2],true)){
              run(new Frame(folder,frames.getJSONObject(0)),swin,metric,worker,tree,colors,costs,42);
 
-             System.out.println("mode,round,elapsed_ms,rss_kib,frame,semantic_ns,depth_ns,pair_ns,map_ns,labels_diff,conf_diff,depth_diff,gridHash");
+             if (exportLeaves) System.out.println("frame,leaf_count,gridHash");
+             else System.out.println("mode,round,elapsed_ms,rss_kib,frame,semantic_ns,depth_ns,pair_ns,map_ns,labels_diff,conf_diff,depth_diff,gridHash");
              long start=System.nanoTime();
              for (int round=0; round<rounds; round++) {
               NativeOctomap.nativeClear(tree);
               for(int i=0;i<frames.length();i++){
+              if (exportLeaves && frames.getJSONObject(i).getBoolean("reset")) NativeOctomap.nativeClear(tree);
               Frame frame=new Frame(folder,frames.getJSONObject(i));
               overlap = args.length<8 || !args[7].equals("ab") || ((round+i)%2==0);
               Result r=run(frame,swin,metric,worker,tree,colors,costs,1200+i);
+              if (exportLeaves) {
+                  if (diff(r.depth,frame.depth)!=0) throw new IllegalStateException("Depth changed " + frame.id);
+                  if (r.leaves == null) {
+                      System.out.println(frame.id+",0,");
+                      continue;
+                  }
+                  ByteBuffer out = ByteBuffer.allocate(4*r.leaves.length).order(ByteOrder.LITTLE_ENDIAN);
+                  out.asFloatBuffer().put(r.leaves);
+                  Files.write(new File(folder,frame.id+".leaves").toPath(),out.array());
+                  System.out.println(frame.id+","+r.leaves.length/8+","+Arrays.hashCode(r.grid));
+                  continue;
+              }
               int diffLabels=0;for(int j=0;j<SP;j++)if((frame.labels[j]&255)!=r.labels[j])diffLabels++;
               String mem=Files.readAllLines(new File("/proc/self/status").toPath()).stream()
                       .filter(line -> line.startsWith("VmRSS:")).findFirst().orElseThrow(IllegalStateException::new).replaceAll("[^0-9]","");

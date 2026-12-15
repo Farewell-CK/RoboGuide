@@ -76,9 +76,22 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
     private var recordedPhoneFrontHard = BitSet()
     private var recordedPhoneGridAt = -1L
 
+    // Owned by the single map executor. Send the projection to the UI before
+    // serializing the native tree, without racing insertion or losing a frame.
+    private var pendingSnapshot: FrameEvidence? = null
+
+    fun finishPhoneSnapshot() {
+        val evidence = pendingSnapshot ?: return
+        pendingSnapshot = null
+        NavigationRecording.safe { FullMapRecorder.record(handle, evidence) }
+    }
+
     @JvmOverloads
     fun insert(view: View, cloud: SemanticPointCloud.Data, classColors: IntArray,
-               groundFitPoints: FloatArray?, plane: SourceGroundConfidence.Plane? = null): Boolean {
+               groundFitPoints: FloatArray?, plane: SourceGroundConfidence.Plane? = null,
+               deferSnapshot: Boolean = false): Boolean {
+        // A waiting cloud and the current cloud may both arrive in one task.
+        finishPhoneSnapshot()
         val pose = view.pose ?: return false
         if (cloud.confidence.isEmpty()) return false
         if (trackerGeneration != pose.generation) {
@@ -125,12 +138,13 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
                 val cloudRecorded = SystemClock.elapsedRealtimeNanos()
                 NavigationRecording.phoneMap(snapshot, view.evidence, pose, transform)
                 val localRecorded = SystemClock.elapsedRealtimeNanos()
-                FullMapRecorder.record(handle, view.evidence)
+                if (deferSnapshot) pendingSnapshot = view.evidence
+                else FullMapRecorder.record(handle, view.evidence)
                 NavigationRecording.cameraEvent(view.evidence.recordingSegment, "phone_map_insert_timing",
                     NavigationRecording.j("inference_id", view.evidence.inferenceId, "weight_ns", weighted - begin,
                         "octomap_ns", exported - weighted, "archive_ns", SystemClock.elapsedRealtimeNanos() - exported,
                         "cloud_record_ns", cloudRecorded - exported, "local_delta_ns", localRecorded - cloudRecorded,
-                        "prefit", plane != null, "pose_generation", pose.generation))
+                        "snapshot_deferred", deferSnapshot, "prefit", plane != null, "pose_generation", pose.generation))
             }
         }
         Log.i("GlassesOctomap", "frame=${view.evidence.cameraSeconds} tracker=${pose.generation}" +
@@ -233,6 +247,7 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
     }
 
     fun reset() {
+        finishPhoneSnapshot()
         if (handle != 0L) NativeOctomap.nativeClear(handle)
         trackerGeneration = null
         gravity = GlassesMapGravity()
@@ -251,6 +266,7 @@ internal class GlassesSemanticMap(private val context: Context, private val reso
     }
 
     fun close() {
+        finishPhoneSnapshot()
         if (handle != 0L) NativeOctomap.nativeDestroy(handle)
         handle = 0L
     }

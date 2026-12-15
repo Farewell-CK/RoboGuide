@@ -37,8 +37,8 @@ android {
         targetSdkVersion 34
         // NAVI's AAR and the existing RGB-D/VINS native libraries are ARM64.
         ndk { abiFilters 'arm64-v8a' }
-        versionCode 58
-        versionName "1.4-swin-navigation-384-v58"
+        versionCode 60
+        versionName "1.4-swin-navigation-384-v60"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 

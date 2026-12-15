@@ -15,7 +15,7 @@ REQUIRED = [
     'navoutdoor/src/main/jniLibs/arm64-v8a/libvins_estimator.so',
     'navoutdoor/src/main/jniLibs/arm64-v8a/libvins_phone_estimator.so',
     'navoutdoor/src/main/jniLibs/arm64-v8a/libvins_feature_tracker.so',
-    'navoutdoor/src/swinlFast/assets/models/swinl-384.plan',
+    'navoutdoor/src/swinlFast/assets/models/swinl-navigation-384.plan',
 ]
 
 

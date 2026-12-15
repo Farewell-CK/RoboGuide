@@ -310,7 +310,7 @@ final class SemanticSegmenter implements AutoCloseable {
         if (!USE_SWINL || closed || wantsPhoneSwinl == phone) return;
         wantsPhoneSwinl = phone;
         if (phone) phoneSemanticState = PhoneSemanticState.LOADING;
-        modelPreparationStatus = "正在加载 Swin-L 语义模型";
+        modelPreparationStatus = "正在加载 " + (phone ? phoneModel.label : "Swin-L") + " 语义模型";
         enqueueSwinlPreparation();
     }
 
@@ -357,26 +357,36 @@ final class SemanticSegmenter implements AutoCloseable {
                 if (closed || !wantsPhoneSwinl) return;
                 recordPhoneSwinlFailure(retryError, false);
                 phoneSemanticState = PhoneSemanticState.FAILED;
-                modelPreparationStatus = "Swin-L 语义模型准备失败";
+                modelPreparationStatus = phoneModel.label + " 语义模型准备失败";
                 throw retryError;
             }
         }
     }
 
     private void recordPhoneSwinlFailure(Exception error, boolean retrying) {
-        Log.w(TAG, "Phone Swin-L preparation failed; retrying=" + retrying, error);
+        Log.w(TAG, "Phone Swin-S preparation failed; retrying=" + retrying, error);
         NavigationArchive.event("phone_semantic_preparation_failed", NavigationRecording.j(
                 "phase", phoneSemanticState.name(), "error", errorMessage(error), "retrying", retrying));
     }
 
     private void prepareCurrentSwinl(boolean phone) throws Exception {
         if (closed || wantsPhoneSwinl != phone || swinlReady(phone)) return;
+        long queued = SystemClock.elapsedRealtime();
+        ModelPreparation.prepare(() -> !closed && wantsPhoneSwinl == phone, () -> {
+            prepareExclusive(phone, SystemClock.elapsedRealtime() - queued);
+            return null;
+        });
+    }
+
+    private void prepareExclusive(boolean phone, long waitMs) throws Exception {
+        if (closed || wantsPhoneSwinl != phone || swinlReady(phone)) return;
         closeSwinl();
         if (phone) phoneSemanticState = PhoneSemanticState.LOADING;
-        SwinlNpuEngine.Model selected = phone ? phoneModel : SwinlNpuEngine.Model.D455F;
+        SwinlNpuEngine.Model selected = SwinlNpuEngine.selectModel(phone);
         String modelName = selected.label;
         modelPreparationStatus = "正在加载 " + modelName + " 语义模型";
         listener.onStatus(modelPreparationStatus);
+        String startingSession = NavigationArchive.activeSessionId();
         long loadStarted = SystemClock.elapsedRealtimeNanos();
         SwinlNpuEngine engine = SwinlNpuEngine.open(context, selected);
         long loadNs = SystemClock.elapsedRealtimeNanos() - loadStarted;
@@ -392,9 +402,13 @@ final class SemanticSegmenter implements AutoCloseable {
             Log.i(TAG, "SWIN_WARMUP asset=" + selected.asset + " classes=" + selected.classes
                     + " load_ms=" + loadNs / 1_000_000
                     + " model_ms=" + engine.modelNanos / 1_000_000 + " cold_compiles=" + engine.timings[4]);
-            if (phone) NavigationArchive.event("phone_semantic_warmup", NavigationRecording.j(
+            // A previous screen may finish compiling while a new archive is recording.
+            if (phone && !closed && wantsPhoneSwinl) NavigationArchive.event("phone_semantic_warmup", NavigationRecording.j(
+                    "started_elapsed_ms", loadStarted / 1_000_000, "wait_ms", waitMs,
+                    "started_in_current_session", startingSession != null && startingSession.equals(NavigationArchive.activeSessionId()),
                     "model_asset", selected.asset, "class_count", selected.classes,
                     "load_ns", loadNs, "model_ms", engine.modelNanos / 1_000_000,
+                    "cache_hits", engine.timings[3], "compile_ms", engine.timings[0] / 1_000_000,
                     "cold_compiles", engine.timings[4]));
         } catch (RuntimeException error) {
             if (phone) {
@@ -416,15 +430,19 @@ final class SemanticSegmenter implements AutoCloseable {
     private final SwinlNpuEngine.Model phoneModel;
     private final boolean startPhoneSemanticBeforeDepth;
 
+    int phoneWarmupStep() {
+        return phoneSemanticState == PhoneSemanticState.WARMING
+                ? NativeSwinlPlan.nativeWarmupStep() : 0;
+    }
+
     String phoneModelLabel() { return phoneModel.label; }
     boolean startsPhoneSemanticBeforeDepth() { return startPhoneSemanticBeforeDepth; }
 
     SemanticSegmenter(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
-        phoneModel = SwinlNpuEngine.selectModel(this.context, true);
-        startPhoneSemanticBeforeDepth = phoneModel == SwinlNpuEngine.Model.PHONE_SWIN_S &&
-                !(BuildConfig.DEBUG && new File(this.context.getFilesDir(), "phone-swin-s-serial").isFile());
+        phoneModel = SwinlNpuEngine.selectModel(true);
+        startPhoneSemanticBeforeDepth = !(BuildConfig.DEBUG && new File(this.context.getFilesDir(), "phone-swin-s-serial").isFile());
     }
 
     void initialize() {
@@ -470,7 +488,8 @@ final class SemanticSegmenter implements AutoCloseable {
                 listener.onStatus(BuildConfig.SEMANTIC_MODEL_NAME + " 已加载（"
                         + backend + "），等待彩色帧");
             } catch (Exception error) {
-                if (USE_SWINL) modelPreparationStatus = "Swin-L 语义模型准备失败";
+                if (closed) return;
+                if (USE_SWINL) modelPreparationStatus = (wantsPhoneSwinl ? phoneModel.label : "Swin-L") + " 语义模型准备失败";
                 Log.e(TAG, "model init failed", error);
                 listener.onError(errorMessage(error));
             }
@@ -556,7 +575,7 @@ final class SemanticSegmenter implements AutoCloseable {
     }
 
     boolean canAcceptGlassesFrame(boolean phoneCamera) {
-        // Phone depth already delivers a bounded stream. While Swin-L is running its
+        // Phone depth already delivers a bounded stream. While Swin-S is running its
         // newest matched RGB/depth observation may replace the one waiting in the queue.
         return USE_SWINL && !closed && swinlReady(phoneCamera) && (phoneCamera || !inferencePending.get());
     }
@@ -589,6 +608,8 @@ final class SemanticSegmenter implements AutoCloseable {
                     publishGlassesProjection(callback, modelMillis);
                 } catch (Exception error) {
                     Log.e(TAG, "Glasses map projection failed", error);
+                } finally {
+                    if (glassesMap != null) glassesMap.finishPhoneSnapshot();
                 }
             });
         } catch (RejectedExecutionException ignored) {
@@ -661,12 +682,8 @@ final class SemanticSegmenter implements AutoCloseable {
                 engine.infer();
                 long modelMillis = millis(engine.modelNanos);
                 if (phone) {
-                    int[] mapLabels = engine.mask;
-                    if (phoneModel == SwinlNpuEngine.Model.PHONE_SWIN_S) {
-                        NavigationSemanticLabels.toMapillary(engine.mask, maskBuffer);
-                        mapLabels = maskBuffer;
-                    }
-                    final int[] labels = mapLabels;
+                    NavigationSemanticLabels.toMapillary(engine.mask, maskBuffer);
+                    final int[] labels = maskBuffer;
                     NavigationRecording.safe(() -> {
                         NavigationRecording.semantic(labels, engine.confidence, OUTPUT_WIDTH, OUTPUT_HEIGHT, evidence);
                         JSONObject timing = NavigationRecording.evidence(evidence);
@@ -806,6 +823,7 @@ final class SemanticSegmenter implements AutoCloseable {
                     Log.e(TAG, "Phone semantic mapping failed", error);
                     if (!closed) listener.onError(errorMessage(error));
                 } finally {
+                    if (glassesMap != null) glassesMap.finishPhoneSnapshot();
                     phoneMapUpdatePending.set(false);
                 }
             });
@@ -850,7 +868,7 @@ final class SemanticSegmenter implements AutoCloseable {
                 input.capture.getRouteBearing(), true, null, true,
                 input.capture.getPoseReceivedAt(), input.capture.getRouteBearingAt(), input.capture.getRouteRevision());
         if (glassesMap == null) glassesMap = new GlassesSemanticMap(context, OCTOMAP_RESOLUTION_METERS);
-        boolean inserted = glassesMap.insert(matched, input.cloud, input.colors, input.groundFitPoints, input.plane);
+        boolean inserted = glassesMap.insert(matched, input.cloud, input.colors, input.groundFitPoints, input.plane, true);
         phoneMapStatus(input.capture, inserted ? "inserted" : "empty_map_update");
         return inserted;
     }
@@ -907,7 +925,7 @@ final class SemanticSegmenter implements AutoCloseable {
         }
     }
 
-    // Both camera sources share one Swin-L engine, with at most one owned frame waiting.
+    // Both camera sources share one Swin engine, with at most one owned frame waiting.
     private void enqueueInference(Runnable inference) {
         synchronized (inputQueueLock) {
             if (closed) return;

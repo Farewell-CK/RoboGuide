@@ -15,6 +15,7 @@ import com.elabrador.mobilenavigation.GlassesCamera
 import com.elabrador.mobilenavigation.GlassesNavigationFrame
 import com.elabrador.mobilenavigation.GlassesPose
 import com.elabrador.mobilenavigation.GlassesPoseTracker
+import com.elabrador.mobilenavigation.ModelPreparation
 import com.elabrador.mobilenavigation.MonocularDepth
 import com.elabrador.mobilenavigation.PhoneVisualInertialTracker
 import com.elabrador.mobilenavigation.NavigationRecording
@@ -420,7 +421,7 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
         val override = File(app.filesDir, "glasses-depth")
         val trunkOverride = File(override, "trunk.plan")
         val tailOverride = File(override, "tail.onnx")
-        val cache = File(app.codeCacheDir, "metric3d-npu").apply { mkdirs() }
+        val cache = ModelPreparation.cache(File(app.codeCacheDir, "metric3d-npu"), app.noBackupFilesDir)
         if (trunkOverride.exists() || tailOverride.exists()) {
             require(trunkOverride.isFile && tailOverride.isFile) { "Metric3D requires both trunk.plan and tail.onnx" }
             return MonocularDepth(trunkOverride, tailOverride, cache, calibratePhoneDepth = false)

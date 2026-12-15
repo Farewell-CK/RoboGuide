@@ -569,6 +569,8 @@ class OutdoorNavController(
 
     fun phoneCaptureHeading(magneticHeading: Float): Float = correctMagneticHeading(magneticHeading)
 
+    fun phoneWarmupStep() = semanticSegmenter?.phoneWarmupStep() ?: 0
+
     fun phoneSemanticState(): PhoneSemanticState =
         semanticSegmenter?.phoneSemanticState() ?: PhoneSemanticState.LOADING
 

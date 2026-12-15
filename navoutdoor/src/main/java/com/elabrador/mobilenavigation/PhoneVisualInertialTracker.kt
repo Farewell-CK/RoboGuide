@@ -79,19 +79,25 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
     private var acceptedSinceReport = 0
     private var longestAcceptedGap = 0L
 
-    enum class Progress { FAILED, IMU, FEATURES, SOLVER, INITIALIZING, READY }
+    enum class Progress { FAILED, IMU, FEATURES, SOLVER, INITIALIZING, READY, ROTATING }
 
+    private val startupRotation = StartupRotation()
     @Volatile private var gyroAt = -1L
     @Volatile private var accelerometerAt = -1L
     @Volatile private var lastEstimateAt = -1L
     @Volatile private var lowFeatureSince = -1L
 
     fun startupProgress(now: Long): Progress = progress(failed, hasRecentPose(now), now,
-        gyroAt, accelerometerAt, lastEstimateAt, lowFeatureSince)
+        gyroAt, accelerometerAt, lastEstimateAt, lowFeatureSince).let {
+        if (it == Progress.INITIALIZING && startupRotation.rapid(now)) Progress.ROTATING else it
+    }
 
     fun addMotion(gyro: Boolean, timestampNanos: Long, x: Float, y: Float, z: Float) {
         if (closed || failed) return
-        if (gyro) gyroAt = timestampNanos / 1_000_000L else accelerometerAt = timestampNanos / 1_000_000L
+        if (gyro) {
+            gyroAt = timestampNanos / 1_000_000L
+            startupRotation.sample(timestampNanos, x, y, z)
+        } else accelerometerAt = timestampNanos / 1_000_000L
         val timestampMillis = timestampNanos / 1_000_000.0
         if (gyro) samples.addGyroscope(timestampMillis, x, y, z)
         else samples.addAccelerometer(timestampMillis, x, y, z)

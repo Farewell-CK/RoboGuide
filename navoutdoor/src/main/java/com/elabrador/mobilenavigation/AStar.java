@@ -30,6 +30,9 @@ final class AStar {
         final int cells=rows*cols;
         boolean[] occupied=new boolean[cells];
         for(long obstacle:obstacles){int ox=x(obstacle),oy=y(obstacle);if(ox>=0&&ox<rows&&oy>=0&&oy<cols)occupied[ox*cols+oy]=true;}
+        if (!obstacles.isEmpty() && turnPenalty == 0 && isolatedGoal(occupied)) {
+            return Collections.emptyList();
+        }
         // Reuse the collision mask for this scan instead of boxing a Long for every cell.
         minimumCellCost=Double.POSITIVE_INFINITY;
         for(int r=0;r<rows;r++)for(int c=0;c<cols;c++)
@@ -65,6 +68,38 @@ final class AStar {
         }
         if(parent[go]<0)return Collections.emptyList();List<int[]> path=new ArrayList<>();int cur=go;while(true){path.add(new int[]{cur/cols,cur%cols});if(cur==st)break;cur=parent[cur];}return path;
     }
+    // The phone searches from the destination towards the user. A small pocket
+    // around the user otherwise causes A* to search the entire outside region.
+    // collision() forbids cutting corners, so every legal diagonal has a legal
+    // two-step axial substitute. Only reject a fully explored component.
+    private boolean isolatedGoal(boolean[] occupied) {
+        final int limit = Math.min(256, occupied.length);
+        int[] queue = new int[limit];
+        int source = start[0] * cols + start[1];
+        int tail = 1;
+        queue[0] = goal[0] * cols + goal[1];
+        occupied[queue[0]] = true;
+        try {
+            for (int head = 0; head < tail; head++) {
+                int cell = queue[head];
+                if (cell == source) return false;
+                int row = cell / cols, col = cell % cols;
+                for (int d = 0; d < motions.length; d += 2) {
+                    int r = row + motions[d][0], c = col + motions[d][1];
+                    if (r < 0 || r >= rows || c < 0 || c >= cols) continue;
+                    int next = r * cols + c;
+                    if (occupied[next]) continue;
+                    if (tail == limit) return false; // undecided, run regular A*
+                    queue[tail++] = next;
+                    occupied[next] = true;
+                }
+            }
+            return true;
+        } finally {
+            for (int i = 0; i < tail; i++) occupied[queue[i]] = false;
+        }
+    }
+
     /** Direction is part of the state, so every real heading change costs once.
      * The penalty deliberately does not depend on turn angle.
      */

@@ -8,15 +8,12 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
-/** Shared RGB -> Swin-L -> navigation-class mask path for navigation and device measurements. */
+/** Shared RGB -> Swin -> navigation-class mask path for navigation and device measurements. */
 final class SwinlNpuEngine implements AutoCloseable {
-    private static final String MAPILLARY_ASSET = "models/swinl-384.plan";
-    private static final long MAPILLARY_BYTES = 459572610L;
     private static final String SWINS_ASSET = "models/swin-s-navigation-384.plan";
 
     enum Model {
         D455F("15 类导航 Swin-L", 15, BuildConfig.SEMANTIC_MODEL_ASSET, BuildConfig.SEMANTIC_MODEL_BYTES),
-        PHONE_SWIN_L("65 类 Mapillary Swin-L", 65, MAPILLARY_ASSET, MAPILLARY_BYTES),
         PHONE_SWIN_S("15 类导航 Swin-S", 15, SWINS_ASSET, BuildConfig.PHONE_SWINS_PLAN_BYTES);
 
         final String label;
@@ -32,12 +29,10 @@ final class SwinlNpuEngine implements AutoCloseable {
         }
     }
 
-    static Model selectModel(Context context, boolean phone) {
-        if (!phone) return Model.D455F;
-        // The archive test app can switch to the baseline between processes over ADB.
-        boolean baseline = BuildConfig.DEBUG && new File(context.getFilesDir(), "phone-swin-l-baseline").isFile();
-        return Model.PHONE_SWIN_S.bytes > 0 && !baseline ? Model.PHONE_SWIN_S : Model.PHONE_SWIN_L;
+    static Model selectModel(boolean phone) {
+        return phone ? Model.PHONE_SWIN_S : Model.D455F;
     }
+
     static final int WIDTH = BuildConfig.SEMANTIC_MODEL_WIDTH;
     static final int HEIGHT = BuildConfig.SEMANTIC_MODEL_HEIGHT, PIXELS = WIDTH * HEIGHT;
     private final ByteBuffer input = direct(PIXELS * 3 * 2);
@@ -91,7 +86,7 @@ final class SwinlNpuEngine implements AutoCloseable {
                 while ((n = in.read(block)) != -1) out.write(block, 0, n);
             }
             if (temporary.length() != bytes || !temporary.renameTo(model))
-                throw new IllegalStateException("Swin-L 模型复制不完整");
+                throw new IllegalStateException("Swin 模型复制不完整");
             return model;
         } finally {
             temporary.delete();
@@ -99,18 +94,19 @@ final class SwinlNpuEngine implements AutoCloseable {
     }
 
     static SwinlNpuEngine open(Context context) throws Exception {
-        return open(context, false);
-    }
-
-    static SwinlNpuEngine open(Context context, boolean mapillary) throws Exception {
-        return open(context, mapillary ? Model.PHONE_SWIN_L : Model.D455F);
+        return open(context, Model.D455F);
     }
 
     static SwinlNpuEngine open(Context context, Model selected) throws Exception {
+        if (selected.bytes <= 0) throw new IllegalStateException("未配置语义模型 " + selected.asset);
         File model = prepareModel(context, selected.asset, selected.bytes);
         File cache = new File(context.getCacheDir(), model.getName() + "-nnapi");
+        if (selected == Model.PHONE_SWIN_S) {
+            cache = ModelPreparation.cache(cache, context.getNoBackupFilesDir());
+            android.util.Log.i("SwinLPlan", "phone_cache=" + cache.getParentFile().getName());
+        }
         if (!cache.isDirectory() && !cache.mkdirs()) {
-            throw new IllegalStateException("无法创建 Swin-L NPU 缓存目录");
+            throw new IllegalStateException("无法创建 Swin NPU 缓存目录");
         }
         if (selected == Model.PHONE_SWIN_S) {
             boolean disableReuse = BuildConfig.DEBUG &&
@@ -146,7 +142,7 @@ final class SwinlNpuEngine implements AutoCloseable {
     void infer() {
         long started = SystemClock.elapsedRealtimeNanos();
         if (runner.run(input, maskBytes, confidenceBytes, timings) < 0)
-            throw new IllegalStateException("Swin-L MDLA 执行失败，查看 SwinLPlan 日志");
+            throw new IllegalStateException("Swin MDLA 执行失败，查看 SwinLPlan 日志");
         long inferred = SystemClock.elapsedRealtimeNanos();
         if (javaIo) {
             maskBytes.position(0);

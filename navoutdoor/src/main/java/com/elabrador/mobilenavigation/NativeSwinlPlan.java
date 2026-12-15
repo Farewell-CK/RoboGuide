@@ -44,6 +44,7 @@ final class NativeSwinlPlan implements AutoCloseable {
                                                       boolean reusePhoneBuffers);
     private static native long nativeCreateTuned(String planPath, String cacheDirectory,
                                                  int preference, boolean highPriority, boolean measureTiming, boolean burst);
+    static native int nativeWarmupStep();
     static native void nativePrepareRgb(byte[] rgb, int stride, int xOffset, int yOffset,
                                         int cropWidth, int cropHeight, int outputWidth, int outputHeight, ByteBuffer output);
     static native void nativeDecode(ByteBuffer maskBytes, ByteBuffer confidenceBytes,

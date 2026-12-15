@@ -230,6 +230,7 @@
     <string name="nav_phone_pose_tracking">定位已就绪</string>
     <string name="nav_phone_pose_waiting">正在用当前画面初始化定位</string>
     <string name="nav_phone_pose_recovering">正在恢复定位</string>
+    <string name="nav_phone_vins_rotation">镜头转得太快。请站稳，保持朝向，缓慢平移手机再移回。</string>
     <string name="nav_phone_vins_imu">正在等待陀螺仪和加速度计数据，请先保持手机稳定。</string>
     <string name="nav_phone_vins_features">画面中可跟踪的细节太少，请对准光线充足的门框或有纹理的物体。</string>
     <string name="nav_phone_vins_busy">定位计算正在追赶画面，请保持镜头平稳。</string>
@@ -237,6 +238,8 @@
     <string name="nav_phone_map_camera">正在等手机后摄画面。</string>
     <string name="nav_phone_map_camera_failed">后摄启动失败。请到上方后摄状态点按重试。</string>
     <string name="nav_phone_map_loading">正在加载语义分割模型。</string>
+    <string name="nav_phone_map_dark">后摄画面太暗，请检查镜头是否被遮挡。</string>
+    <string name="nav_phone_warmup_progress">正在准备语义模型，第 %1$d/%2$d 个子图。首次编译可能需要几分钟。</string>
     <string name="nav_phone_map_warming">正在预热语义分割模型。</string>
     <string name="nav_phone_map_retrying">手机语义模型暂不可用，正在重试。</string>
     <string name="nav_phone_map_semantic_failed">语义分割模型准备失败。点按此处重试。</string>

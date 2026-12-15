@@ -2,7 +2,7 @@
 # Run from the project's Android SDK/JDK environment. App must be debuggable.
 set -euo pipefail
 if (( $# < 4 )); then
-  echo 'device.zsh SERIAL APK INPUT_DIR OUTPUT [rounds] [ab|overlap|depth]' >&2
+  echo 'device.zsh SERIAL APK INPUT_DIR OUTPUT [rounds] [ab|overlap|depth|temporal]' >&2
   exit 2
 fi
 here=${0:A:h}
@@ -13,7 +13,7 @@ input=${3:A}
 out=${4:A}
 rounds=${5:-1}
 mode=${6:-ab}
-[[ $rounds == <-> && $rounds -gt 0 && ($mode == ab || $mode == overlap || $mode == depth) ]] || exit 2
+[[ $rounds == <-> && $rounds -gt 0 && ($mode == ab || $mode == overlap || $mode == depth || $mode == temporal) ]] || exit 2
 work=$(mktemp -d)
 dir=code_cache/rg-replay-${work:t}
 base=/data/user/0/$pkg
@@ -38,6 +38,8 @@ unzip -jq "$2" 'lib/arm64-v8a/libonnxruntime*.so' 'lib/arm64-v8a/libelabrador_na
 unzip -jq "$2" 'assets/glasses-depth/trunk.plan' 'assets/glasses-depth/tail.onnx' -d "$work"
 if [[ $mode == depth ]];then
   cp "$input"/{*.png,index.json} "$work/frames/"
+elif [[ $mode == temporal ]];then
+  cp "$input"/{*.png,*.depth,*.json} "$work/frames/"
 else
   cp "$input"/{*.png,*.labels,*.depth,*.confidence,*.json} "$work/frames/"
 fi
@@ -53,6 +55,12 @@ else
   expected=$(unzip -p "$2" assets/models/swin-s-navigation-384.plan | shasum -a 256 | cut -d' ' -f1)
   actual=$("${adb_cmd[@]}" shell "run-as $pkg sha256sum $model" | cut -d' ' -f1)
   [[ $actual == $expected ]] || { echo 'Installed Swin-S plan differs from APK' >&2; exit 4; }
-  "${adb_cmd[@]}" shell "$runner.NavigationReplay $device/frames $model $base/cache/swin-s-navigation-384.plan-nnapi $device/trunk.plan $device/tail.onnx $device/cache $rounds $mode" > "$out"
-  python3 "$here/check_device.py" "$input/frames.json" "$out" "$rounds"
+  cache=$base/no_backup/swin-s-navigation-384.plan-nnapi
+  "${adb_cmd[@]}" shell "run-as $pkg test -d $cache" || cache=$base/cache/swin-s-navigation-384.plan-nnapi
+  "${adb_cmd[@]}" shell "$runner.NavigationReplay $device/frames $model $cache $device/trunk.plan $device/tail.onnx $device/cache $rounds $mode" > "$out"
+  if [[ $mode == temporal ]]; then
+    "${adb_cmd[@]}" exec-out "run-as $pkg sh -c 'cd $dir/frames && tar -cf - *.leaves'" |tar -C "$input" -xf -
+  else
+    python3 "$here/check_device.py" "$input/frames.json" "$out" "$rounds"
+  fi
 fi

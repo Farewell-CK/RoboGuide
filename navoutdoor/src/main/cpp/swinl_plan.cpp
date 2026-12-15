@@ -2,8 +2,11 @@
 #include "mdla_runtime.inc"
 #include <sys/stat.h>
 #include <arm_neon.h>
+#include <atomic>
 
 namespace {
+// First-run progress only. Java serializes preparation across screen changes.
+std::atomic<int> phoneWarmupStep{0};
 struct DirectBuffer { void* address; jlong capacity; };
 
 struct Runner {
@@ -153,6 +156,8 @@ struct Runner {
                 for (uint32_t output : subgraphs[s].outputs)
                     reuseOutput(subgraphs[s].values[output].binding);
             }
+            if (auditFrames && frameNumber == 0)
+                phoneWarmupStep.store((s + 1) * 1000 + subgraphs.size(), std::memory_order_relaxed);
             bool wasCompiled = compiled[s];
             if (!wasCompiled) { templates.clear(); coldCompiles++; }
             auto* resident = wasCompiled ? templates.slot(keys[s]) : nullptr;
@@ -227,6 +232,10 @@ std::string utf8(JNIEnv* env, jstring text) {
 }
 } // namespace
 
+extern "C" JNIEXPORT jint JNICALL Java_com_elabrador_mobilenavigation_NativeSwinlPlan_nativeWarmupStep(JNIEnv*, jclass) {
+    return phoneWarmupStep.load(std::memory_order_relaxed);
+}
+
 extern "C" JNIEXPORT jlong JNICALL Java_com_elabrador_mobilenavigation_NativeSwinlPlan_nativeCreate(JNIEnv* env, jclass, jstring plan, jstring cache) {
     try { return reinterpret_cast<jlong>(new Runner(utf8(env, plan), utf8(env, cache))); }
     catch (const std::exception& e) { __android_log_print(ANDROID_LOG_ERROR, "SwinLPlan", "create failed: %s", e.what()); return 0; }
@@ -237,6 +246,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_elabrador_mobilenavigation_NativeSwi
 }
 extern "C" JNIEXPORT jlong JNICALL Java_com_elabrador_mobilenavigation_NativeSwinlPlan_nativeCreatePhoneSwinS(JNIEnv* env, jclass, jstring plan, jstring cache, jboolean reuse) {
     try {
+        phoneWarmupStep.store(0, std::memory_order_relaxed);
         return reinterpret_cast<jlong>(new Runner(utf8(env, plan), utf8(env, cache),
                 ANEURALNETWORKS_PREFER_FAST_SINGLE_ANSWER, false, false, false, reuse, true, reuse ? 24 : 16, reuse));
     } catch (const std::exception& error) {

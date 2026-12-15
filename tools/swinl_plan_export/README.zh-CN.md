@@ -45,16 +45,7 @@ python fast384/build_plan_384.py swinl-384.plan --model D:/npudaomang/swin/fast3
 仓库内代码已独立重建计划并确认字节一致：
 MD5 `d7fda40af91b1e7e4e0a2ef54517c16d`，459572610 字节，44 子图，7514 算子。
 
-Android 仓库根目录的快速 APK 构建命令：
-
-```powershell
-$env:ANDROID_HOME='C:/Users/27728/AppData/Local/Android/Sdk'
-.\gradlew.bat --offline --no-daemon '-Dorg.gradle.jvmargs=-Xmx2g -XX:+UseSerialGC -Dfile.encoding=UTF-8' --max-workers=2 -PswinlFast=true :app:assembleDebug
-```
-
-`-PswinlFast=false` 构建修正分类矩阵的 640×480 配置，使用独立模型资产
-目录 `src/swinlCorrected/assets`。384 模型、测试输入和哈希位于
-`src/swinlFast/assets` 与 `src/swinlFastDebug/assets`，构建时只打包所选配置。
+上述 65 类模型保留在电脑上供历史对照。当前 APK 的打包命令见下方 Redmi 手机后摄一节。手机不再读取旧的 `phone-swin-l-baseline` 调试标记。
 
 ## 边界
 
@@ -76,4 +67,4 @@ python3 tools/swinl_plan_export/optimize_phone_swin_s.py "$V50_PLAN" "$V51_PLAN"
   -PglassesDepthModelDir="$METRIC3D_DIR"
 ```
 
-构建后核对 APK 中的 assets/models/swin-s-navigation-384.plan、assets/glasses-depth/trunk.plan 和 assets/glasses-depth/tail.onnx。手机后摄首次加载后核对应用私有目录的模型哈希。D455f 的 Swin-L 不走此转换。
+构建后核对 APK 中的 `assets/models/swin-s-navigation-384.plan`、`assets/models/swinl-navigation-384.plan`、`assets/glasses-depth/trunk.plan` 和 `assets/glasses-depth/tail.onnx`。检查旧的 `assets/models/swinl-384.plan` 已排除。手机后摄首次加载后核对应用私有目录的模型哈希。D455f 的 Swin-L 不走此转换。
