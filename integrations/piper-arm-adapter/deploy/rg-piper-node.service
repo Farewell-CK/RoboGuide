@@ -1,0 +1,36 @@
+# Systemd service template for RoboGuide Node Service hosting AgileX PiPER
+# on an edge host (Jetson aarch64 or Moore Threads Linux box).
+#
+# Connects locally to rg-piper-adapter (http://127.0.0.1:18210) and remotely
+# over LAN / Tailscale to ThinkPad Controller (:50051).
+#
+# IMPORTANT: DO NOT enable automatically before completing Stage 0–2 hardware
+# bring-up and validating `/etc/roboguide/node.piper.toml` with:
+#   roboguide-node --validate /etc/roboguide/node.piper.toml
+
+[Unit]
+Description=RoboGuide Node Service (AgileX PiPER Arm F5)
+After=network-online.target rg-piper-adapter.service
+Wants=network-online.target rg-piper-adapter.service
+
+[Service]
+Type=simple
+User=roboguide
+Group=roboguide
+WorkingDirectory=/opt/roboguide
+Environment=RUST_LOG=info
+Environment=ROBOGUIDE_NODE_MTLS_CLIENT_CERT=/etc/roboguide/certs/piper-arm-01.crt
+Environment=ROBOGUIDE_NODE_MTLS_CLIENT_KEY=/etc/roboguide/certs/piper-arm-01.key
+Environment=ROBOGUIDE_NODE_MTLS_SERVER_CA=/etc/roboguide/certs/ca.crt
+Environment=ROBOGUIDE_NODE_MTLS_DOMAIN=rg-controller
+Environment=ROBOGUIDE_ARTIFACT_CLIENT_CERT=/etc/roboguide/certs/piper-arm-01.crt
+Environment=ROBOGUIDE_ARTIFACT_CLIENT_KEY=/etc/roboguide/certs/piper-arm-01.key
+Environment=ROBOGUIDE_ARTIFACT_CLIENT_CA=/etc/roboguide/certs/ca.crt
+EnvironmentFile=-/etc/roboguide/piper-node.env
+ExecStartPre=/usr/local/bin/roboguide-node --validate /etc/roboguide/node.piper.toml
+ExecStart=/usr/local/bin/roboguide-node /etc/roboguide/node.piper.toml
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

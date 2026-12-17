@@ -1,0 +1,159 @@
+{
+  "schema_version": "roboguide.mission-plan/v0.3",
+  "mission": {
+    "id": "mission-piper-smoke-001",
+    "objective": "Run sequential AgileX PiPER manipulation sequence (home -> ready -> gripper -> pick_and_place)"
+  },
+  "contexts": [
+    {
+      "id": "piper-workbench-context",
+      "roles": [
+        {
+          "id": "manipulator",
+          "actor": "piper-arm"
+        }
+      ],
+      "relations": []
+    }
+  ],
+  "tasks": [
+    {
+      "id": "home-arm",
+      "description": "Move PiPER arm safely to home pose at 15% speed",
+      "context_id": "piper-workbench-context",
+      "depends_on": [],
+      "roles": [
+        {
+          "id": "arm-home",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "home",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "home",
+              "version": "v1"
+            },
+            "parameters": {
+              "pose": "home",
+              "speed_percent": 15
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "move-to-ready",
+      "description": "Move PiPER arm to forward workbench ready pose",
+      "context_id": "piper-workbench-context",
+      "depends_on": [
+        "home-arm"
+      ],
+      "roles": [
+        {
+          "id": "arm-move",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "move_joint",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "move_joint",
+              "version": "v1"
+            },
+            "parameters": {
+              "pose": "ready",
+              "speed_percent": 15
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "open-gripper",
+      "description": "Open parallel gripper before pick-and-place",
+      "context_id": "piper-workbench-context",
+      "depends_on": [
+        "move-to-ready"
+      ],
+      "roles": [
+        {
+          "id": "arm-gripper",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "gripper",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "gripper",
+              "version": "v1"
+            },
+            "parameters": {
+              "action": "open",
+              "effort_nm": 0.6
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "execute-pick-and-place",
+      "description": "Execute full pick-and-place sequence using poses.yaml waypoints",
+      "context_id": "piper-workbench-context",
+      "depends_on": [
+        "open-gripper"
+      ],
+      "roles": [
+        {
+          "id": "arm-pick-place",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "pick_and_place",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "pick_and_place",
+              "version": "v1"
+            },
+            "parameters": {
+              "pick_above_pose": "pick_above",
+              "pick_pose": "pick",
+              "place_above_pose": "place_above",
+              "place_pose": "place",
+              "return_pose": "home",
+              "speed_percent": 15
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

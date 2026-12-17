@@ -1,0 +1,238 @@
+{
+  "schema_version": "roboguide.mission-plan/v0.10",
+  "mission": {
+    "id": "mission-f5-vision-pick-relay-001",
+    "objective": "F5 异构视觉抓取实机接力：lite3-dog1 自主导航抵达 PiPER 工作台交接区并停稳 -> 因果解锁 AgileX PiPER + Orbbec Gemini 336L 通过 RGB-D 视觉定位抓取桌面任意位置的目标物并放置至交接托盘 -> 机械臂安全回 home -> 因果解锁 lite3-dog1 携物料递送至终点。",
+    "actors": [
+      {
+        "id": "dog1-carrier",
+        "physical_entity": "entity-lite3-dog1"
+      },
+      {
+        "id": "piper-workbench-arm",
+        "physical_entity": "entity-piper-arm-01"
+      }
+    ]
+  },
+  "contexts": [
+    {
+      "id": "ctx-f5-vision-relay",
+      "coupling_mode": "independent",
+      "relations": [],
+      "roles": [
+        {
+          "id": "carrier-role",
+          "actor": "dog1-carrier"
+        },
+        {
+          "id": "manipulator-role",
+          "actor": "piper-workbench-arm"
+        }
+      ],
+      "executor_constraints": []
+    }
+  ],
+  "tasks": [
+    {
+      "id": "dog1-approach-workbench",
+      "description": "阶段1：lite3-dog1 自主导航抵达 PiPER 工作台交接区并安全停稳",
+      "depends_on": [],
+      "context_id": "ctx-f5-vision-relay",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 900000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "lite3-dog1 已抵达 PiPER 工作台交接区并调用 chassis_stop 停稳待命。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "dog1-approach-role",
+          "context_role": "carrier-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "task",
+                  "name": "delegate",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "task-profile",
+                    "operator": "equals",
+                    "value": "local-task-v1"
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "compute",
+                "units": 1,
+                "allocation_mode": "divisible",
+                "resource_class": "task.delegate-slots/v1"
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "task",
+              "name": "delegate",
+              "version": "v1"
+            },
+            "parameters": {
+              "profile": "local-task-v1"
+            },
+            "objective": "1) 查询 chassis_state，若处于 down 则先调用 lite3_chassis.stand 起立；确认定位正常。\n2) 调用 nav2.navigation_navigate 导航至 PiPER 工作台交接航点（现场标定坐标），轮询直至到达。\n3) 到达后立即调用 chassis_stop 停稳并保持 standing 等待机械臂视觉抓取装载。"
+          }
+        }
+      ]
+    },
+    {
+      "id": "piper-vision-pick-and-handover",
+      "description": "阶段2（因果解锁）：PiPER + Gemini 336L 视觉定位桌面目标物体、求解 6-DoF IK 并抓取放置至交接托盘后退回 home",
+      "depends_on": [
+        "dog1-approach-workbench"
+      ],
+      "context_id": "ctx-f5-vision-relay",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 300000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "AgileX PiPER 通过 Gemini 336L 视觉定位目标物体，在 <=20% 限速与 FK 围栏内完成视觉抓取与托盘交接，并安全退回 home 位。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "piper-vision-handover-role",
+          "context_role": "manipulator-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "manipulation",
+                  "name": "pick_object",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "arm-model",
+                    "operator": "equals",
+                    "value": "agilex-piper"
+                  },
+                  {
+                    "attribute": "vision-guided",
+                    "operator": "equals",
+                    "value": true
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "space",
+                "units": 1
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "manipulation",
+              "name": "pick_object",
+              "version": "v1"
+            },
+            "parameters": {
+              "target_object": "red cube",
+              "approach_height_m": 0.09,
+              "z_offset_m": 0.0,
+              "place_above_pose": "place_above",
+              "place_pose": "place",
+              "return_pose": "home",
+              "open_width_m": 0.08,
+              "effort_nm": 0.8,
+              "speed_percent": 15
+            },
+            "objective": "Localize `red cube` via Orbbec Gemini 336L RGB-D + hand-eye calibration, verify 6-DoF DLS IK and tabletop geofence fail-closed, pick object at 15% speed, place on handover tray, and retract safely to home."
+          }
+        }
+      ]
+    },
+    {
+      "id": "dog1-deliver-payload",
+      "description": "阶段3（因果解锁）：PiPER 安全退回 home 后，lite3-dog1 携带物料前往递送终点",
+      "depends_on": [
+        "piper-vision-pick-and-handover"
+      ],
+      "context_id": "ctx-f5-vision-relay",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 900000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "lite3-dog1 已携物料安全抵达递送目标工位并停稳。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "dog1-deliver-role",
+          "context_role": "carrier-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "task",
+                  "name": "delegate",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "task-profile",
+                    "operator": "equals",
+                    "value": "local-task-v1"
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "compute",
+                "units": 1,
+                "allocation_mode": "divisible",
+                "resource_class": "task.delegate-slots/v1"
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "task",
+              "name": "delegate",
+              "version": "v1"
+            },
+            "parameters": {
+              "profile": "local-task-v1"
+            },
+            "objective": "1) 确认 standing 状态与定位正常。\n2) 调用 nav2.navigation_navigate 导航至 F5 递送终点航点，平稳行驶避免急转。\n3) 到达后调用 chassis_stop 安全停稳并汇报最终位姿。"
+          }
+        }
+      ]
+    }
+  ]
+}

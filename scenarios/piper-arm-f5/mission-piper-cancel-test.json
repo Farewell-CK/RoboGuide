@@ -1,0 +1,57 @@
+{
+  "schema_version": "roboguide.mission-plan/v0.3",
+  "mission": {
+    "id": "mission-piper-cancel-001",
+    "objective": "Slow PiPER pick-and-place mission to exercise mid-motion Cancel/SafetyStop hold convergence"
+  },
+  "contexts": [
+    {
+      "id": "piper-cancel-context",
+      "roles": [
+        {
+          "id": "manipulator",
+          "actor": "piper-arm"
+        }
+      ],
+      "relations": []
+    }
+  ],
+  "tasks": [
+    {
+      "id": "slow-pick-and-place",
+      "description": "Move slowly through pick-and-place so Controller can issue mid-motion Cancel/SafetyStop",
+      "context_id": "piper-cancel-context",
+      "depends_on": [],
+      "roles": [
+        {
+          "id": "arm-pick-place",
+          "actor": "piper-arm",
+          "capability": "transport",
+          "contract": {
+            "namespace": "manipulation",
+            "name": "pick_and_place",
+            "version": "v1"
+          },
+          "resource_kind": "space",
+          "context_role": "manipulator",
+          "resource_scope": "task",
+          "execution": {
+            "capability_contract": {
+              "namespace": "manipulation",
+              "name": "pick_and_place",
+              "version": "v1"
+            },
+            "parameters": {
+              "pick_above_pose": "pick_above",
+              "pick_pose": "pick",
+              "place_above_pose": "place_above",
+              "place_pose": "place",
+              "return_pose": "home",
+              "speed_percent": 4
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

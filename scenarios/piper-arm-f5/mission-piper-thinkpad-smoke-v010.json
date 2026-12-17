@@ -1,0 +1,162 @@
+{
+  "schema_version": "roboguide.mission-plan/v0.10",
+  "mission": {
+    "id": "mission-piper-thinkpad-smoke-001",
+    "objective": "Stage 3 单机接入验证：通过 ThinkPad 线上 Controller 调度 entity-piper-arm-01 依次完成 home -> ready -> gripper open -> pick_and_place（15% 安全限速）。",
+    "actors": [
+      {
+        "id": "piper-workbench-arm",
+        "physical_entity": "entity-piper-arm-01"
+      }
+    ]
+  },
+  "contexts": [
+    {
+      "id": "ctx-piper-stage3-smoke",
+      "coupling_mode": "independent",
+      "relations": [],
+      "roles": [
+        {
+          "id": "manipulator-role",
+          "actor": "piper-workbench-arm"
+        }
+      ],
+      "executor_constraints": []
+    }
+  ],
+  "tasks": [
+    {
+      "id": "piper-home",
+      "description": "移动 PiPER 机械臂至 home 安全位",
+      "depends_on": [],
+      "context_id": "ctx-piper-stage3-smoke",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 180000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "PiPER 到达 home 位姿并停稳保位。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "arm-home-role",
+          "context_role": "manipulator-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "manipulation",
+                  "name": "home",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "arm-model",
+                    "operator": "equals",
+                    "value": "agilex-piper"
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "space",
+                "units": 1
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "manipulation",
+              "name": "home",
+              "version": "v1"
+            },
+            "parameters": {
+              "pose": "home",
+              "speed_percent": 15
+            },
+            "objective": "Move AgileX PiPER arm to home pose at 15% speed."
+          }
+        }
+      ]
+    },
+    {
+      "id": "piper-pick-and-place",
+      "description": "空载执行完整 pick_and_place 并安全退回 home",
+      "depends_on": [
+        "piper-home"
+      ],
+      "context_id": "ctx-piper-stage3-smoke",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 300000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "PiPER 在软限位与 z_min 围栏内完成 pick_and_place 并退回 home。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "arm-pick-place-role",
+          "context_role": "manipulator-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "manipulation",
+                  "name": "pick_and_place",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "arm-model",
+                    "operator": "equals",
+                    "value": "agilex-piper"
+                  },
+                  {
+                    "attribute": "has-gripper",
+                    "operator": "equals",
+                    "value": true
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "space",
+                "units": 1
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "manipulation",
+              "name": "pick_and_place",
+              "version": "v1"
+            },
+            "parameters": {
+              "pick_above_pose": "pick_above",
+              "pick_pose": "pick",
+              "place_above_pose": "place_above",
+              "place_pose": "place",
+              "return_pose": "home",
+              "speed_percent": 15
+            },
+            "objective": "Execute guarded pick_and_place at 15% speed and return to home."
+          }
+        }
+      ]
+    }
+  ]
+}

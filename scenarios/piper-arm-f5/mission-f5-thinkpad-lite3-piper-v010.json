@@ -1,0 +1,238 @@
+{
+  "schema_version": "roboguide.mission-plan/v0.10",
+  "mission": {
+    "id": "mission-f5-lite3-piper-relay-001",
+    "objective": "F5 异构扩展性实机接力：lite3-dog1（四足移动平台）自主导航抵达 PiPER 工作台交接区并安全停稳，因果解锁固定式 AgileX PiPER 6 轴机械臂执行抓取并放置至托盘、安全回零后，再因果解锁 lite3-dog1 将物料递送至目标工位。",
+    "actors": [
+      {
+        "id": "dog1-carrier",
+        "physical_entity": "entity-lite3-dog1"
+      },
+      {
+        "id": "piper-workbench-arm",
+        "physical_entity": "entity-piper-arm-01"
+      }
+    ]
+  },
+  "contexts": [
+    {
+      "id": "ctx-f5-heterogeneous-relay",
+      "coupling_mode": "independent",
+      "relations": [],
+      "roles": [
+        {
+          "id": "carrier-role",
+          "actor": "dog1-carrier"
+        },
+        {
+          "id": "manipulator-role",
+          "actor": "piper-workbench-arm"
+        }
+      ],
+      "executor_constraints": []
+    }
+  ],
+  "tasks": [
+    {
+      "id": "dog1-approach-workbench",
+      "description": "阶段1：lite3-dog1 自主导航抵达 PiPER 工作台交接区并安全停稳",
+      "depends_on": [],
+      "context_id": "ctx-f5-heterogeneous-relay",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 900000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "lite3-dog1 已抵达 PiPER 工作台交接区并调用 chassis_stop 停稳待命。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "dog1-approach-role",
+          "context_role": "carrier-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "task",
+                  "name": "delegate",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "task-profile",
+                    "operator": "equals",
+                    "value": "local-task-v1"
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "compute",
+                "units": 1,
+                "allocation_mode": "divisible",
+                "resource_class": "task.delegate-slots/v1"
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "task",
+              "name": "delegate",
+              "version": "v1"
+            },
+            "parameters": {
+              "profile": "local-task-v1"
+            },
+            "objective": "1) 查询 chassis_state，若处于 down 则先调用 lite3_chassis.stand 起立；确认定位正常。\n2) 调用 nav2.navigation_navigate 导航至 PiPER 工作台交接航点（实机联调前替换为现场标定坐标），轮询直至到达。\n3) 到达后立即调用 chassis_stop 停稳并保持 standing 等待机械臂装载，如实汇报最终位姿。"
+          }
+        }
+      ]
+    },
+    {
+      "id": "piper-pick-and-handover",
+      "description": "阶段2（因果解锁）：PiPER 机械臂执行抓取并放置到交接托盘，随后返回安全 home 位",
+      "depends_on": [
+        "dog1-approach-workbench"
+      ],
+      "context_id": "ctx-f5-heterogeneous-relay",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 300000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "AgileX PiPER 在 <=20% 限速与软限位护栏内完成 pick_and_place 交接序列并安全退回 home 位。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "piper-handover-role",
+          "context_role": "manipulator-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "manipulation",
+                  "name": "pick_and_place",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "arm-model",
+                    "operator": "equals",
+                    "value": "agilex-piper"
+                  },
+                  {
+                    "attribute": "has-gripper",
+                    "operator": "equals",
+                    "value": true
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "space",
+                "units": 1
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "manipulation",
+              "name": "pick_and_place",
+              "version": "v1"
+            },
+            "parameters": {
+              "pick_above_pose": "pick_above",
+              "pick_pose": "pick",
+              "place_above_pose": "place_above",
+              "place_pose": "place",
+              "return_pose": "home",
+              "open_width_m": 0.06,
+              "grasp_width_m": 0.015,
+              "effort_nm": 0.8,
+              "speed_percent": 15
+            },
+            "objective": "Execute guarded 15%-speed pick_and_place from pick pose to handover tray place pose and retract safely to home."
+          }
+        }
+      ]
+    },
+    {
+      "id": "dog1-deliver-payload",
+      "description": "阶段3（因果解锁）：PiPER 安全退回 home 后，lite3-dog1 携带物料前往递送点",
+      "depends_on": [
+        "piper-pick-and-handover"
+      ],
+      "context_id": "ctx-f5-heterogeneous-relay",
+      "coupling_mode": "independent",
+      "timing": {
+        "earliest_start_offset_ms": 0,
+        "latest_start_offset_ms": null,
+        "completion_deadline_offset_ms": 900000
+      },
+      "satisfaction": {
+        "basis": "execution-report",
+        "expected_effect": "lite3-dog1 已携物料安全抵达递送目标工位并停稳。",
+        "verifier": null
+      },
+      "roles": [
+        {
+          "id": "dog1-deliver-role",
+          "context_role": "carrier-role",
+          "resource_scope": "task",
+          "requirements": {
+            "capabilities": [
+              {
+                "contract": {
+                  "namespace": "task",
+                  "name": "delegate",
+                  "version": "v1"
+                },
+                "constraints": [
+                  {
+                    "attribute": "task-profile",
+                    "operator": "equals",
+                    "value": "local-task-v1"
+                  }
+                ]
+              }
+            ],
+            "resources": [
+              {
+                "kind": "compute",
+                "units": 1,
+                "allocation_mode": "divisible",
+                "resource_class": "task.delegate-slots/v1"
+              }
+            ],
+            "memories": []
+          },
+          "execution_intent": {
+            "operation": {
+              "namespace": "task",
+              "name": "delegate",
+              "version": "v1"
+            },
+            "parameters": {
+              "profile": "local-task-v1"
+            },
+            "objective": "1) 确认 standing 状态与定位正常。\n2) 调用 nav2.navigation_navigate 导航至 F5 递送终点航点（实机联调前替换为现场标定坐标），平稳行驶避免急转。\n3) 到达后调用 chassis_stop 安全停稳并汇报最终位姿。"
+          }
+        }
+      ]
+    }
+  ]
+}

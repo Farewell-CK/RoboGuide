@@ -1,0 +1,48 @@
+# Semantic Named Poses for AgileX PiPER 6-DoF Robotic Arm (F5 Heterogeneous Case)
+#
+# All joint angles are in radians in URDF order [joint1..joint6] and have been
+# verified against piper_with_gripper.urdf soft limits (0.05 rad margin) and
+# tabletop z_min >= 0.04 m forward-kinematics geofence.
+#
+# Tomorrow after hardware bring-up, run `python scripts/record_poses.py` in
+# drag-teach mode to overwrite these coordinates for the real workbench with
+# zero code changes.
+
+schema_version: "roboguide.piper-poses/v0.1"
+frame: "base_link"
+
+poses:
+  rest:
+    description: "Safe compact park pose slightly off mechanical stops (required before DisableArm)."
+    joints_rad: [0.0, 0.08, -0.08, 0.0, 0.05, 0.0]
+    gripper_width_m: 0.005
+
+  home:
+    description: "Upright neutral home pose with high table clearance (tip z ~ 0.308 m)."
+    joints_rad: [0.0, 0.65, -0.65, 0.0, 0.35, 0.0]
+    gripper_width_m: 0.060
+
+  ready:
+    description: "Forward workbench observation/staging pose (tip z ~ 0.291 m)."
+    joints_rad: [0.0, 1.15, -1.05, 0.0, 0.55, 0.0]
+    gripper_width_m: 0.060
+
+  pick_above:
+    description: "Pre-grasp hover directly above pick target (tip x=0.345, y=0.126, z=0.172 m)."
+    joints_rad: [0.35, 1.45, -1.15, 0.0, 0.85, 0.0]
+    gripper_width_m: 0.060
+
+  pick:
+    description: "Grasp pose at pick target (tip x=0.345, y=0.126, z=0.088 m)."
+    joints_rad: [0.35, 1.72, -1.22, 0.0, 0.95, 0.0]
+    gripper_width_m: 0.015
+
+  place_above:
+    description: "Pre-release hover above mobile-robot handover tray (tip x=0.345, y=-0.126, z=0.172 m)."
+    joints_rad: [-0.35, 1.45, -1.15, 0.0, 0.85, 0.0]
+    gripper_width_m: 0.015
+
+  place:
+    description: "Release pose over handover tray (tip x=0.345, y=-0.126, z=0.088 m)."
+    joints_rad: [-0.35, 1.72, -1.22, 0.0, 0.95, 0.0]
+    gripper_width_m: 0.060
