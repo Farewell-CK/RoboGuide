@@ -60,6 +60,7 @@ pythonpath = [
     "tools/deployment",
 ]
 testpaths = [
+    "integrations/space-coordination",
     "integrations/compute-cost-provider/tests",
     "tools/onsite_arrival",
     "tools/quality",
