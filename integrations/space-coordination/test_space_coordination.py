@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import sys
 import unittest
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from space_coordination import Gate, Passage, can_traverse, coordinate
 
@@ -101,6 +105,47 @@ class GateTests(unittest.TestCase):
 
 class PlanTests(unittest.TestCase):
     """Regression matrix for hand-off and ordinary unconstrained tasks."""
+
+    def test_serialized_plan_inherits_context(self) -> None:
+        """Exercise the Mission serializer on both the approach and crossing."""
+        root = Path(__file__).resolve().parents[2]
+        with patch.object(sys, "path", [str(root / "mission/src"), *sys.path]):
+            from mission.models import MissionPlan
+
+        fixture = root / "scenarios/mission-front-half-v0.7/mission-plan.json"
+        plan = json.loads(fixture.read_text(encoding="utf-8"))
+        approach = plan["tasks"][0]
+        approach["id"] = A.approach
+        approach.pop("coupling_mode", None)
+        approach["roles"][0]["requirements"]["resources"] = [{"kind": "compute", "units": 1}]
+        crossing = deepcopy(approach)
+        crossing.update(id=A.task, depends_on=[A.approach])
+        plan["tasks"].append(crossing)
+        draft = MissionPlan.from_json(plan).to_json()
+        for task in draft["tasks"]:
+            self.assertNotIn("coupling_mode", task)
+        ordered = compile_case(A, source=draft)
+        MissionPlan.from_json(ordered)
+        self.assertEqual(
+            [r["kind"] for r in ordered["tasks"][1]["roles"][0]["requirements"]["resources"]],
+            ["compute", "space"],
+        )
+
+    def test_null_inherits_and_explicit_mode_wins(self) -> None:
+        """Check each endpoint against its own effective mode."""
+        for index in (0, 1):
+            with self.subTest(index=index):
+                plan = sample()
+                context = plan["contexts"][0]
+                task = plan["tasks"][index]
+                context["coupling_mode"] = "independent"
+                task["coupling_mode"] = None
+                compile_case(A, source=plan)
+                context["coupling_mode"] = "sequential-handoff"
+                with self.assertRaisesRegex(ValueError, "independent"):
+                    compile_case(A, source=plan)
+                task["coupling_mode"] = "independent"
+                compile_case(A, source=plan)
 
     def test_opt_in(self) -> None:
         """Default-off leaves the exact source plan alone."""

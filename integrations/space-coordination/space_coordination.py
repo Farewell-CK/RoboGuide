@@ -78,16 +78,14 @@ class Passage:
 def _actor(task: dict[str, Any], contexts: dict[str, Any]) -> str:
     """Require a single task-scoped actor; do not guess a Context's owner."""
     roles = task["roles"]
-    if (
-        len(roles) != 1
-        or roles[0]["resource_scope"] != "task"
-        or task["coupling_mode"] != "independent"
-    ):
+    context = contexts[task["context_id"]]
+    mode = task.get("coupling_mode")
+    if mode is None:
+        mode = context.get("coupling_mode", "independent")
+    if len(roles) != 1 or roles[0]["resource_scope"] != "task" or mode != "independent":
         raise ValueError("need one independent task-scoped role")
     role = roles[0]
-    matches = [
-        r["actor"] for r in contexts[task["context_id"]]["roles"] if r["id"] == role["context_role"]
-    ]
+    matches = [r["actor"] for r in context["roles"] if r["id"] == role["context_role"]]
     if len(matches) != 1:
         raise ValueError("ambiguous actor")
     return matches[0]
