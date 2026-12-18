@@ -40,6 +40,7 @@ from mission.responses import (
     ResponsesMissionRepairer,
     ResponsesMissionReviewer,
 )
+from mission.review import ReviewPolicy
 from mission.service_config import (
     MissionServiceConfigError,
     MissionServiceSettings,
@@ -253,9 +254,22 @@ def build_engine(
                 if execution_planning_evidence is not None
                 else {}
             ),
+            **(
+                {"review_policy": planner_settings.review_policy.value}
+                if planner_settings.review_policy is ReviewPolicy.ADVISORY
+                else {}
+            ),
+            **(
+                {"allow_prevalidated_plan_submission": True}
+                if service_settings.allow_prevalidated_plan_submission
+                else {}
+            ),
         },
         reviewer=reviewer,
         repairer=repairer,
+        review_policy=planner_settings.review_policy,
+        allow_prevalidated_plan_submission=service_settings.allow_prevalidated_plan_submission,
+        plan_validator=plan_validator,
         max_repair_attempts=(planner_settings.max_repair_attempts if reviewer is not None else 0),
         posture_verifier=posture_verifier,
         passage_scope=service_settings.grounding_passage_scope,
@@ -568,6 +582,49 @@ class MissionRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/v1/mission-requests":
+            if body.get("schema_version") == "roboguide.mission-request-create/v0.3":
+                if not self.server.engine.allows_prevalidated_plan_submission:
+                    self._send(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "prevalidated plan submission is disabled"},
+                    )
+                    return
+                required = {"schema_version", "instruction", "plan", "submission_mode"}
+                if not required <= set(body) <= required | {"constraints"}:
+                    self._send(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid prevalidated plan submission request"},
+                    )
+                    return
+                instruction_value = body["instruction"]
+                mode_value = body["submission_mode"]
+                plan_value = body["plan"]
+                constraints_value = body.get("constraints", [])
+                if (
+                    not isinstance(instruction_value, str)
+                    or not isinstance(plan_value, dict)
+                    or not all(isinstance(key, str) for key in plan_value)
+                    or not isinstance(mode_value, str)
+                    or mode_value not in ("draft_only", "submit_when_ready")
+                    or not isinstance(constraints_value, list)
+                    or not all(isinstance(item, str) and item.strip() for item in constraints_value)
+                ):
+                    self._send(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid prevalidated plan submission request"},
+                    )
+                    return
+                self._run(
+                    lambda: self.server.engine.create_from_plan(
+                        instruction_value,
+                        plan_value,
+                        mode_value,
+                        tuple(cast(list[str], constraints_value)),
+                    ),
+                    HTTPStatus.CREATED,
+                    body,
+                )
+                return
             if set(body) == {"schema_version", "instruction", "submission_mode"}:
                 if (
                     body["schema_version"] != "roboguide.mission-request-create/v0.2"

@@ -86,6 +86,7 @@ class MissionServiceSettings:
     grounding_scene_topology_path: Path | None = None
     grounding_memory_query_limit: int | None = None
     verify_grounding_freshness_on_approval: bool = False
+    allow_prevalidated_plan_submission: bool = False
 
     @property
     def approval_required_contracts(self) -> frozenset[str]:
@@ -327,6 +328,9 @@ def load_service_settings(
         ),
         verify_grounding_freshness_on_approval=_optional_bool(
             service, "verify_grounding_freshness_on_approval", False
+        ),
+        allow_prevalidated_plan_submission=_optional_bool(
+            service, "allow_prevalidated_plan_submission", False
         ),
     )
 

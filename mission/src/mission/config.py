@@ -18,6 +18,7 @@ from mission.provider_mission_plan import (
     HOST_OBJECTIVE_PROFILE,
     PROVIDER_PLAN_PROFILES,
 )
+from mission.review import ReviewPolicy
 from mission.satisfaction_policy import MissionSatisfactionPolicy, MissionSatisfactionPolicyError
 
 
@@ -119,11 +120,18 @@ class MissionSettings:
     provider: ProviderSettings
     satisfaction_policy: MissionSatisfactionPolicy | None = None
     provider_plan_profile: str = ECHO_OBJECTIVE_PROFILE
+    review_policy: ReviewPolicy = ReviewPolicy.BLOCKING
 
     def __post_init__(self) -> None:
         """Refuse unknown output profiles before any Provider call or plan assembly."""
         if self.provider_plan_profile not in PROVIDER_PLAN_PROFILES:
             raise MissionConfigError("unsupported mission.provider_plan_profile")
+        if not isinstance(self.review_policy, ReviewPolicy):
+            raise MissionConfigError("unsupported mission.review_policy")
+        if not self.review_enabled and self.review_policy is ReviewPolicy.ADVISORY:
+            raise MissionConfigError(
+                "mission.review_policy = 'advisory' requires mission.review_enabled = true"
+            )
         if self.llm.planner_compact_output and (
             self.contract_version
             not in {MISSION_PLAN_CAPACITY_VERSION, MISSION_PLAN_OBSERVATION_VIEW_VERSION}
@@ -212,6 +220,17 @@ def load_settings(
         )
     except MissionSatisfactionPolicyError as error:
         raise MissionConfigError(str(error)) from error
+    review_policy_raw = (
+        _string(mission, "review_policy", "mission")
+        if "review_policy" in mission
+        else ReviewPolicy.BLOCKING.value
+    )
+    try:
+        review_policy = ReviewPolicy(review_policy_raw)
+    except ValueError as error:
+        raise MissionConfigError(
+            f"unsupported mission.review_policy: {review_policy_raw}"
+        ) from error
     return MissionSettings(
         provider_plan_profile=_string(
             {"provider_plan_profile": mission.get("provider_plan_profile", ECHO_OBJECTIVE_PROFILE)},
@@ -219,6 +238,7 @@ def load_settings(
             "mission",
         ),
         satisfaction_policy=satisfaction_policy,
+        review_policy=review_policy,
         planner=_string(mission, "planner", "mission"),
         contract_version=_string(mission, "contract_version", "mission"),
         schema_path=root / _string(mission, "schema_path", "mission"),

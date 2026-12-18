@@ -273,3 +273,4 @@ Original records retain their status, date and language. / 原件保留原状态
 | [0269-capability-catalog-peer-channels](0269-capability-catalog-peer-channels.md) | ADR-0269 Capability Catalog peer channels |
 | [0270-entity-planning-execution-recovery](0270-entity-planning-execution-recovery.md) | ADR-0270 Entity planning execution recovery |
 | [0271-peer-channel-ready-timeout-and-failure-reason](0271-peer-channel-ready-timeout-and-failure-reason.md) | ADR-0271 Peer channel readiness timeout and failure reasons |
+| [0272-advisory-review-and-prevalidated-plan-admission](0272-advisory-review-and-prevalidated-plan-admission.md) | ADR-0272 Advisory semantic review and prevalidated MissionPlan admission |

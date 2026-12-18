@@ -28,6 +28,23 @@ class ReviewIssueAction(StrEnum):
     REJECT_DRAFT = "RejectDraft"
 
 
+class ReviewPolicy(StrEnum):
+    """Control whether non-approval semantic review blocks dispatch or escalates to approval."""
+
+    BLOCKING = "blocking"
+    ADVISORY = "advisory"
+
+
+REVIEW_ESCALATION_PREFIX = "semantic-review:"
+REVIEW_ESCALATION_DRAFT_REJECTED = "semantic-review:draft-rejected"
+REVIEW_ESCALATION_REPAIR_BUDGET_EXHAUSTED = "semantic-review:repair-budget-exhausted"
+REVIEW_ESCALATION_REPAIR_UNAVAILABLE = "semantic-review:repair-unavailable"
+REVIEW_ESCALATION_REVIEWER_UNAVAILABLE = "semantic-review:reviewer-unavailable"
+REVIEW_ESCALATION_REPAIR_FAILED = "semantic-review:repair-failed"
+PREVALIDATED_PLAN_APPROVAL_PREFIX = "prevalidated-plan:"
+PREVALIDATED_PLAN_APPROVAL_REASON = "prevalidated-plan:operator-approval-required"
+
+
 class MissionReviewRoute(StrEnum):
     """Reduce structured findings to one unambiguous orchestration branch."""
 

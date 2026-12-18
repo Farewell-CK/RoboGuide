@@ -80,11 +80,20 @@ from mission.request_record import (
 )
 from mission.request_store import HttpCommandIdentity, HttpWriterLease, MissionRequestStore
 from mission.review import (
+    PREVALIDATED_PLAN_APPROVAL_PREFIX,
+    PREVALIDATED_PLAN_APPROVAL_REASON,
+    REVIEW_ESCALATION_DRAFT_REJECTED,
+    REVIEW_ESCALATION_PREFIX,
+    REVIEW_ESCALATION_REPAIR_BUDGET_EXHAUSTED,
+    REVIEW_ESCALATION_REPAIR_FAILED,
+    REVIEW_ESCALATION_REPAIR_UNAVAILABLE,
+    REVIEW_ESCALATION_REVIEWER_UNAVAILABLE,
     MissionPlanRepairer,
     MissionPlanReview,
     MissionPlanReviewAttempt,
     MissionPlanReviewer,
     MissionReviewRoute,
+    ReviewPolicy,
     route_mission_review,
 )
 from mission.semantic_admission import validate_authoritative_executor_constraints
@@ -166,6 +175,9 @@ class MissionRequestEngine:
         planning_profile: DeploymentPlanningProfile | None = None,
         passage_scope: PassageScope | None = None,
         failure_refresh: FailureRefreshPolicy | None = None,
+        review_policy: ReviewPolicy = ReviewPolicy.BLOCKING,
+        allow_prevalidated_plan_submission: bool = False,
+        plan_validator: Callable[[MissionPlan], None] | None = None,
     ) -> None:
         """Retain bounded dependencies and fail interrupted transitions closed on startup."""
         if max_repair_attempts < 0:
@@ -174,6 +186,14 @@ class MissionRequestEngine:
             raise MissionRequestError("prevalidation recovery attempts must be nonnegative")
         if max_repair_attempts > 0 and (reviewer is None or repairer is None):
             raise MissionRequestError("automatic repair requires Reviewer and Repairer ports")
+        if not isinstance(review_policy, ReviewPolicy):
+            raise MissionRequestError("review_policy must be a ReviewPolicy")
+        if review_policy is ReviewPolicy.ADVISORY and reviewer is None:
+            raise MissionRequestError("advisory review_policy requires a configured Reviewer")
+        if not isinstance(allow_prevalidated_plan_submission, bool):
+            raise MissionRequestError("allow_prevalidated_plan_submission must be a Boolean")
+        if plan_validator is not None and not callable(plan_validator):
+            raise MissionRequestError("plan_validator must be callable")
         self._store = store
         self.posture_verifier = posture_verifier
         self._readiness_probe = readiness_probe
@@ -199,6 +219,9 @@ class MissionRequestEngine:
         self._clock = clock
         self._reviewer = reviewer
         self._repairer = repairer
+        self._review_policy = review_policy
+        self._allow_prevalidated_plan_submission = allow_prevalidated_plan_submission
+        self._plan_validator = plan_validator
         self._max_repair_attempts = max_repair_attempts
         self._prevalidation_recovery_attempts = prevalidation_recovery_attempts
         self._provider_identity = cast(
@@ -208,6 +231,16 @@ class MissionRequestEngine:
             {
                 "implementation": implementation_identity(),
                 **({"passage_scope": passage_scope.fingerprint} if passage_scope else {}),
+                **(
+                    {"review_policy": review_policy.value}
+                    if review_policy is not ReviewPolicy.BLOCKING
+                    else {}
+                ),
+                **(
+                    {"allow_prevalidated_plan_submission": True}
+                    if allow_prevalidated_plan_submission
+                    else {}
+                ),
                 "provider": self._provider_identity,
                 "catalog_digest": canonical_plan_digest(capability_catalog.to_json()),
                 "approval_policy_digest": canonical_plan_digest(asdict(self._approval_policy)),
@@ -297,6 +330,146 @@ class MissionRequestEngine:
             self._save_record(record)
         with self._locked_request(record.request_id):
             return self._process(record)
+
+    @property
+    def allows_prevalidated_plan_submission(self) -> bool:
+        """Report whether this engine accepts operator-supplied canonical MissionPlans."""
+        return self._allow_prevalidated_plan_submission
+
+    def create_from_plan(
+        self,
+        instruction: str,
+        plan_document: JSONObject,
+        submission_mode: str = "draft_only",
+        constraints: tuple[str, ...] = (),
+    ) -> MissionRequestRecord:
+        """Admit an operator-supplied MissionPlan without calling an external LLM."""
+        if not self._allow_prevalidated_plan_submission:
+            raise MissionRequestError("prevalidated plan submission is disabled")
+        try:
+            intent = SubmissionIntent(submission_mode)
+        except ValueError as error:
+            raise MissionRequestError(str(error)) from error
+        instruction = instruction.strip()
+        if not instruction:
+            raise MissionRequestError("instruction must be nonblank text")
+        if not isinstance(constraints, tuple) or any(
+            not isinstance(item, str) or not item.strip() for item in constraints
+        ):
+            raise MissionRequestError("constraints must contain nonblank text")
+        normalized_constraints = tuple(item.strip() for item in constraints)
+        cloned_plan = _clone_prevalidated_plan_document(plan_document)
+        with self._identity_lock:
+            now = self._clock()
+            record = MissionRequestRecord(
+                request_id=f"request-{self._id_generator()}",
+                mission_id=f"mission-{self._id_generator()}",
+                dialogue=(
+                    DialogueTurn(
+                        turn_id="turn-0001",
+                        speaker=DialogueSpeaker.USER,
+                        kind=DialogueTurnKind.INSTRUCTION,
+                        content=instruction,
+                        created_at_ms=now,
+                    ),
+                ),
+                lifecycle=MissionRequestLifecycle.RECEIVED,
+                submission_intent=intent,
+                assessment=None,
+                plan=None,
+                grounding_context=None,
+                draft_revision=0,
+                draft_digest=None,
+                approval_required=False,
+                approval_reasons=(),
+                issues=(),
+                created_at_ms=now,
+                updated_at_ms=now,
+                repair_attempts=0,
+                review_history=(),
+            )
+            self._save_record(record)
+        with self._locked_request(record.request_id):
+            return self._admit_prevalidated_plan(record, cloned_plan, normalized_constraints)
+
+    def _admit_prevalidated_plan(
+        self,
+        record: MissionRequestRecord,
+        plan_document: JSONObject,
+        constraints: tuple[str, ...],
+    ) -> MissionRequestRecord:
+        """Ground, deterministically validate, and governance-gate a prevalidated MissionPlan."""
+        identity = self._assert_deliberation_configuration(record)
+        with trace_deliberation(record.request_id, identity):
+            stage = "grounding"
+            try:
+                record = self._update(
+                    record,
+                    lifecycle=MissionRequestLifecycle.INTERPRETING,
+                    submission_intent=(
+                        SubmissionIntent(record.submission_intent.mode)
+                        if record.submission_intent
+                        else None
+                    ),
+                    submission_evidence=None,
+                    admission_evidence=None,
+                    failure_evidence=None,
+                    recovery_evidence=None,
+                )
+                if (
+                    self._passage_scope
+                    and self.failure_worker
+                    and not self.failure_worker.permits()
+                ):
+                    return self._hold_passage(record, "passage_index_unavailable")
+                grounding_context = self._grounding_reader.capture(
+                    record.request_id, record.dialogue, self._clock()
+                )
+                self._validate_grounding_context(record, grounding_context)
+                record = self._update(record, grounding_context=grounding_context)
+                stage = "draft_validation"
+                mission = cast(JSONObject, plan_document["mission"])
+                bound_plan = cast(
+                    JSONObject,
+                    {**plan_document, "mission": {**mission, "id": record.mission_id}},
+                )
+                plan = MissionPlan.from_json(bound_plan)
+                assessment = IntentAssessment(
+                    objective=plan.mission.objective,
+                    constraints=constraints,
+                    assumptions=("prevalidated-plan-submitted-by-operator",),
+                    open_questions=(),
+                )
+                grounded_intent = assessment.grounded_intent()
+                if self._plan_validator is not None:
+                    self._plan_validator(plan)
+                record = self._record_draft(record, assessment, grounded_intent, plan)
+            except Exception as error:
+                if stage == "draft_validation" and isinstance(error, PassagePlanningBlocked):
+                    return self._update(
+                        record,
+                        lifecycle=MissionRequestLifecycle.BLOCKED,
+                        plan=None,
+                        draft_digest=None,
+                        approval_required=False,
+                        issues=(str(error),),
+                    )
+                return self._update(
+                    record,
+                    lifecycle=MissionRequestLifecycle.FAILED,
+                    approval_required=False,
+                    issues=(str(error),),
+                    failure_evidence=self._failure_evidence(
+                        record, stage, str(error), FailureReason.DRAFT_REJECTED
+                    ),
+                    recovery_evidence=self._recovery_evidence(
+                        record, FailureStage(stage), FailureReason.DRAFT_REJECTED
+                    ),
+                )
+            extra_reasons = (
+                (PREVALIDATED_PLAN_APPROVAL_REASON,) if self._reviewer is not None else ()
+            )
+            return self._advance_admitted_draft(record, extra_approval_reasons=extra_reasons)
 
     def get(self, request_id: str) -> MissionRequestRecord:
         """Return one request or raise a stable unknown-request error."""
@@ -1130,13 +1303,21 @@ class MissionRequestEngine:
                     self._require_grounding_context(record),
                 )
             except Exception as error:
+                failure = self._failure_evidence(
+                    record, "reviewer", str(error), classify_failure(error)
+                )
+                if self._review_policy is ReviewPolicy.ADVISORY:
+                    return self._escalate_advisory_review(
+                        record,
+                        REVIEW_ESCALATION_REVIEWER_UNAVAILABLE,
+                        issues=(f"mission review failed: {error}",),
+                        failure_evidence=failure,
+                    )
                 return self._update(
                     record,
                     lifecycle=MissionRequestLifecycle.FAILED,
                     issues=(f"mission review failed: {error}",),
-                    failure_evidence=self._failure_evidence(
-                        record, "reviewer", str(error), classify_failure(error)
-                    ),
+                    failure_evidence=failure,
                     recovery_evidence=self._recovery_evidence(
                         record, FailureStage.REVIEWER, classify_failure(error)
                     ),
@@ -1168,6 +1349,12 @@ class MissionRequestEngine:
                     issues=(),
                 )
             if route is MissionReviewRoute.REJECTED:
+                if self._review_policy is ReviewPolicy.ADVISORY:
+                    return self._escalate_advisory_review(
+                        record,
+                        REVIEW_ESCALATION_DRAFT_REJECTED,
+                        issues=("mission review rejected automatic repair",),
+                    )
                 return self._update(
                     record,
                     lifecycle=MissionRequestLifecycle.FAILED,
@@ -1179,6 +1366,12 @@ class MissionRequestEngine:
                     ),
                 )
             if record.repair_attempts >= self._max_repair_attempts:
+                if self._review_policy is ReviewPolicy.ADVISORY:
+                    return self._escalate_advisory_review(
+                        record,
+                        REVIEW_ESCALATION_REPAIR_BUDGET_EXHAUSTED,
+                        issues=("mission review repair attempts exhausted",),
+                    )
                 return self._update(
                     record,
                     lifecycle=MissionRequestLifecycle.FAILED,
@@ -1192,6 +1385,12 @@ class MissionRequestEngine:
                     ),
                 )
             if self._repairer is None:
+                if self._review_policy is ReviewPolicy.ADVISORY:
+                    return self._escalate_advisory_review(
+                        record,
+                        REVIEW_ESCALATION_REPAIR_UNAVAILABLE,
+                        issues=("mission review requires repair but no Repairer is configured",),
+                    )
                 return self._update(
                     record,
                     lifecycle=MissionRequestLifecycle.FAILED,
@@ -1232,18 +1431,46 @@ class MissionRequestEngine:
                 latest = getattr(error, "record", None)
                 if isinstance(latest, MissionRequestRecord):
                     record = latest
+                failure = self._failure_evidence(
+                    record, "repairer", str(error), classify_failure(error)
+                )
+                if (
+                    self._review_policy is ReviewPolicy.ADVISORY
+                    and record.plan is not None
+                    and record.draft_digest is not None
+                ):
+                    return self._escalate_advisory_review(
+                        record,
+                        REVIEW_ESCALATION_REPAIR_FAILED,
+                        issues=(f"mission repair failed: {error}",),
+                        failure_evidence=failure,
+                    )
                 return self._update(
                     record,
                     lifecycle=MissionRequestLifecycle.FAILED,
                     approval_required=False,
                     issues=(f"mission repair failed: {error}",),
-                    failure_evidence=self._failure_evidence(
-                        record, "repairer", str(error), classify_failure(error)
-                    ),
+                    failure_evidence=failure,
                     recovery_evidence=self._recovery_evidence(
                         record, FailureStage.REPAIRER, classify_failure(error)
                     ),
                 )
+
+    def _escalate_advisory_review(
+        self,
+        record: MissionRequestRecord,
+        escalation_reason: str,
+        *,
+        issues: tuple[str, ...],
+        failure_evidence: JSONObject | None | _Unset = _UNSET,
+    ) -> MissionRequestRecord:
+        """Preserve a deterministically valid draft for explicit operator approval."""
+        record = self._update(
+            record,
+            issues=issues,
+            failure_evidence=failure_evidence,
+        )
+        return self._advance_admitted_draft(record, extra_approval_reasons=(escalation_reason,))
 
     def _hold_passage(self, record: MissionRequestRecord, reason: str) -> MissionRequestRecord:
         """Invalidate an unsubmitted grant and require an explicit replan with new evidence."""
@@ -1299,7 +1526,23 @@ class MissionRequestEngine:
             return self._hold_passage(record, str(error))
         return None
 
-    def _advance_admitted_draft(self, record: MissionRequestRecord) -> MissionRequestRecord:
+    def _draft_approved_by_reviewer(self, record: MissionRequestRecord) -> bool:
+        """Return whether the latest semantic review approved the exact current draft."""
+        if not record.review_history:
+            return False
+        latest = record.review_history[-1]
+        return (
+            latest.review.approved
+            and latest.draft_revision == record.draft_revision
+            and latest.draft_digest == record.draft_digest
+        )
+
+    def _advance_admitted_draft(
+        self,
+        record: MissionRequestRecord,
+        *,
+        extra_approval_reasons: tuple[str, ...] = (),
+    ) -> MissionRequestRecord:
         """Apply approval policy after configured semantic and deterministic admission gates."""
         plan = record.plan
         if plan is None:
@@ -1311,21 +1554,38 @@ class MissionRequestEngine:
         if held is not None:
             return held
         decision = self._approval_policy.evaluate(plan, assessment.grounded_intent())
+        carried_governance = tuple(
+            reason
+            for reason in record.approval_reasons
+            if reason.startswith((REVIEW_ESCALATION_PREFIX, PREVALIDATED_PLAN_APPROVAL_PREFIX))
+        )
+        governance_reasons = _merge_approval_reasons(carried_governance, extra_approval_reasons)
+        if (
+            self._reviewer is not None
+            and not self._draft_approved_by_reviewer(record)
+            and not governance_reasons
+        ):
+            if self._review_policy is ReviewPolicy.ADVISORY:
+                governance_reasons = (REVIEW_ESCALATION_REVIEWER_UNAVAILABLE,)
+            else:
+                raise MissionRequestError("draft has not passed required semantic review")
+        approval_reasons = _merge_approval_reasons(decision.matched_rule_ids, governance_reasons)
+        approval_required = decision.required or bool(governance_reasons)
         if record.submission_intent is not None and not record.submission_intent.permits(
             record.draft_revision, record.draft_digest
         ):
             return self._update(
                 record,
                 lifecycle=MissionRequestLifecycle.AWAITING_EXECUTION,
-                approval_required=decision.required,
-                approval_reasons=decision.matched_rule_ids,
+                approval_required=approval_required,
+                approval_reasons=approval_reasons,
             )
-        if decision.required:
+        if approval_required:
             return self._update(
                 record,
                 lifecycle=MissionRequestLifecycle.AWAITING_APPROVAL,
                 approval_required=True,
-                approval_reasons=decision.matched_rule_ids,
+                approval_reasons=approval_reasons,
             )
         return self._submit(record)
 
@@ -2131,6 +2391,42 @@ class MissionRequestEngine:
 def _plan_digest(plan: MissionPlan) -> str:
     """Compute the immutable approval identity of one canonical MissionPlan draft."""
     return canonical_plan_digest(plan.to_json())
+
+
+def _merge_approval_reasons(*groups: tuple[str, ...]) -> tuple[str, ...]:
+    """Deduplicate approval reasons in stable order without discarding any gate."""
+    seen: set[str] = set()
+    merged: list[str] = []
+    for group in groups:
+        for reason in group:
+            if reason not in seen:
+                seen.add(reason)
+                merged.append(reason)
+    return tuple(merged)
+
+
+def _clone_prevalidated_plan_document(plan_document: JSONObject) -> JSONObject:
+    """Validate basic JSON shape and clone an operator-supplied MissionPlan document."""
+    if not isinstance(plan_document, dict) or not all(
+        isinstance(key, str) for key in plan_document
+    ):
+        raise MissionRequestError("prevalidated plan must be a JSON object")
+    try:
+        cloned = json.loads(json.dumps(plan_document, allow_nan=False))
+    except (TypeError, ValueError) as error:
+        raise MissionRequestError("prevalidated plan must be finite JSON") from error
+    if not isinstance(cloned, dict):
+        raise MissionRequestError("prevalidated plan must be a JSON object")
+    mission = cloned.get("mission")
+    if not isinstance(mission, dict):
+        raise MissionRequestError("prevalidated plan must contain a mission object")
+    objective = mission.get("objective")
+    if not isinstance(objective, str) or not objective.strip():
+        raise MissionRequestError("prevalidated plan mission.objective must be nonblank text")
+    mission_id = mission.get("id")
+    if mission_id is not None and (not isinstance(mission_id, str) or not mission_id.strip()):
+        raise MissionRequestError("prevalidated plan mission.id must be nonblank text")
+    return cast(JSONObject, cloned)
 
 
 def _fresh_recovery_bindings(snapshot: GroundingContextSnapshot) -> set[tuple[str, str, str, str]]:

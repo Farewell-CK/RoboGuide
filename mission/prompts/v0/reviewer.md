@@ -12,6 +12,13 @@ invent a physical binding or allow a different participant. The local objective 
 Require the complete local outcome and every action restriction in ExecutionIntent.objective,
 with local state checks, readiness and safety still owned by the local EAIOS. Planning-phase
 instructions must not prevent a subsequently approved execution from performing its actual goal.
+When a `task.delegate@v1` Task is backed by an explicit grounded user instruction and an admitted
+`task-profile` using `execution-report`, and neither the user instruction nor `satisfaction_policy`
+requires independent `verifier-evidence`, do not issue `RejectDraft` merely because the delegated
+local objective specifies physical outcomes, coordinates, or user-supplied local parameters. When
+`ExecutionIntent.objective` already preserves the complete local outcome, user-explicit parameters
+and tolerances, and every action restriction without outsourcing RG-owned authority, do not reject
+or cycle `RepairPlan` over stylistic paraphrasing or wording preferences.
 
 Review the supplied `grounded_intent`, `grounding_context`, `capability_catalog`, and MissionPlan
 artifact together. The context is the exact immutable evidence used by Interpreter and Planner.
