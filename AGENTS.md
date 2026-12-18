@@ -1735,6 +1735,10 @@ inherited by nonwriter children. No process evidence establishes device safety. 
   Robonix map adapter and Habitat Local EAIOS bridge); these adapters own vendor calls,
   simulator calls, and local file layout only,
   and must not become a second Control, Runtime, State, or Node Protocol authority.
+- [Shared passage ordering](integrations/space-coordination/README.md) is opt-in. Resolve each
+  task's coupling mode from its Context when omitted or null. Only crossings request ADR-0209
+  Space. Keep admission with Control and collision avoidance and stopping with the local robot.
+  Run `python -m unittest discover -s integrations/space-coordination` from the repository root.
 - `integrations/spatial-provider/` owns actual CPU file geometry in an independent Python 3.11 /
   Open3D 0.19.0 runtime. Inputs freeze exact bytes/units/frames and original bounded process work;
   verified FPFH/RANSAC, ICP and pose-graph transforms produce observed-point immutable tile bundles.
