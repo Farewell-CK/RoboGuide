@@ -1,6 +1,10 @@
 package com.elabrador.mobilenavigation;
 
+import android.content.Context;
 import android.location.Location;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -106,6 +110,11 @@ final class AmapRouteClient {
     private static final double MAX_WALKING_DISTANCE_METERS = 5000.0;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ConnectivityManager connectivity;
+
+    AmapRouteClient(Context context) {
+        connectivity = context.getSystemService(ConnectivityManager.class);
+    }
 
     void planWalkingRoute(String key, Location origin, String destination, Callback callback) {
         executor.execute(() -> {
@@ -323,7 +332,10 @@ final class AmapRouteClient {
     }
 
     private JSONObject requestJson(String requestUrl) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(requestUrl).openConnection();
+        URL url = new URL(requestUrl);
+        Network internet = internetWhileProcessIsBound();
+        HttpURLConnection connection = (HttpURLConnection)
+                (internet == null ? url.openConnection() : internet.openConnection(url));
         connection.setConnectTimeout(TIMEOUT_MILLIS);
         connection.setReadTimeout(TIMEOUT_MILLIS);
         connection.setRequestMethod("GET");
@@ -348,6 +360,28 @@ final class AmapRouteClient {
         } finally {
             connection.disconnect();
         }
+    }
+
+    private Network internetWhileProcessIsBound() {
+        if (connectivity == null) return null;
+        Network bound = connectivity.getBoundNetworkForProcess();
+        if (bound == null) return null;
+
+        // The glasses SDK binds the app to the camera hotspot for RTSP.
+        Network active = connectivity.getActiveNetwork();
+        if (active != null && !active.equals(bound)) {
+            NetworkCapabilities caps = connectivity.getNetworkCapabilities(active);
+            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                return active;
+        }
+        for (Network network : connectivity.getAllNetworks()) {
+            NetworkCapabilities caps = connectivity.getNetworkCapabilities(network);
+            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                return network;
+            }
+        }
+        throw new IllegalStateException("当前无可用互联网，请开启手机移动数据后重试");
     }
 
     private void requireSuccess(JSONObject response) {

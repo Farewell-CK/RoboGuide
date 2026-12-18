@@ -5,6 +5,7 @@ import com.intel.realsense.librealsense.Intrinsic;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.function.BooleanSupplier;
 
 /** Timestamp synchronization boundary replacing the original ROS topic queues. */
 final class VinsInputBuffer {
@@ -15,15 +16,29 @@ final class VinsInputBuffer {
         final int height;
         final int stride;
         final Intrinsic intrinsic;
+        final float heading;
+        final NavigationRecording.CameraSegment recordingSegment;
 
         ImageSample(double timestampSeconds, byte[] grayscale, int width, int height,
                     int stride, Intrinsic intrinsic) {
+            this(timestampSeconds, grayscale, width, height, stride, intrinsic, Float.NaN);
+        }
+
+        ImageSample(double timestampSeconds, byte[] grayscale, int width, int height,
+                    int stride, Intrinsic intrinsic, float heading) {
+            this(timestampSeconds, grayscale, width, height, stride, intrinsic, heading, null);
+        }
+
+        ImageSample(double timestampSeconds, byte[] grayscale, int width, int height,
+                    int stride, Intrinsic intrinsic, float heading, NavigationRecording.CameraSegment recordingSegment) {
             this.timestampSeconds = timestampSeconds;
             this.grayscale = grayscale;
             this.width = width;
             this.height = height;
             this.stride = stride;
             this.intrinsic = intrinsic;
+            this.heading = heading;
+            this.recordingSegment = recordingSegment;
         }
     }
 
@@ -106,6 +121,11 @@ final class VinsInputBuffer {
 
     synchronized void addImage(double timestampMilliseconds, byte[] rgb, int width,
                                int height, int stride, Intrinsic intrinsic) {
+        addImage(timestampMilliseconds, rgb, width, height, stride, intrinsic, null);
+    }
+
+    synchronized void addImage(double timestampMilliseconds, byte[] rgb, int width,
+                               int height, int stride, Intrinsic intrinsic, NavigationRecording.CameraSegment segment) {
         byte[] grayscale = new byte[width * height];
         for (int y = 0; y < height; y++) {
             int sourceRow = y * stride;
@@ -118,8 +138,12 @@ final class VinsInputBuffer {
                 grayscale[targetRow + x] = (byte) ((77 * red + 150 * green + 29 * blue) >> 8);
             }
         }
-        images.addLast(new ImageSample(timestampMilliseconds / 1000.0,
-                grayscale, width, height, width, intrinsic));
+        addImage(new ImageSample(timestampMilliseconds / 1000.0,
+                grayscale, width, height, width, intrinsic, Float.NaN, segment));
+    }
+
+    synchronized void addImage(ImageSample image) {
+        images.addLast(image);
         while (images.size() > MAX_IMAGES) {
             images.removeFirst();
             droppedImageCount++;
@@ -181,6 +205,7 @@ final class VinsInputBuffer {
                 return image;
             }
             images.removeFirst();
+            droppedImageCount++;
         }
         return null;
     }
@@ -190,6 +215,15 @@ final class VinsInputBuffer {
                 && unifiedImu.size() >= 2
                 && unifiedImu.peekLast().timestampSeconds
                 > images.peekFirst().timestampSeconds + timeOffsetSeconds;
+    }
+
+    // The phone feature tracker consumes the camera stream independently of the IMU.
+    synchronized ImageSample pollImage() {
+        return images.pollFirst();
+    }
+
+    synchronized boolean hasImage() {
+        return !images.isEmpty();
     }
 
     /**
@@ -218,25 +252,36 @@ final class VinsInputBuffer {
     /** Waits like the source estimator condition variable when the trailing IMU is late. */
     synchronized Measurement awaitMeasurementForFeature(
             ImageSample image, double timeOffsetSeconds) {
+        return awaitMeasurementForFeature(image, timeOffsetSeconds, () -> true, false);
+    }
+
+    synchronized Measurement awaitMeasurementForFeature(ImageSample image, double timeOffsetSeconds,
+                                                        BooleanSupplier current, boolean waitForImu) {
         if (image == null) return null;
         double targetTime = image.timestampSeconds + timeOffsetSeconds;
         long deadlineNanos = System.nanoTime() + FEATURE_IMU_WAIT_MILLIS * 1_000_000L;
-        while (unifiedImu.size() < 2
-                || unifiedImu.peekLast().timestampSeconds <= targetTime) {
+        while (current.getAsBoolean()) {
             if (!unifiedImu.isEmpty()
                     && unifiedImu.peekFirst().timestampSeconds >= targetTime) {
                 return null;
             }
-            long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) return null;
+            if (unifiedImu.size() >= 2 && unifiedImu.peekLast().timestampSeconds > targetTime) {
+                return consumeMeasurementForFeature(image, timeOffsetSeconds);
+            }
             try {
-                wait(Math.max(1L, remainingNanos / 1_000_000L));
+                if (waitForImu) {
+                    wait();
+                } else {
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0L) return null;
+                    wait(Math.max(1L, remainingNanos / 1_000_000L));
+                }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 return null;
             }
         }
-        return consumeMeasurementForFeature(image, timeOffsetSeconds);
+        return null;
     }
 
     synchronized Status status() {
@@ -244,14 +289,18 @@ final class VinsInputBuffer {
                 pairedImageCount, droppedImageCount, images.size());
     }
 
-    synchronized void clear() {
-        images.clear();
+    synchronized void clearImu() {
         gyroscope.clear();
         accelerometer.clear();
         unifiedImu.clear();
-        imageCount = gyroCount = accelCount = unifiedCount = pairedImageCount = 0;
-        droppedImageCount = 0;
         lastUnifiedTimestamp = Double.NEGATIVE_INFINITY;
         notifyAll();
+    }
+
+    synchronized void clear() {
+        images.clear();
+        clearImu();
+        imageCount = gyroCount = accelCount = unifiedCount = pairedImageCount = 0;
+        droppedImageCount = 0;
     }
 }

@@ -2,6 +2,9 @@ package com.elabrador.mobilenavigation;
 
 import com.intel.realsense.librealsense.Extrinsic;
 import com.intel.realsense.librealsense.Intrinsic;
+import org.json.JSONObject;
+
+import java.util.function.BooleanSupplier;
 
 /** Owns the two native processes from the source VINS-Mono pipeline. */
 final class VinsMono implements AutoCloseable {
@@ -212,12 +215,24 @@ final class VinsMono implements AutoCloseable {
     private volatile double cachedTimeOffsetSeconds;
 
     VinsMono(Intrinsic colorIntrinsic, Extrinsic cameraToImu) {
+        this(colorIntrinsic, cameraToImu, false);
+    }
+
+    VinsMono(Intrinsic colorIntrinsic, Extrinsic cameraToImu, boolean phoneCamera) {
+        this(colorIntrinsic, cameraToImu, phoneCamera, false);
+    }
+
+    VinsMono(Intrinsic colorIntrinsic, Extrinsic cameraToImu, boolean phoneCamera, boolean fixedPhoneExtrinsic) {
+        double focalLength = phoneCamera ? colorIntrinsic.getFx() : FOCAL_LENGTH;
+        int extrinsicMode = phoneCamera && !fixedPhoneExtrinsic ? 1 : SOURCE_EXTRINSIC_MODE;
+        int minimumFeatureDistance = phoneCamera ? 12 : TRACKER_MIN_DISTANCE;
+        double keyframeParallax = phoneCamera ? 4.0 : KEYFRAME_PARALLAX;
         trackerHandle = NativeVinsFeatureTracker.nativeCreate(
                 colorIntrinsic.getWidth(), colorIntrinsic.getHeight(),
                 colorIntrinsic.getFx(), colorIntrinsic.getFy(),
                 colorIntrinsic.getPpx(), colorIntrinsic.getPpy(),
                 colorIntrinsic.getModel().value(), toDoubleArray(colorIntrinsic.getCoeffs()),
-                TRACKER_MAX_COUNT, TRACKER_MIN_DISTANCE, TRACKER_FUNDAMENTAL_THRESHOLD, TRACKER_EQUALIZE);
+                TRACKER_MAX_COUNT, minimumFeatureDistance, TRACKER_FUNDAMENTAL_THRESHOLD, TRACKER_EQUALIZE);
         float[] rotationColumnMajor = cameraToImu.getRotation();
         double[] rotationRowMajor = new double[9];
         for (int row = 0; row < 3; row++) {
@@ -228,25 +243,34 @@ final class VinsMono implements AutoCloseable {
         float[] sourceTranslation = cameraToImu.getTranslation();
         double[] translation = {sourceTranslation[0], sourceTranslation[1], sourceTranslation[2]};
         estimatorHandle = NativeVinsEstimator.nativeCreate(
-                colorIntrinsic.getWidth(), colorIntrinsic.getHeight(), FOCAL_LENGTH,
+                colorIntrinsic.getWidth(), colorIntrinsic.getHeight(), focalLength,
                 ACC_NOISE, GYRO_NOISE, ACC_RANDOM_WALK, GYRO_RANDOM_WALK, GRAVITY,
-                SOLVER_TIME, SOLVER_ITERATIONS, KEYFRAME_PARALLAX, ESTIMATE_TIME_OFFSET, INITIAL_TIME_OFFSET, SOURCE_EXTRINSIC_MODE,
+                SOLVER_TIME, SOLVER_ITERATIONS, keyframeParallax, ESTIMATE_TIME_OFFSET, INITIAL_TIME_OFFSET, extrinsicMode,
                 rotationRowMajor, translation);
-        RuntimeRecordingConfiguration.observe("vins",RuntimeRecordingConfiguration.json(
+        JSONObject recordingConfiguration = RuntimeRecordingConfiguration.json(
                 "available",trackerHandle!=0&&estimatorHandle!=0,"source","Arguments supplied to native tracker/estimator creation",
                 "color_intrinsic",InferenceCapture.intrinsic(colorIntrinsic),
-                "tracker",RuntimeRecordingConfiguration.json("max_count",TRACKER_MAX_COUNT,"min_distance_pixels",TRACKER_MIN_DISTANCE,
+                "tracker",RuntimeRecordingConfiguration.json("max_count",TRACKER_MAX_COUNT,"min_distance_pixels",minimumFeatureDistance,
                         "fundamental_threshold",TRACKER_FUNDAMENTAL_THRESHOLD,"equalize",TRACKER_EQUALIZE),
-                "estimator",RuntimeRecordingConfiguration.json("focal_length_parameter",FOCAL_LENGTH,
+                "estimator",RuntimeRecordingConfiguration.json("focal_length_parameter",focalLength,
                         "acc_noise_parameter",ACC_NOISE,"gyro_noise_parameter",GYRO_NOISE,
                         "acc_random_walk_parameter",ACC_RANDOM_WALK,"gyro_random_walk_parameter",GYRO_RANDOM_WALK,
                         "gravity_m_per_s2",GRAVITY,"solver_time_seconds",SOLVER_TIME,"iterations",SOLVER_ITERATIONS,
-                        "keyframe_parallax_parameter",KEYFRAME_PARALLAX,"estimate_time_offset",ESTIMATE_TIME_OFFSET,
-                        "initial_time_offset_seconds",INITIAL_TIME_OFFSET,"extrinsic_mode",SOURCE_EXTRINSIC_MODE),
+                        "keyframe_parallax_parameter",keyframeParallax,"estimate_time_offset",ESTIMATE_TIME_OFFSET,
+                        "initial_time_offset_seconds",INITIAL_TIME_OFFSET,"extrinsic_mode",extrinsicMode),
                 "imu_from_color_camera_rotation_row_major",NavigationRecording.array(rotationRowMajor),
                 "imu_from_color_camera_translation_m",NavigationRecording.array(translation),
                 "native_internal_defaults","Not exposed by JNI; supplied arguments are recorded here and native binary hashes are preserved in build_identity",
-                "extrinsic_relation","p_imu = R_imu_from_camera * p_camera + t_imu_from_camera; factory librealsense getExtrinsicTo(COLOR,GYRO)"));
+                "extrinsic_relation","p_imu = R_imu_from_camera * p_camera + t_imu_from_camera",
+                "extrinsic_origin",phoneCamera ? (fixedPhoneExtrinsic ? "phone_calibration_file" : "phone_default_with_online_estimation")
+                        : "factory_librealsense_color_to_gyro");
+        if (phoneCamera) {
+            NavigationRecording.CameraSegment segment = NavigationRecording.capture(
+                    NavigationRecording.PHONE, android.os.SystemClock.elapsedRealtime());
+            NavigationRecording.cameraEvent(segment, "recording.vins_configuration", recordingConfiguration);
+        } else {
+            RuntimeRecordingConfiguration.observe("vins", recordingConfiguration);
+        }
         if (trackerHandle == 0 || estimatorHandle == 0) {
             close();
             throw new IllegalStateException("Unable to create native VINS-Mono");
@@ -260,6 +284,10 @@ final class VinsMono implements AutoCloseable {
     }
 
     TrackedFrame track(VinsInputBuffer.ImageSample image) {
+        return track(image, null);
+    }
+
+    TrackedFrame track(VinsInputBuffer.ImageSample image, Runnable onRestart) {
         boolean restart;
         double[] features;
         long frameGeneration;
@@ -270,7 +298,7 @@ final class VinsMono implements AutoCloseable {
                     image.stride, image.timestampSeconds);
             restart = NativeVinsFeatureTracker.nativeConsumeRestart(trackerHandle);
             if (restart) {
-                trackerRestartPending = true;
+                trackerRestartPending = onRestart == null;
                 generation++;
             }
             if (restart || features.length == 0) {
@@ -282,7 +310,10 @@ final class VinsMono implements AutoCloseable {
             }
             frameGeneration = generation;
         }
-        if (restart) resetEstimatorOnly();
+        if (restart) {
+            if (onRestart != null) onRestart.run();
+            resetEstimatorOnly();
+        }
         return features == null ? null : new TrackedFrame(image, features, frameGeneration);
     }
 
@@ -294,17 +325,31 @@ final class VinsMono implements AutoCloseable {
         }
     }
 
+    boolean isCurrent(TrackedFrame frame) {
+        return frame.generation == generation;
+    }
+
     Pose process(VinsInputBuffer input, TrackedFrame tracked) {
+        return process(input, tracked, () -> true, false);
+    }
+
+    Pose processPhone(VinsInputBuffer input, TrackedFrame tracked, BooleanSupplier active) {
+        return process(input, tracked, active, true);
+    }
+
+    private Pose process(VinsInputBuffer input, TrackedFrame tracked,
+                         BooleanSupplier active, boolean waitForImu) {
         synchronized (estimatorLock) {
             if (estimatorHandle == 0 || input == null || tracked == null
-                    || tracked.generation != generation) return null;
+                    || tracked.generation != generation || !active.getAsBoolean()) return null;
             // Match estimator_node.cpp: getMeasurements() reads estimator.td and
             // consumes the corresponding IMU interval immediately before that
             // feature frame is processed. Do not slice IMU earlier on the tracker
             // thread because td is estimated online and may have changed meanwhile.
             VinsInputBuffer.Measurement measurement = input.awaitMeasurementForFeature(
-                    tracked.image, cachedTimeOffsetSeconds);
-            if (measurement == null) return null;
+                    tracked.image, cachedTimeOffsetSeconds,
+                    () -> tracked.generation == generation && active.getAsBoolean(), waitForImu);
+            if (measurement == null || tracked.generation != generation || !active.getAsBoolean()) return null;
             double[] imu = new double[measurement.imu.size() * 7];
             for (int i = 0; i < measurement.imu.size(); i++) {
                 VinsInputBuffer.UnifiedImuSample sample = measurement.imu.get(i);

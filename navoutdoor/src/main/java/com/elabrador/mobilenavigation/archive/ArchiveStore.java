@@ -325,7 +325,7 @@ final class ArchiveStore implements AutoCloseable {
 
     private static void addSummary(JSONObject entry,JSONObject metadata) {
         JSONObject summary=new JSONObject();
-        for(String key:new String[]{"inference_id","image_id","generation","sequence","scope","full_native_tree","format","width","height","stride_bytes","depth_unit_m","start_elapsed_ns","last_pts_us","camera_seconds","capture_elapsed_ms","point_count","sha256","base_sha256","delta_format"}) {
+        for(String key:new String[]{"camera_source","camera_segment","inference_id","image_id","generation","sequence","scope","full_native_tree","format","width","height","rotation_degrees","target_fps","target_bitrate","stride_bytes","depth_unit_m","start_elapsed_ns","last_pts_us","camera_seconds","capture_elapsed_ms","capture_elapsed_ns","camera_frame_number","point_count","sha256","base_sha256","delta_format"}) {
             if(metadata.has(key))try{summary.put(key,metadata.get(key));}catch(Exception ignored){}
         }
         try{entry.put("metadata",summary);}catch(Exception ignored){}
@@ -483,16 +483,29 @@ final class ArchiveStore implements AutoCloseable {
         for (File dir : dirs) {
             if (!dir.getName().startsWith("nav-")) continue;
             try {
-                JSONObject result = readJson(new File(dir, "manifest.json"));
+                JSONObject manifest = readJson(new File(dir, "manifest.json"));
+                JSONObject summary = json(
+                        "session_id", manifest.optString("session_id", dir.getName()),
+                        "state", manifest.optString("state"),
+                        "started_at_ms", manifest.optLong("started_at_ms"),
+                        "ended_at_ms", manifest.optLong("ended_at_ms"),
+                        "dropped_records", manifest.optLong("dropped_records", manifest.optLong("dropped", 0)),
+                        "write_errors", manifest.optLong("write_errors"));
                 long bytes = 0;
-                for (File f : descendants(dir)) if (archivedFile(relative(dir, f))) bytes += f.length();
-                result.put("total_bytes", bytes).put("directory", dir.getAbsolutePath());
+                JSONArray files = manifest.optJSONArray("files");
+                if (files != null) {
+                    for (int i = 0; i < files.length(); i++) {
+                        JSONObject entry = files.optJSONObject(i);
+                        if (entry != null) bytes += entry.optLong("size");
+                    }
+                }
                 JSONObject status;
                 try { status = readJson(new File(dir, "upload-state.json")); }
                 catch (Exception ignored) { status = new JSONObject(); }
-                result.put("upload_state", status.optString("state", "local"));
-                result.put("upload_error", status.optString("error", ""));
-                summaries.put(result);
+                summary.put("total_bytes", bytes);
+                summary.put("upload_state", status.optString("state", "local"));
+                summary.put("upload_error", status.optString("error", ""));
+                summaries.put(summary);
             } catch (Exception ignored) { }
         }
         return summaries;

@@ -402,8 +402,11 @@ def map_info(archive: Archive, selected: str) -> dict:
         raise ArchiveError("Select a full .navmap checkpoint/final snapshot; reconstruct byte deltas first")
     with archive.open(entry["path"]) as stream:
         result = inspect_map_bundle(stream)
-    return {"path": entry["path"], "generation": entry.get("metadata", {}).get("generation"),
-            "sequence": entry.get("metadata", {}).get("sequence"), **result}
+    metadata = entry.get("metadata", {})
+    return {"path": entry["path"], "generation": metadata.get("generation"),
+            "sequence": metadata.get("sequence"),
+            **{key: metadata[key] for key in ("camera_source", "camera_segment") if key in metadata},
+            **result}
 
 
 def reconstruct_maps(archive: Archive, directory: str | Path) -> list:
@@ -417,20 +420,28 @@ def reconstruct_maps(archive: Archive, directory: str | Path) -> list:
         if entry.get("type") not in MAP_TYPES:
             continue
         meta = entry.get("metadata", {})
+        if "camera_segment" in meta and (type(meta["camera_segment"]) is not int or meta["camera_segment"] < 1):
+            raise ArchiveError(f"Map has invalid camera segment: {entry['path']}")
         if type(meta.get("generation")) is not int or meta["generation"] < 0 or type(meta.get("sequence")) is not int or meta["sequence"] < 1:
             raise ArchiveError(f"Map has no valid generation/sequence: {entry['path']}")
         if meta.get("scope") != "complete_current_native_tree" or not SHA256.fullmatch(str(meta.get("sha256", ""))):
             raise ArchiveError(f"Map lacks complete-tree scope/target checksum: {entry['path']}")
         entries.append(entry)
-    entries.sort(key=lambda e: (e["metadata"]["generation"], e["metadata"]["sequence"], e["type"] == "octomap_full_final_snapshot"))
+    entries.sort(key=lambda e: (e["metadata"].get("camera_segment", 0), e["metadata"]["generation"],
+                                e["metadata"]["sequence"], e["type"] == "octomap_full_final_snapshot"))
     states, result = {}, []
     for entry in entries:
         meta, kind = entry["metadata"], entry["type"]
         generation, sequence = meta["generation"], meta["sequence"]
-        before = states.get(generation)
+        segment = meta.get("camera_segment", 0)
+        chain = segment, generation
+        before = states.get(chain)
         if before and sequence <= before["sequence"] and not (kind == "octomap_full_final_snapshot" and sequence == before["sequence"] and meta["sha256"] == before["sha256"]):
-            raise ArchiveError(f"Conflicting map sequence within generation {generation}: {sequence}")
-        generation_dir = output / archive.manifest["session_id"] / f"generation-{generation}"
+            raise ArchiveError(f"Conflicting map sequence in segment {segment}, generation {generation}: {sequence}")
+        session_dir = output / archive.manifest["session_id"]
+        if segment:
+            session_dir = session_dir / f"camera-segment-{segment}"
+        generation_dir = session_dir / f"generation-{generation}"
         generation_dir.mkdir(parents=True, exist_ok=True)
         suffix = "-final" if kind == "octomap_full_final_snapshot" else ""
         extension = ".navmap" if str(meta.get("format", "")).startswith("zip:") else ".ot"
@@ -456,9 +467,10 @@ def reconstruct_maps(archive: Archive, directory: str | Path) -> list:
         except (OSError, EOFError, gzip.BadGzipFile, zlib.error, ArchiveError) as error:
             partial.unlink(missing_ok=True)
             raise ArchiveError(f"Cannot restore {entry['path']}: {error}") from error
-        states[generation] = {"sequence": sequence, "sha256": meta["sha256"], "path": target}
+        states[chain] = {"sequence": sequence, "sha256": meta["sha256"], "path": target}
         result.append({"generation": generation, "sequence": sequence, "type": kind,
                        "sha256": meta["sha256"], "path": str(target),
+                       **{key: meta[key] for key in ("camera_source", "camera_segment") if key in meta},
                        **({"map_info": bundle_info} if bundle_info is not None else {})})
     return result
 

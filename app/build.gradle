@@ -6,7 +6,6 @@ plugins {
 }
 
 def localProperties = new Properties()
-def swinlFast = project.findProperty('swinlFast') == 'true'
 def archiveTest = project.findProperty('archiveTest') == 'true'
 def naviIntegrationTest = project.findProperty('naviIntegrationTest') == 'true'
 def localPropertiesFile = rootProject.file('local.properties')
@@ -27,7 +26,7 @@ android {
             keyPassword System.getenv("KEY_PASSWORD") ?: localProperties.getProperty("KEY_PASSWORD", "")
         }
     }
-    // Shared Android SDK for the host and native navigation modules.
+    // Flutter camera/media plugins require API 36; keep the host target unchanged.
     compileSdkVersion 36
     defaultConfig {
         applicationId naviIntegrationTest ? "com.seaway.guideassistant.swinl.navi" :
@@ -36,10 +35,10 @@ android {
                 (archiveTest ? "导航助手·数据测试" : "@string/app_name")]
         minSdkVersion 29
         targetSdkVersion 34
-        // Existing RGB-D/VINS native libraries are ARM64.
+        // NAVI's AAR and the existing RGB-D/VINS native libraries are ARM64.
         ndk { abiFilters 'arm64-v8a' }
-        versionCode naviIntegrationTest ? 21 : (swinlFast ? 17 : 8)
-        versionName naviIntegrationTest ? "1.4-navi-native-2-ui" : (swinlFast ? "1.4-swinl-npu-384-v17" : "1.4-swinl-npu-640-v8")
+        versionCode 55
+        versionName "1.4-route-motion-turn-v55"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -61,6 +60,14 @@ android {
     packagingOptions {
         exclude 'META-INF/INDEX.LIST'
         exclude 'META-INF/DEPENDENCIES'
+        // OpenCV and LibVLC both bundle the NDK's shared C++ runtime.
+        jniLibs.pickFirsts.add('lib/**/libc++_shared.so')
+    }
+
+    // Keep Flutter's declared .env asset; Android's default ignores dotfiles.
+    // The checked-in asset is empty of credentials and filled via connection UI.
+    androidResources {
+        ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~'
     }
 
     buildTypes {
@@ -98,7 +105,7 @@ android {
 }
 
 dependencies {
-    // Built with the same Gradle invocation as the host; no Flutter SDK/AAR step.
+    // Built from the checked-in navi_indoor source, packaged into this APK.
     implementation project(':naviindoor')
     testImplementation 'junit:junit:4.13.2'
     //内存泄漏检测
@@ -152,7 +159,7 @@ dependencies {
     //RecyclerView适配器
     implementation 'com.github.CymChad:BaseRecyclerViewAdapterHelper:3.0.7'
     //mmkv用于替代SharedPreferences
-    implementation 'com.tencent:mmkv:1.3.14'
+    implementation 'com.tencent:mmkv-static:1.2.12'
     //可定制Tabs
     implementation 'com.github.hackware1993:MagicIndicator:1.7.0'
     //shape可以帮助你少写很多样式xml
@@ -193,6 +200,24 @@ dependencies {
 //    implementation 'com.github.GrenderG:Toasty:1.5.0'
 
 
+}
+
+// Optional local model for the live depth test APK. The weights stay outside Git.
+def glassesDepthModel = providers.gradleProperty('glassesDepthModelDir').orNull
+if (glassesDepthModel != null) {
+    def depthAssets = layout.buildDirectory.dir('generated/glassesDepthAssets')
+    def copyDepthModel = tasks.register('copyGlassesDepthModel', Sync) {
+        from(file(glassesDepthModel)) {
+            into 'glasses-depth'
+            include 'trunk.plan', 'tail.onnx'
+        }
+        into(depthAssets)
+        if (!['trunk.plan', 'tail.onnx'].every { new File(file(glassesDepthModel), it).isFile() }) {
+            throw new GradleException('glassesDepthModelDir must contain trunk.plan and tail.onnx')
+        }
+    }
+    android.sourceSets.debug.assets.srcDir(depthAssets)
+    tasks.matching { it.name == 'mergeDebugAssets' }.configureEach { dependsOn(copyDepthModel) }
 }
 
 apply from: rootProject.file('gradle/navi-indoor.gradle')

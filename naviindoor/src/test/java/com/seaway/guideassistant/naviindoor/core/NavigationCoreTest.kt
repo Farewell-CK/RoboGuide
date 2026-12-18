@@ -92,7 +92,7 @@ class NavigationCoreTest {
         s.confirmPosition()
         assertEquals(NavigationPhase.navigating, s.observe(v(), 2600, 0, 0.0).phase)
         val result = s.observe(v(), 3400, 0, 0.0)
-        assertEquals(NavigationPhase.arrived, result.phase); assertTrue(result.text.contains("已到达电梯口"))
+        assertEquals(NavigationPhase.arrived, result.phase); assertEquals("到达目的地", result.text)
     }
     @Test fun manualPositionCannotBypassBadImage() {
         val s = NavigationSession(path(listOf(point(0), point(1))), "电梯口"); s.orient(0.0); s.confirmPosition()

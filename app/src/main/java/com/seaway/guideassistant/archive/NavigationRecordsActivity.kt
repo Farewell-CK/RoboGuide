@@ -153,10 +153,10 @@ class NavigationRecordsActivity : AppCompatActivity() {
         io.execute {
             try {
                 val data = NavigationArchive.sessions()
+                val serialized = data.toString()
                 runOnUiThread {
                     loading = false
                     if (isDestroyed) return@runOnUiThread
-                    val serialized = data.toString()
                     if (serialized != lastRows) {
                         lastRows = serialized
                         renderSessions(data)
@@ -197,6 +197,8 @@ class NavigationRecordsActivity : AppCompatActivity() {
                     append("本地：${stateLabel(state)} · ${Formatter.formatFileSize(this@NavigationRecordsActivity, item.optLong("total_bytes"))}")
                     append("\n上传：${uploadLabel(item.optString("upload_state"))}")
                     if (dropped > 0) append("\n有 $dropped 条数据未能写入")
+                    val issues = item.optLong("write_errors")
+                    if (issues > 0) append("\n有 $issues 条采集或写入异常")
                     val error = item.optString("upload_error")
                     if (error.isNotBlank()) append("\n$error")
                     append("\n编号：$id")

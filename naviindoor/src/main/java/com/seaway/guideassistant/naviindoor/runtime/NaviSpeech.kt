@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import java.util.Locale
+import com.seaway.guideassistant.naviindoor.core.NavigationAnnouncementPolicy
 
 class NaviSpeech(context: Context, private val unavailable: () -> Unit) {
     var enabled = true
@@ -13,6 +14,7 @@ class NaviSpeech(context: Context, private val unavailable: () -> Unit) {
     private var pendingObstacle = false
     private var last = ""
     private var lastAt = 0L
+    private val navigationPolicy = NavigationAnnouncementPolicy()
     private var obstacleUntil = 0L
     private val tts = TextToSpeech(context) { status -> android.os.Handler(android.os.Looper.getMainLooper()).post { initialize(status) } }
     private fun initialize(status: Int) {
@@ -35,6 +37,11 @@ class NaviSpeech(context: Context, private val unavailable: () -> Unit) {
         if (!ready) { pending = text; pendingAt = now; pendingObstacle = obstacle; return }
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "navi-" + now)
     }
-    fun stop() { pending = null; last = ""; obstacleUntil = 0; tts.stop() }
+    fun navigation(text: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (!enabled || now < obstacleUntil || !navigationPolicy.shouldSpeak(text, now)) return
+        speak(text, force = true)
+    }
+    fun stop() { navigationPolicy.reset(); pending = null; last = ""; obstacleUntil = 0; tts.stop() }
     fun close() { stop(); tts.shutdown() }
 }

@@ -6,8 +6,18 @@ import java.util.Deque;
 /** Short TF-style pose buffer used to align delayed semantic output to its camera frame. */
 final class VinsPoseHistory {
     private static final int MAX_POSES = 600;
-    private static final double MAX_HISTORY_SECONDS = 30.0;
     private final Deque<VinsMono.Pose> poses = new ArrayDeque<>();
+    private final double maxHistorySeconds;
+    private final double maxInterpolationGapSeconds;
+
+    VinsPoseHistory() {
+        this(30.0, 0.20);
+    }
+
+    VinsPoseHistory(double maxHistorySeconds, double maxInterpolationGapSeconds) {
+        this.maxHistorySeconds = maxHistorySeconds;
+        this.maxInterpolationGapSeconds = maxInterpolationGapSeconds;
+    }
 
     synchronized void add(VinsMono.Pose pose) {
         if (pose == null || !pose.initialized) return;
@@ -17,7 +27,7 @@ final class VinsPoseHistory {
         poses.addLast(pose);
         while (poses.size() > MAX_POSES
                 || (poses.size() > 1
-                && pose.timestamp - poses.peekFirst().timestamp > MAX_HISTORY_SECONDS)) {
+                && pose.timestamp - poses.peekFirst().timestamp > maxHistorySeconds)) {
             poses.removeFirst();
         }
     }
@@ -29,8 +39,7 @@ final class VinsPoseHistory {
         for (VinsMono.Pose pose : poses) {
             if (pose.timestamp == timestamp) return pose;
             if (pose.timestamp > timestamp) {
-                // Do not interpolate across an estimator outage.
-                if(before==null || pose.timestamp-before.timestamp>0.20)return null;
+                if (before == null || pose.timestamp - before.timestamp > maxInterpolationGapSeconds) return null;
                 return VinsMono.Pose.interpolate(before, pose, timestamp);
             }
             before = pose;
@@ -48,7 +57,22 @@ final class VinsPoseHistory {
         if (timestamp > last.timestamp) {
             return timestamp - last.timestamp <= maxDeltaSeconds ? last : null;
         }
-        return at(timestamp);
+        VinsMono.Pose interpolated = at(timestamp);
+        if (interpolated != null) return interpolated;
+
+        // A frame near a measured pose can use it without interpolating across an outage.
+        // Keep the measured timestamp so that freshness checks still apply.
+        VinsMono.Pose closest = null;
+        double delta = maxDeltaSeconds;
+        for (VinsMono.Pose pose : poses) {
+            double offset = Math.abs(pose.timestamp - timestamp);
+            if (offset <= delta) {
+                closest = pose;
+                delta = offset;
+            }
+            if (pose.timestamp > timestamp) break;
+        }
+        return closest;
     }
 
     synchronized void clear() {
