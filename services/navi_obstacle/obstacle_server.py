@@ -14,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from transformers import Mask2FormerForUniversalSegmentation, Mask2FormerImageProcessor
 import uvicorn
 from obstacle_policy import observe
+from person_frame import suppress_people, person_mask, jpeg_base64, PROFILE as PERSON_PROFILE
 
 WORK=Path(__file__).resolve().parent
 model=None
@@ -26,7 +27,7 @@ MAX_BYTES=3*1024*1024
 Image.MAX_IMAGE_PIXELS=16_000_000
 manifest=json.loads(MANIFEST_PATH.read_text())
 
-def infer(image):
+def semantic(image):
     # Use the checkpoint's official processor and project back to the whole view.
     image=ImageOps.exif_transpose(image).convert('RGB')
     if min(image.size)<32 or max(image.size)>8192:raise ValueError('Invalid image size')
@@ -42,7 +43,11 @@ def infer(image):
         # A normalized semantic share, not the exporter's modulo-wrapped score.
         values,labels=scores.max(1)
         confidence=values/scores.sum(1).clamp_min(1e-6)
-    return observe(labels[0].cpu().numpy(),confidence[0].cpu().numpy(),model.config.id2label,PROFILE)
+    return image, labels[0].cpu().numpy(), confidence[0].cpu().numpy()
+
+def infer(image):
+    _, labels, confidence = semantic(image)
+    return observe(labels,confidence,model.config.id2label,PROFILE)
 
 @asynccontextmanager
 async def lifespan(app):
@@ -64,7 +69,7 @@ app=FastAPI(lifespan=lifespan)
 async def health():
     return dict(status='healthy',model=manifest['repo'],revision=manifest['revision'],device='cuda',pid=os.getpid(),
                 input='RGB monocular',profile=PROFILE,policy_version=2,
-                distance_available=False,automatic_detour=False,busy=busy)
+                distance_available=False,automatic_detour=False,busy=busy,person_processing_profile=PERSON_PROFILE)
 
 @app.post('/analyze')
 async def analyze(file:UploadFile=File(...),frame_id:str=Form(...)):
@@ -83,6 +88,31 @@ async def analyze(file:UploadFile=File(...),frame_id:str=Form(...)):
                     model='Swin-L / Mask2Former',model_revision=manifest['revision'])
     except (ValueError,UnidentifiedImageError,Image.DecompressionBombError):
         raise HTTPException(400,'Invalid image')
+    finally:
+        busy=False;await file.close()
+
+
+@app.post('/person-frame')
+async def person_frame(file:UploadFile=File(...),mask_only:bool=Form(False)):
+    global busy
+    if busy:raise HTTPException(429,'Previous observation still running')
+    busy=True
+    try:
+        data=await file.read(MAX_BYTES+1)
+        if not data or len(data)>MAX_BYTES:raise HTTPException(413,'Frame too large or empty')
+        def process_person():
+            with Image.open(BytesIO(data)) as source:
+                image,labels,confidence=semantic(source)
+                mask=person_mask(labels,confidence,model.config.id2label)
+                if mask_only: result,ratio=image,float(mask.mean())
+                else: result,ratio=suppress_people(image,labels,confidence,model.config.id2label)
+                binary=Image.fromarray(mask.astype('uint8')*255).resize(image.size,Image.Resampling.NEAREST)
+                output=BytesIO();binary.save(output,format='PNG')
+                import base64
+                return dict(profile=PERSON_PROFILE,image_base64=jpeg_base64(result),person_ratio=round(ratio,5),mask_base64=base64.b64encode(output.getvalue()).decode('ascii'))
+        return await run_in_threadpool(process_person)
+    except (ValueError,UnidentifiedImageError,Image.DecompressionBombError) as error:
+        raise HTTPException(422,str(error)[:160])
     finally:
         busy=False;await file.close()
 

@@ -21,6 +21,12 @@ final class MapTransform {
         int[] displayCost;
         final byte[] height;
         int known;
+        int measuredCells;
+        float observedForwardMeters;
+        int centerSemanticCost = -1;
+        int centerCostBeforeDilation = -1;
+        boolean centerHeightEdge;
+        byte[] diagnosticCells;
         final float groundHeight;
         final int groundClearedCells;
         final int groundSupportCells;
@@ -42,7 +48,7 @@ final class MapTransform {
     private static volatile Map<Integer, Float> degreeConfig;
     private MapTransform() {}
 
-    /** Source ego projection, retaining the user's three edited semantic degree values. */
+    /** Source ego projection with the eLabrador semantic degrees. */
     static Grid octree2localprmapSource(Context context,float[] leaves,
                                        float x,float y,float z,float yaw) throws Exception {
         return sourcePlanningGrid(leaves,x,y,z,yaw,loadConfig(context));
@@ -54,12 +60,41 @@ final class MapTransform {
                 projectionX,projectionY,projectionYaw,loadConfig(context));
     }
 
+    static Grid octree2localprmapSource(Context context, float[] leaves,
+                                       float captureX, float captureY, float captureZ,
+                                       float projectionX, float projectionY, float projectionYaw,
+                                       boolean preserveMeasuredDisplay) throws Exception {
+        return octree2localprmapSource(context, leaves, captureX, captureY, captureZ,
+                projectionX, projectionY, projectionYaw, preserveMeasuredDisplay, false);
+    }
+
+    static Grid octree2localprmapSource(Context context, float[] leaves,
+                                       float captureX, float captureY, float captureZ,
+                                       float projectionX, float projectionY, float projectionYaw,
+                                       boolean preserveMeasuredDisplay, boolean recordStages) throws Exception {
+        return sourcePlanningGrid(leaves, captureX, captureY, captureZ, projectionX, projectionY,
+                projectionYaw, loadConfig(context), preserveMeasuredDisplay, recordStages);
+    }
+
     static Grid sourcePlanningGrid(float[] leaves,float x,float y,float z,float yaw,
                                    Map<Integer,Float> config) {
         return sourcePlanningGrid(leaves,x,y,z,x,y,yaw,config);
     }
     static Grid sourcePlanningGrid(float[] leaves,float x,float y,float z,
                                    float projectionX,float projectionY,float yaw,Map<Integer,Float> config) {
+        return sourcePlanningGrid(leaves, x, y, z, projectionX, projectionY, yaw, config, false);
+    }
+
+    static Grid sourcePlanningGrid(float[] leaves, float x, float y, float z,
+                                   float projectionX, float projectionY, float yaw, Map<Integer,Float> config,
+                                   boolean preserveMeasuredDisplay) {
+        return sourcePlanningGrid(leaves, x, y, z, projectionX, projectionY, yaw, config,
+                preserveMeasuredDisplay, false);
+    }
+
+    static Grid sourcePlanningGrid(float[] leaves, float x, float y, float z,
+                                   float projectionX, float projectionY, float yaw, Map<Integer,Float> config,
+                                   boolean preserveMeasuredDisplay, boolean recordStages) {
         // Upstream planning applies its filters in the world-aligned grid.
         // Rotate that filtered map into this Android planner's ego frame.
         Grid world=octree2localprmapSource(leaves,x,y,z,0,config);
@@ -73,17 +108,50 @@ final class MapTransform {
         int[] ego=new int[WIDTH*HEIGHT],display=new int[ego.length];byte[] heights=new byte[ego.length];
         java.util.Arrays.fill(ego,50);java.util.Arrays.fill(heights,(byte)-1);
         java.util.Arrays.fill(display,-1);
+        byte[] stages = recordStages ? new byte[ego.length * 4] : null;
         double c=Math.cos(yaw),s=Math.sin(yaw);int known=0;
+        int measuredCells = 0;
+        int furthestMeasuredRow = -1;
+        int centerWorldCell = -1;
         for(int r=0;r<HEIGHT;r++)for(int q=0;q<WIDTH;q++) {
             double ex=-7.9+(q+.5)*.2,ey=-7.9+(r+.5)*.2;
             int col=(int)Math.floor((projectionX-x+c*ex-s*ey+7.9)/.2);
             int row=(int)Math.floor((projectionY-y+s*ex+c*ey+7.9)/.2);
-            if(col<0||row<0||col>=WIDTH||row>=HEIGHT)continue;
-            int i=r*WIDTH+q,j=row*WIDTH+col;ego[i]=planned[row][col];display[i]=filtered[j];
+            int i = r * WIDTH + q;
+            if (col < 0 || row < 0 || col >= WIDTH || row >= HEIGHT) {
+                if (stages != null) {
+                    stages[4 * i] = stages[4 * i + 1] = stages[4 * i + 3] = -1;
+                }
+                continue;
+            }
+            int j=row*WIDTH+col;ego[i]=planned[row][col];
+            if (r == HEIGHT / 2 && q == WIDTH / 2) centerWorldCell = j;
+            // Keep sparse measured surfaces visible without changing planning costs.
+            display[i] = preserveMeasuredDisplay && filtered[j] < 0 && world.cost[j] >= 0
+                    ? world.cost[j] : filtered[j];
             heights[i]=world.height[j];if(filtered[j]>=0)known++;
+            if (stages != null) {
+                stages[4 * i] = (byte) world.cost[j];
+                stages[4 * i + 1] = world.height[j];
+                stages[4 * i + 2] = (byte) (edges[j] > 0 ? 1 : 0);
+                stages[4 * i + 3] = (byte) filtered[j];
+            }
+            if (world.cost[j] >= 0) {
+                measuredCells++;
+                furthestMeasuredRow = r;
+            }
         }
         Grid result=new Grid(ego,heights,known,Float.NaN,0,0,0,0);
         result.displayCost=display;
+        result.diagnosticCells = stages;
+        result.measuredCells = measuredCells;
+        if (centerWorldCell >= 0) {
+            result.centerSemanticCost = world.cost[centerWorldCell];
+            result.centerCostBeforeDilation = filtered[centerWorldCell];
+            result.centerHeightEdge = edges[centerWorldCell] > 0;
+        }
+        result.observedForwardMeters = furthestMeasuredRow < 0 ? Float.NaN
+                : Math.max(0f, -7.9f + (furthestMeasuredRow + .5f) * RESOLUTION);
         return result;
     }
 

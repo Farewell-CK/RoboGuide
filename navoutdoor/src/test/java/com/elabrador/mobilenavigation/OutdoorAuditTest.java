@@ -51,6 +51,15 @@ public class OutdoorAuditTest {
         assertNotNull(h.at(1.05));h.add(pose(3,20));
         assertNull(h.at(2));assertNull(h.atOrNearest(3.3,.1));
     }
+    @Test public void poseNearEitherEdgeOfAnOutageRetainsItsMeasuredTime() {
+        VinsPoseHistory history = new VinsPoseHistory(10.0, 0.25);
+        history.add(pose(1.0, 0)); history.add(pose(1.6, 1));
+        assertEquals(1.0, history.atOrNearest(1.1, .12).timestamp, 1e-9);
+        assertEquals(1.6, history.atOrNearest(1.5, .12).timestamp, 1e-9);
+        assertNull(history.atOrNearest(1.3, .12));
+        assertNull(history.at(1.1));
+    }
+
     @Test public void oldObservationCannotBeRenewedByRepeatedCueOrReprojection(){
         FrameEvidence f=new FrameEvidence(10,1,10000,1000);
         GuidanceStabilizer g=new GuidanceStabilizer();

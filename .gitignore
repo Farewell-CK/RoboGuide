@@ -119,3 +119,6 @@ __pycache__/
 /services/navi_vision/health-existing.json
 /services/navi_vision/gpu-selection.json
 /services/navi_vision/benchmark-results.json
+
+# Kotlin compiler local state
+.kotlin/

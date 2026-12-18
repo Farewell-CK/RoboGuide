@@ -22,6 +22,42 @@ final class InferenceInputRecorder {
             depth("inference_aligned_depth",aligned,dw,dh,ds,units,e,capture);
         }));}catch(RejectedExecutionException error){NavigationArchive.problemFor(e.recordingSessionId,"inference_input_queue_full",NavigationRecording.evidence(e));}
     }
+
+    static void offerPhone(byte[] rgb, float[] depth, float fx, float fy, float cx, float cy,
+                           FrameEvidence evidence) {
+        if (!NavigationRecording.accepts(evidence)) return;
+        try {
+            worker.execute(() -> NavigationRecording.safe(() -> {
+                int width = MonocularDepth.WIDTH;
+                int height = MonocularDepth.HEIGHT;
+                JSONObject meta = NavigationRecording.evidence(evidence);
+                NavigationRecording.put(meta, "jpeg_quality", 80);
+                NavigationRecording.put(meta, "width", width);
+                NavigationRecording.put(meta, "height", height);
+                NavigationRecording.put(meta, "fx_px", fx);
+                NavigationRecording.put(meta, "fy_px", fy);
+                NavigationRecording.put(meta, "cx_px", cx);
+                NavigationRecording.put(meta, "cy_px", cy);
+                NavigationArchive.blobFor(evidence.recordingSessionId, "inference_rgb", "jpg",
+                        ArchiveImages.jpeg(rgb, width, height, width * 3), meta);
+                ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+                try (GZIPOutputStream gzip = new GZIPOutputStream(compressed)) {
+                    gzip.write(ArchiveBinary.floats(depth));
+                } catch (java.io.IOException error) {
+                    NavigationArchive.problemFor(evidence.recordingSessionId, "depth_write_error",
+                            NavigationRecording.j("error", error.toString()));
+                    return;
+                }
+                NavigationRecording.put(meta, "format", "gzip:little_endian_float32_m_z");
+                NavigationRecording.put(meta, "depth_origin", "Metric3D");
+                NavigationArchive.blobFor(evidence.recordingSessionId, "phone_metric_depth", "gz",
+                        compressed.toByteArray(), meta);
+            }));
+        } catch (RejectedExecutionException error) {
+            NavigationArchive.problemFor(evidence.recordingSessionId, "inference_input_queue_full",
+                    NavigationRecording.evidence(evidence));
+        }
+    }
     private static void depth(String kind,byte[] bytes,int w,int h,int stride,float units,FrameEvidence e,InferenceCapture capture) {
         try {
             ByteArrayOutputStream compressed=new ByteArrayOutputStream();

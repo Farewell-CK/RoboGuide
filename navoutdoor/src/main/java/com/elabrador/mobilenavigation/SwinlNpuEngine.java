@@ -8,8 +8,10 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
-/** Shared RGB -> Swin-L -> 65-class mask path for navigation and device measurements. */
+/** Shared RGB -> Swin-L -> navigation-class mask path for navigation and device measurements. */
 final class SwinlNpuEngine implements AutoCloseable {
+    private static final String MAPILLARY_ASSET = "models/swinl-384.plan";
+    private static final long MAPILLARY_BYTES = 459572610L;
     static final int WIDTH = BuildConfig.SEMANTIC_MODEL_WIDTH;
     static final int HEIGHT = BuildConfig.SEMANTIC_MODEL_HEIGHT, PIXELS = WIDTH * HEIGHT;
     private final ByteBuffer input = direct(PIXELS * 3 * 2);
@@ -41,20 +43,41 @@ final class SwinlNpuEngine implements AutoCloseable {
     }
 
     static File prepareModel(Context context) throws Exception {
+        return prepareModel(context, BuildConfig.SEMANTIC_MODEL_ASSET, BuildConfig.SEMANTIC_MODEL_BYTES);
+    }
+
+    private static File prepareModel(Context context, String asset, long bytes) throws Exception {
         File directory = new File(context.getFilesDir(), "models");
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IllegalStateException("无法创建模型目录");
-        File model = new File(directory, new File(BuildConfig.SEMANTIC_MODEL_ASSET).getName());
-        if (model.isFile() && model.length() == BuildConfig.SEMANTIC_MODEL_BYTES) return model;
-        File temporary = new File(directory, model.getName() + ".tmp");
-        try (InputStream in = context.getAssets().open(BuildConfig.SEMANTIC_MODEL_ASSET);
-             FileOutputStream out = new FileOutputStream(temporary)) {
-            byte[] block = new byte[1024 * 1024];
-            int n;
-            while ((n = in.read(block)) != -1) out.write(block, 0, n);
+        File model = new File(directory, new File(asset).getName());
+        if (model.isFile() && model.length() == bytes) return model;
+        File temporary = File.createTempFile(model.getName(), ".tmp", directory);
+        try {
+            try (InputStream in = context.getAssets().open(asset);
+                 FileOutputStream out = new FileOutputStream(temporary)) {
+                byte[] block = new byte[1024 * 1024];
+                int n;
+                while ((n = in.read(block)) != -1) out.write(block, 0, n);
+            }
+            if (temporary.length() != bytes || !temporary.renameTo(model))
+                throw new IllegalStateException("Swin-L 模型复制不完整");
+            return model;
+        } finally {
+            temporary.delete();
         }
-        if (temporary.length() != BuildConfig.SEMANTIC_MODEL_BYTES || !temporary.renameTo(model))
-            throw new IllegalStateException("Swin-L 模型复制不完整");
-        return model;
+    }
+
+    static SwinlNpuEngine open(Context context) throws Exception {
+        return open(context, false);
+    }
+
+    static SwinlNpuEngine open(Context context, boolean mapillary) throws Exception {
+        File model = mapillary ? prepareModel(context, MAPILLARY_ASSET, MAPILLARY_BYTES) : prepareModel(context);
+        File cache = new File(context.getCacheDir(), model.getName() + "-nnapi");
+        if (!cache.isDirectory() && !cache.mkdirs()) {
+            throw new IllegalStateException("无法创建 Swin-L NPU 缓存目录");
+        }
+        return new SwinlNpuEngine(model.getAbsolutePath(), cache.getAbsolutePath());
     }
 
     void prepareRgb(byte[] rgb, int stride, int xOffset, int yOffset, int cropWidth, int cropHeight) {

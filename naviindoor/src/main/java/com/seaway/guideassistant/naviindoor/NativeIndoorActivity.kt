@@ -34,6 +34,7 @@ open class NativeIndoorActivity: AppCompatActivity() {
     internal lateinit var camera: NaviCamera
     internal val handler = Handler(Looper.getMainLooper())
     internal val io = Executors.newSingleThreadExecutor()
+    internal val referenceWorker = Executors.newSingleThreadExecutor()
     private val cameraWorker = Executors.newSingleThreadExecutor()
     internal val obstacleWorker = Executors.newSingleThreadExecutor()
     internal val gate = SessionGate()
@@ -64,6 +65,7 @@ open class NativeIndoorActivity: AppCompatActivity() {
     internal var headingText: TextView? = null
     internal var guidanceText: TextView? = null
     internal var progressText: TextView? = null
+    internal var navigationDebugPanel: LinearLayout? = null
     internal var navigationDetail: TextView? = null
     internal var nextReferenceText: TextView? = null
     internal var navigationFooter: LinearLayout? = null
@@ -96,7 +98,7 @@ open class NativeIndoorActivity: AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = NaviPreferences(this)
         api = NaviApi(prefs.connection, prefs)
-        sensors = NaviSensors(this) { updateHeading() }
+        sensors = NaviSensors(this, walkingFallback = true) { updateHeading() }
         camera = NaviCamera(this, this, cameraWorker)
         speech = NaviSpeech(this) { message("未找到中文语音引擎，字幕仍会显示；可在系统文字转语音设置中安装中文语音。") }
         speech.enabled = prefs.voice
@@ -130,7 +132,8 @@ open class NativeIndoorActivity: AppCompatActivity() {
     }
     override fun onDestroy() {
         gate.invalidate(); handler.removeCallbacksAndMessages(null); api.close(); camera.close(); sensors.stop(); speech.close()
-        io.shutdownNow(); obstacleWorker.shutdownNow(); cameraWorker.shutdown()
+        referenceWorker.shutdownNow()
+        io.shutdown(); obstacleWorker.shutdownNow(); cameraWorker.shutdown()
         mapBitmap?.recycle(); mapBitmap = null
         super.onDestroy()
     }
@@ -139,7 +142,7 @@ open class NativeIndoorActivity: AppCompatActivity() {
         navigation = null; recording = false; resumeLive = null
         busy = false; frameBusy = false; obstacleEpoch++; obstacleConfirmation.clear(); obstacleLastAt = 0
         obstacleText = null; headingText = null; guidanceText = null; progressText = null; debugText = null; arrowText = null
-        navigationDetail = null; nextReferenceText = null; navigationFooter = null; lastNavigationPrompt = ""
+        navigationDebugPanel = null; navigationDetail = null; nextReferenceText = null; navigationFooter = null; lastNavigationPrompt = ""
         routeProgress = null; cameraHost = null; cameraOverlay = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = if (immersive) Color.BLACK else colour
@@ -234,7 +237,7 @@ open class NativeIndoorActivity: AppCompatActivity() {
         }
     }
     internal fun errorText(error: Throwable): String = when (error) {
-        is java.net.SocketTimeoutException -> "请求超时，请检查手机网络与服务器连接后重试。"
+        is java.io.InterruptedIOException -> "请求超时，请检查手机网络与服务器连接后重试。"
         is java.net.ConnectException, is java.net.UnknownHostException -> "无法连接服务器，请检查两个服务地址和当前网络。"
         else -> error.message?.take(240) ?: "操作未完成，请重试并查看诊断记录。"
     }

@@ -2,6 +2,8 @@ package com.elabrador.mobilenavigation;
 
 /** JNI replacement for the original /feature_tracker ROS process boundary. */
 final class NativeVinsFeatureTracker {
+    static final int FEATURE_RECORD_LENGTH = 8;
+
     static { System.loadLibrary("vins_feature_tracker"); }
     private NativeVinsFeatureTracker() {}
     static native String nativeBenchmarkThreads();

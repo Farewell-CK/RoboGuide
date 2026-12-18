@@ -18,6 +18,7 @@ import com.elabrador.mobilenavigation.archive.NavigationArchive
 import com.tencent.mmkv.MMKV
 import io.reactivex.android.schedulers.AndroidSchedulers
 import org.koin.core.context.startKoin
+import org.videolan.libvlc.LibVLC
 
 
 /**
@@ -32,6 +33,9 @@ class MyApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // LibVLC 3.6.4 starts a select()-based logger in JNI_OnLoad. Load it before
+        // model initialization allocates enough file descriptors to exceed FD_SETSIZE.
+        LibVLC.loadLibraries()
         NavigationArchive.initialize(this)
         NavigationArchive.registerBeforeFinish { NavigationRecording.finishSensors() }
         //日志打印
