@@ -37,8 +37,8 @@ android {
         targetSdkVersion 34
         // NAVI's AAR and the existing RGB-D/VINS native libraries are ARM64.
         ndk { abiFilters 'arm64-v8a' }
-        versionCode 40
-        versionName "1.4-swinl-navigation-384-v40"
+        versionCode 55
+        versionName "1.4-route-motion-turn-v55"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -106,7 +106,7 @@ android {
 
 dependencies {
     // Built from the checked-in navi_indoor source, packaged into this APK.
-    implementation 'com.seaway.guideassistant.naviindoor:flutter_release:1.0'
+    implementation project(':naviindoor')
     testImplementation 'junit:junit:4.13.2'
     //内存泄漏检测
 //    debugImplementation "com.squareup.leakcanary:leakcanary-android:2.6"

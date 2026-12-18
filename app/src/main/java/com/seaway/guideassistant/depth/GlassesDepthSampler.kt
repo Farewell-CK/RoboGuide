@@ -35,13 +35,30 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
         fun onDepth(result: MonocularDepth.Result, frame: Long, elapsedMs: Long,
                     projection: Array<IntArray>?, navigationFrame: GlassesNavigationFrame)
         fun onError()
+        fun onError(reason: String) { onError() }
     }
 
     companion object {
         const val VIDEO_WIDTH = GlassesCamera.VIDEO_WIDTH
         const val VIDEO_HEIGHT = GlassesCamera.VIDEO_HEIGHT
         private const val ARCHIVE_INTERVAL_MILLIS = 1000L
+        fun missingModels(context: Context): List<String> {
+            val directory = File(context.filesDir, "glasses-depth")
+            val names = listOf("trunk.plan", "tail.onnx")
+            val overrides = names.any { File(directory, it).exists() }
+            return names.filter { name ->
+                if (overrides) !File(directory, name).let { it.isFile && it.length() > 0 }
+                else runCatching { context.assets.open("glasses-depth/$name").use { it.read() >= 0 } }.getOrDefault(false).not()
+            }
+        }
+        private fun failureReason(error: Throwable): String =
+            if (error is MissingDepthModels) error.message.orEmpty()
+            else "深度模型初始化或运行失败（" + error.javaClass.simpleName + "）。请检查模型与手机 NPU 的兼容性。"
     }
+
+    private class MissingDepthModels(names: List<String>) :
+        IllegalStateException("缺少手机深度模型：" + names.joinToString("、") +
+            "。本安装包未包含这些文件，反复重试不能恢复；需安装带对应模型的版本。")
 
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -163,7 +180,7 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
                         } catch (error: Exception) {
                             Log.w("GlassesDepth", "Metric3D failed", error)
                             main.post {
-                                if (!closed && generation == requestGeneration) listener.onError()
+                                if (!closed && generation == requestGeneration) listener.onError(failureReason(error))
                             }
                         } finally {
                             pixels.recycle()
@@ -275,7 +292,7 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
             }
         } catch (error: Exception) {
             Log.w("PhoneDepth", "Metric3D failed", error)
-            main.post { if (!closed && generation == requestGeneration) listener.onError() }
+            main.post { if (!closed && generation == requestGeneration) listener.onError(failureReason(error)) }
         } finally {
             depthBusy.set(false)
         }
@@ -400,6 +417,7 @@ internal class GlassesDepthSampler(context: Context, private val listener: Liste
     }
 
     private fun openModel(): MonocularDepth {
+        missingModels(app).takeIf { it.isNotEmpty() }?.let { throw MissingDepthModels(it) }
         val override = File(app.filesDir, "glasses-depth")
         val trunkOverride = File(override, "trunk.plan")
         val tailOverride = File(override, "tail.onnx")

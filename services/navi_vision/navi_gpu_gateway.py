@@ -61,6 +61,11 @@ async def gpu_lifespan(app):
 app = gateway.app
 from obstacle_bridge import router as obstacle_router
 app.include_router(obstacle_router)
+import person_scene
+person_scene.encoder = gateway.encode_with_dinov2
+person_scene.raw_encoder = gateway.encode_image
+app.router.routes[:] = [r for r in app.router.routes if getattr(r, "path", None) not in {"/encode/navigation", "/encode/preprocessed"}]
+app.include_router(person_scene.router)
 app.router.lifespan_context = gpu_lifespan
 # The upstream health response lists optional models even when absent. Report
 # actual capabilities for this deliberately DINOv2-only comparison instance.
@@ -75,7 +80,8 @@ async def health():
                 gpu_name=torch.cuda.get_device_name(0),
                 gpu_uuid=os.environ['CUDA_VISIBLE_DEVICES'],
                 gpu_allocated_mib=round(torch.cuda.memory_allocated(0) / 1024**2, 1),
-                pid=os.getpid(), features=['DINOv2'],
+                pid=os.getpid(), features=['DINOv2', 'static-scene-v1'],
+                static_scene_health='/static-scene/health',
                 yolo_enabled=False, inpainting_enabled=False,
                 model_revision=MANIFEST['model_revision'], source_sha256=SOURCE_SHA)
 

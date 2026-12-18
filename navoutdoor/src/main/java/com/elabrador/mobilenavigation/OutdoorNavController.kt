@@ -115,9 +115,12 @@ data class VisionHintSettings(
  */
 class OutdoorNavController(
     private val context: Context,
-    private val amapWebKey: String,
+    private var amapWebKey: String,
     private val listener: Listener
 ) {
+    fun updateAmapWebKey(value: String) {
+        amapWebKey = value.trim()
+    }
 
     interface Listener {
         fun onCameraStatus(text: String)
@@ -140,6 +143,8 @@ class OutdoorNavController(
         /** Stable failure callback for archive ownership; does not change routing behavior. */
         fun onNavigationStartFailed(reason: String) {}
         fun onNavigationEnded()
+        /** Optional final-approach handoff; false preserves the existing navigation behavior. */
+        fun onDestinationApproach(remainingMeters: Double, accuracyMeters: Float): Boolean = false
         fun onArrived()
         /** Justified addition (not in the directive's literal list): the depth preview bitmap MainActivity rendered into `depthPreview`. */
         fun onDepthPreview(bitmap: Bitmap?)
@@ -1164,6 +1169,7 @@ class OutdoorNavController(
                 semanticWarning),
             true)
 
+        if (listener.onDestinationApproach(guidance.remainingMeters.toDouble(), location.accuracy)) return
         if (guidance.arrived) {
             NavigationRecording.safe { com.elabrador.mobilenavigation.archive.NavigationArchive.event("destination_arrived", NavigationRecording.j("remaining_m",guidance.remainingMeters,"accuracy_m",location.accuracy)) }
             Log.i(

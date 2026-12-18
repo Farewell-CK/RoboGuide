@@ -1,5 +1,6 @@
 include ':smallutils'
 include ':app'
+include ':naviindoor'
 include ':robonix'
 include ':librealsense'
 include ':navoutdoor'

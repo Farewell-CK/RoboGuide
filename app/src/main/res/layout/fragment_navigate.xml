@@ -71,6 +71,13 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content">
 
+                <Button
+                    android:id="@+id/btn_amap_settings"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:text="高德地图配置" />
+
                 <TextView
                     android:id="@+id/tv_status"
                     android:layout_width="match_parent"

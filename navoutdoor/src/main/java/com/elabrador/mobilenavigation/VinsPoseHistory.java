@@ -57,7 +57,22 @@ final class VinsPoseHistory {
         if (timestamp > last.timestamp) {
             return timestamp - last.timestamp <= maxDeltaSeconds ? last : null;
         }
-        return at(timestamp);
+        VinsMono.Pose interpolated = at(timestamp);
+        if (interpolated != null) return interpolated;
+
+        // A frame near a measured pose can use it without interpolating across an outage.
+        // Keep the measured timestamp so that freshness checks still apply.
+        VinsMono.Pose closest = null;
+        double delta = maxDeltaSeconds;
+        for (VinsMono.Pose pose : poses) {
+            double offset = Math.abs(pose.timestamp - timestamp);
+            if (offset <= delta) {
+                closest = pose;
+                delta = offset;
+            }
+            if (pose.timestamp > timestamp) break;
+        }
+        return closest;
     }
 
     synchronized void clear() {

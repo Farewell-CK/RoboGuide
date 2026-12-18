@@ -235,7 +235,7 @@
     <string name="nav_phone_map_retrying">手机语义模型暂不可用，正在重试。</string>
     <string name="nav_phone_map_semantic_failed">Swin-L 语义模型准备失败。点按此处重试。</string>
     <string name="nav_phone_map_depth">正在等待第一帧深度结果。</string>
-    <string name="nav_phone_map_depth_failed">深度模型暂不可用。请结束导航后重试。</string>
+    <string name="nav_phone_map_depth_failed">手机深度不可用，局部地图无法生成。点击查看模型缺失或兼容性原因。</string>
     <string name="nav_phone_map_position">正在用相机和 IMU 初始化定位。</string>
     <string name="nav_phone_map_move">定位还未就绪。请站稳，后摄对准有纹理的地方，缓慢左右平移手机，再轻轻转一下。</string>
     <string name="nav_phone_map_building">定位已就绪，正在用深度和语义生成首张地图。</string>

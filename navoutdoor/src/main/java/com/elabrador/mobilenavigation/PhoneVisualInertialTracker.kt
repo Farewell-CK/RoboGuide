@@ -41,6 +41,7 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
     private val samples = VinsInputBuffer()
     // ROS TF keeps a ten-second cache and interpolates between same-frame poses.
     private val poseHistory = VinsPoseHistory(10.0, Double.POSITIVE_INFINITY)
+    private val motionHistory = VinsPoseHistory(10.0, .25)
     private val poseLock = Any()
     private val featureThread = HandlerThread("phone-vins-features").apply { start() }
     private val featureWorker = Handler(featureThread.looper)
@@ -59,6 +60,23 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
     private var lastAcceptedAt = -1L
     private var acceptedSinceReport = 0
     private var longestAcceptedGap = 0L
+    @Volatile private var lastFeatureCount = 0
+
+    data class MotionPose(val capturedAt: Long, val generation: Long, val x: Double, val y: Double,
+                          val z: Double, val forwardX: Double, val forwardY: Double, val features: Int)
+
+    val unavailable: Boolean get() = failed || closed
+    val lastPoseMillis: Long get() = synchronized(poseLock) { lastAcceptedAt }
+
+    /** Bounded interpolation for navigation; never bridge a long tracking outage. */
+    fun motionAt(capturedAt: Long, captureGeneration: Long = generation): MotionPose? = synchronized(poseLock) {
+        if (closed || failed || captureGeneration != generation || lastFeatureCount < 20) return@synchronized null
+        val value = motionHistory.atOrNearest(capturedAt / 1000.0, .12) ?: return@synchronized null
+        if (lastAcceptedAt - capturedAt > 10_000) return@synchronized null
+        val pose = PhoneVioCoordinates.fromCameraToWorld(value.cameraToWorld()) ?: return@synchronized null
+        MotionPose((value.timestamp * 1000).roundToLong(), generation, pose.x, pose.y,
+            pose.z, pose.forwardX, pose.forwardY, lastFeatureCount)
+    }
 
     fun addMotion(gyro: Boolean, timestampNanos: Long, x: Float, y: Float, z: Float) {
         if (closed || failed) return
@@ -173,11 +191,13 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
         }
         val pose = estimate?.takeIf { it.initialized && abs(it.timestamp - input.timestampSeconds) < 0.030 }
         val featureCount = features.features.size / NativeVinsFeatureTracker.FEATURE_RECORD_LENGTH
+        lastFeatureCount = featureCount
         var firstAcceptedPose = false
         if (pose != null && capturedAt > lastAcceptedAt) {
             val result = toGlassesPose(pose, featureCount)
             if (result != null) {
                 poseHistory.add(pose)
+                motionHistory.add(pose)
                 if (lastAcceptedAt >= 0L) {
                     longestAcceptedGap = maxOf(longestAcceptedGap, capturedAt - lastAcceptedAt)
                 }
@@ -225,8 +245,10 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
     private fun retirePoseGeneration(capturedAt: Long, reason: String) {
         generation = generations.incrementAndGet()
         poseHistory.clear()
+        motionHistory.clear()
         lastReportAt = -1L
         lastAcceptedAt = -1L
+        lastFeatureCount = 0
         acceptedSinceReport = 0
         longestAcceptedGap = 0L
         Log.i("PhoneVins", "tracker_restart source=$reason capture_ms=$capturedAt generation=$generation")
@@ -274,6 +296,7 @@ class PhoneVisualInertialTracker @JvmOverloads constructor(
             samples.clear()
             pendingEstimates.clear()
             poseHistory.clear()
+            motionHistory.clear()
         }
         featureWorker.post {
             estimatorWorker.post {
